@@ -188,7 +188,7 @@ pub const FEATURES: [&str; 76] = [
     // place in one library (`GET /api/v1/libraries/{id}/progress`). The second name is not
     // `library:mark`: a feature name is a wire token, and `Feature::as_str` has no case
     // that spells a colon, so a name with one is not expressible in the SDK vocabulary.
-    "libraries", // GET /api/v1/libraries
+    "libraries",        // GET /api/v1/libraries
     "library_progress", // GET /api/v1/libraries/{id}/progress
 ];
 
