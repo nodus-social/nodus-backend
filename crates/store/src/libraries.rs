@@ -32,12 +32,17 @@ pub struct LibraryRow {
     pub updated_at: DateTime<Utc>,
 }
 
-/// A row of `library_item`; `status_id` is `None` once the post has been deleted.
+/// A row of `library_item`; `status_id` is `None` once the post's row is gone.
+///
+/// `deleted_at` is the status's soft-delete flag, loaded here because a soft-deleted
+/// post keeps its `status_id` and would otherwise be indistinguishable from one the
+/// reader may not see.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LibraryItemRow {
     pub position: i32,
     pub status_id: Option<String>,
     pub status_uri: String,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// The fields a new library is created from.
@@ -319,8 +324,9 @@ pub async fn items(
     limit: i64,
 ) -> Result<Vec<LibraryItemRow>, sqlx::Error> {
     sqlx::query_as::<_, LibraryItemRow>(
-        "SELECT position, status_id, status_uri FROM library_item \
-         WHERE library_id = $1 AND position > $2 ORDER BY position LIMIT $3",
+        "SELECT li.position, li.status_id, li.status_uri, s.deleted_at \
+         FROM library_item li LEFT JOIN status s ON s.id = li.status_id \
+         WHERE li.library_id = $1 AND li.position > $2 ORDER BY li.position LIMIT $3",
     )
     .bind(library_id)
     .bind(after_position)
@@ -646,6 +652,7 @@ async fn insert_items(
             position,
             status_id: Some(item.status_id.to_owned()),
             status_uri: item.status_uri.to_owned(),
+            deleted_at: None,
         });
     }
     Ok(inserted)

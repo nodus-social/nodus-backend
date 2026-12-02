@@ -57,6 +57,23 @@ fn item_uris(document: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// The reader's item page as the public API serves it, after the response proves
+/// that one dead item does not fail the page.
+async fn reader_items(app: &axum::Router, account_id: &str, slug: &str) -> Vec<Value> {
+    let (status, body) = send_anon(
+        app,
+        "GET",
+        &format!("/api/v1/accounts/{account_id}/libraries/{slug}/items"),
+    )
+    .await;
+    assert_eq!(status, 200, "a gap must not fail the page: {body}");
+    serde_json::from_str::<Value>(&body)
+        .unwrap()
+        .as_array()
+        .expect("items array")
+        .clone()
+}
+
 #[tokio::test]
 async fn an_empty_public_library_is_an_ordered_collection_without_first() {
     run_db_test(|store, app| async move {
@@ -156,6 +173,116 @@ async fn a_deleted_status_is_a_gap_to_the_api_and_absent_from_the_document() {
         assert!(
             page.get("next").is_none(),
             "a short page is the last page: {page}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_visible_item_is_served_without_a_reason() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libvisible").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let library_id = create_library(&app, &token, "whole", "public").await;
+        let status = create_status(store.pool(), &owner, "here", "public", &[], &[]).await;
+        add_items(&app, &token, &library_id, std::slice::from_ref(&status)).await;
+        let account = store.account(&owner).await.unwrap().expect("account");
+
+        let items = reader_items(&app, &account.id, "whole").await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"]["id"], status);
+        assert!(
+            items[0].get("reason").is_none(),
+            "a served page carries no reason: {}",
+            items[0]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_item_the_reader_may_not_see_is_restricted_and_unnamed() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "librestrict").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let library_id = create_library(&app, &token, "changed", "public").await;
+        let status = create_status(store.pool(), &owner, "one", "public", &[], &[]).await;
+        add_items(&app, &token, &library_id, std::slice::from_ref(&status)).await;
+        // The author edits the chapter private after it was shelved, which is the only
+        // way a public library can hold a status a reader cannot see.
+        sqlx::query("UPDATE status SET visibility = 'private' WHERE id = $1")
+            .bind(&status)
+            .execute(store.pool())
+            .await
+            .expect("make private");
+        let account = store.account(&owner).await.unwrap().expect("account");
+
+        let items = reader_items(&app, &account.id, "changed").await;
+        assert_eq!(items.len(), 1, "the position stays in the book");
+        assert_eq!(items[0]["reason"], "restricted");
+        assert!(items[0]["status"].is_null());
+        assert!(
+            items[0].get("status_uri").is_none(),
+            "an unnamed gap must not hand out the address: {}",
+            items[0]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_soft_deleted_item_is_a_deleted_gap_that_keeps_its_uri() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libsoftdel").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let library_id = create_library(&app, &token, "authordeleted", "public").await;
+        let status = create_status(store.pool(), &owner, "gone", "public", &[], &[]).await;
+        add_items(&app, &token, &library_id, std::slice::from_ref(&status)).await;
+        // Deletion is a flag: the item keeps `status_id`, so only the loaded flag can
+        // tell this gap from a `restricted` one.
+        sqlx::query("UPDATE status SET deleted_at = now() WHERE id = $1")
+            .bind(&status)
+            .execute(store.pool())
+            .await
+            .expect("soft delete");
+        let account = store.account(&owner).await.unwrap().expect("account");
+
+        let items = reader_items(&app, &account.id, "authordeleted").await;
+        assert_eq!(items.len(), 1, "the position stays in the book");
+        assert_eq!(items[0]["reason"], "deleted");
+        assert!(items[0]["status"].is_null());
+        assert_eq!(
+            items[0]["status_uri"],
+            format!("https://social.test/statuses/{status}"),
+            "the snapshot names the missing page"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tombstoned_item_is_a_deleted_gap_that_keeps_its_uri() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libtomb").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let library_id = create_library(&app, &token, "erased", "public").await;
+        let status = create_status(store.pool(), &owner, "gone", "public", &[], &[]).await;
+        add_items(&app, &token, &library_id, std::slice::from_ref(&status)).await;
+        sqlx::query("DELETE FROM status WHERE id = $1")
+            .bind(&status)
+            .execute(store.pool())
+            .await
+            .expect("hard delete");
+        let account = store.account(&owner).await.unwrap().expect("account");
+
+        let items = reader_items(&app, &account.id, "erased").await;
+        assert_eq!(items.len(), 1, "the position stays in the book");
+        assert_eq!(items[0]["reason"], "deleted");
+        assert!(items[0]["status"].is_null());
+        assert_eq!(
+            items[0]["status_uri"],
+            format!("https://social.test/statuses/{status}"),
+            "the snapshot survives the row"
         );
     })
     .await;

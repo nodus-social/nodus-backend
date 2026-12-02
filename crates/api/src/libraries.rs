@@ -595,13 +595,22 @@ async fn item_dtos(
             reason: None,
         };
         match &row.status_id {
+            // The post's row is gone (hard delete): only the snapshot remains.
             None => item.reason = Some("deleted"),
-            Some(status_id) => if let Some(dto) = dto_by_id.remove(status_id) { item.status = Some(dto) } else {
-                item.reason = Some("restricted");
-                // The URI is the post's address, not a secret, but a reader who may
-                // not see the post is not handed a way to fetch it either.
-                item.status_uri = None;
-            },
+            // The author deleted the post: the item still holds `status_id`, but
+            // `statuses::by_ids` never returns a soft-deleted status, so `deleted_at`
+            // is what separates this gap from a `restricted` one.
+            Some(_) if row.deleted_at.is_some() => item.reason = Some("deleted"),
+            Some(status_id) => {
+                if let Some(dto) = dto_by_id.remove(status_id) {
+                    item.status = Some(dto);
+                } else {
+                    item.reason = Some("restricted");
+                    // The URI is the post's address, not a secret, but a reader who may
+                    // not see the post is not handed a way to fetch it either.
+                    item.status_uri = None;
+                }
+            }
         }
         out.push(item);
     }

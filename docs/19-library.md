@@ -198,6 +198,8 @@ pub struct LibraryItemRow {
     pub position: i32,
     pub status_id: Option<String>,
     pub status_uri: String,
+    /// The status's soft-delete flag; `None` once the status row is gone.
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 pub async fn libraries(pool: &PgPool, account_id: &str, max_id: Option<&str>, limit: i64)
@@ -311,9 +313,12 @@ Rules the implementation must keep:
   collection's `updated` and the DTO's `updated_at` would otherwise lie about a reorder.
   `save_progress` does not touch the library; a page turn is not an edit.
 - **One statement per page, then one batch.** `items` is one query over `library_item`
-  ordered by `position`, `LIMIT $3` after `after_position`. The API collects the non-NULL
-  `status_id`s and calls `nodus_server_store::statuses::by_ids` once
-  (`crates/store/src/statuses.rs:82`), exactly as `crates/api/src/collections.rs:88-99`
+  left-joined to `status` (`LEFT JOIN status s ON s.id = li.status_id`), ordered by
+  `position`, `LIMIT $3` after `after_position`. The join carries `s.deleted_at` because
+  `statuses::by_ids` filters soft-deleted statuses out; without the flag, a deleted post
+  whose item still holds `status_id` is indistinguishable from one the reader may not see.
+  The API collects the non-NULL `status_id`s and calls `nodus_server_store::statuses::by_ids`
+  once (`crates/store/src/statuses.rs:82`), exactly as `crates/api/src/collections.rs:88-99`
   does. The page size, not the row count, decides how many statements build the payload.
   Hydration is `crate::pages::hydrate_statuses` (`crates/api/src/pages.rs:257`).
 - **Authorization never batches.** Visibility is checked per status with
@@ -444,16 +449,18 @@ and keeps `GET /items` for paging.
 `reason` is one of:
 
 - `null` — the status is present and the viewer may see it.
-- `"deleted"` — the status is soft-deleted or its row is gone. `status` is `null`;
-  `status_uri` is the snapshot, so the reader can name the missing page.
-- `"restricted"` — the status exists but the viewer may not see it (a public library whose
-  author later made a chapter private). `status` is `null`; `status_uri` is omitted for a
-  viewer who is not the library's owner, because the URI would reveal a post they cannot
-  open.
+- `"deleted"` — the status is soft-deleted by its author (its `deleted_at` flag is set and
+  the item still holds `status_id`) or its row is gone (the FK nulled `status_id`: a
+  tombstone). `status` is `null`; `status_uri` is the snapshot, so the reader can name the
+  missing page.
+- `"restricted"` — the status exists and could still be fetched, but the viewer may not
+  see it (a public library whose author later made a chapter private). `status` is `null`;
+  `status_uri` is omitted, because the URI would reveal a post the reader cannot open.
 
-For the owner, `restricted` is only possible on a public/unlisted library and is shown as
-a warning with the status URI; the owner can still edit the library. For anonymous
-readers, the gap is visible but unnamed. Positions never shift to hide it.
+`restricted` is only reachable by a reader who is not the library's owner:
+`statuses::can_view_for_viewer` always admits the author, and an authentication that would
+refuse the owner never reaches this route. The gap is visible but unnamed. Positions never
+shift to hide it.
 
 `ProgressDto`:
 
@@ -809,10 +816,10 @@ an unknown format.
     never invents alt text and never copies the library summary into it.
 15. A status with 1, 2, 3, or 4 attachments renders exactly as §7's spread rule; a status
     with zero attachments is a text page and is shown as its content, not skipped.
-16. A deleted status is a visible placeholder at its position: page number, the library's
-    name, "this page was deleted", and no image. A restricted status is a visible
-    placeholder with "this page is not available to you". Neither is omitted from the
-    page count.
+16. A deleted status — soft-deleted by its author, or reduced to a tombstone by a hard
+    delete — is a visible placeholder at its position: page number, the library's name,
+    "this page was deleted", and no image. A restricted status is a visible placeholder
+    with "this page is not available to you". Neither is omitted from the page count.
 
 **Images.**
 
