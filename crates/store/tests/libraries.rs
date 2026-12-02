@@ -120,19 +120,18 @@ async fn a_cover_owned_by_another_account_is_rejected(pool: PgPool) {
     let bob = seed_account(&pool, "bob").await;
     let bob_picture = seed_media(&pool, &bob, "image/png").await;
 
-    let error = libraries::create(
-        &pool,
-        &alice,
-        &new_library("reading", Some(&bob_picture)),
-    )
-    .await
-    .expect_err("bob's picture must not be alice's cover");
+    let error = libraries::create(&pool, &alice, &new_library("reading", Some(&bob_picture)))
+        .await
+        .expect_err("bob's picture must not be alice's cover");
     assert!(
         matches!(error, CreateError::CoverNotOwned),
         "expected CoverNotOwned, got {error:?}"
     );
     assert!(
-        libraries::libraries(&pool, &alice, None, 10).await.unwrap().is_empty(),
+        libraries::libraries(&pool, &alice, None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
         "the rejected create must leave no library"
     );
 }
@@ -279,11 +278,16 @@ async fn removing_an_item_closes_the_list_it_does_not_leave_a_hole(pool: PgPool)
         .await
         .expect("append");
     assert_eq!(
-        appended.iter().map(|item| item.position).collect::<Vec<_>>(),
+        appended
+            .iter()
+            .map(|item| item.position)
+            .collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
 
-    assert!(libraries::remove(&pool, &alice, &library.id, 1).await.unwrap());
+    assert!(libraries::remove(&pool, &alice, &library.id, 1)
+        .await
+        .unwrap());
     let rows = libraries::items(&pool, &library.id, -1, 40).await.unwrap();
     assert_eq!(
         rows.iter().map(|row| row.position).collect::<Vec<_>>(),
@@ -291,7 +295,9 @@ async fn removing_an_item_closes_the_list_it_does_not_leave_a_hole(pool: PgPool)
     );
     assert_eq!(rows[0].status_id.as_deref(), Some(items[0].0.as_str()));
     assert_eq!(rows[1].status_id.as_deref(), Some(items[2].0.as_str()));
-    assert!(!libraries::remove(&pool, &alice, &library.id, 9).await.unwrap());
+    assert!(!libraries::remove(&pool, &alice, &library.id, 9)
+        .await
+        .unwrap());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -314,12 +320,19 @@ async fn a_library_page_never_exceeds_page_max(pool: PgPool) {
         .await
         .expect("append");
 
-    let first = libraries::items(&pool, &library.id, -1, i64::from(PageSize::default_max(Some(100)).get()))
-        .await
-        .unwrap();
+    let first = libraries::items(
+        &pool,
+        &library.id,
+        -1,
+        i64::from(PageSize::default_max(Some(100)).get()),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.len(), 40);
     let after = first.last().unwrap().position;
-    let second = libraries::items(&pool, &library.id, after, 40).await.unwrap();
+    let second = libraries::items(&pool, &library.id, after, 40)
+        .await
+        .unwrap();
     assert_eq!(second.len(), 5);
     assert_eq!(second[0].position, after + 1);
 }
@@ -356,7 +369,10 @@ async fn publishing_refuses_a_library_that_holds_a_private_item(pool: PgPool) {
         .await
         .expect_err("a private item may not become public by association");
     assert!(
-        matches!(error, libraries::PatchError::VisibilityConflict { position: 1 }),
+        matches!(
+            error,
+            libraries::PatchError::VisibilityConflict { position: 1 }
+        ),
         "expected VisibilityConflict at position 1, got {error:?}"
     );
 }
