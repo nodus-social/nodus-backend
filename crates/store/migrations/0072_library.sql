@@ -1,9 +1,21 @@
 -- Libraries: an ordered, published reading list.
 --
 -- A library belongs to one account and holds an ordered run of statuses. The order is
--- the product: a reader moves through it and the server remembers where they stopped, so
--- positions are dense and contiguous while the library is maintained, and a removed item
--- leaves a gap rather than renumbering everything behind it.
+-- the product: a reader moves through it and the server remembers where they stopped.
+-- Positions are assigned by the server and stay dense and contiguous while the library is
+-- maintained: an append takes the next slot and an explicit removal shifts every later
+-- item down, so the list a client reads has no gaps it can point at.
+--
+-- The two ways an item can leave are different, and the difference is deliberate:
+--
+--   * An explicit removal is the owner editing their list. The row is deleted and the
+--     items after it move down one position (`libraries::remove`), so positions stay
+--     dense and nothing is renumbered unless it was asked for.
+--   * A deleted status is involuntary loss. The item's row stays: the FK below is
+--     `ON DELETE SET NULL (status_id)`, so `status_id` becomes NULL while the snapshotted
+--     `status_uri` stays NOT NULL. The item keeps its position and becomes a visible gap
+--     with a stable address; nothing behind it moves. This is the one case where a hole
+--     in the positions is intentional.
 --
 -- Ownership is proved by the schema, not by a handler. Every reference is a composite
 -- key carrying `account_id`, so a row that points at another account's status or media
@@ -17,9 +29,10 @@
 -- only that column; the row survives because `status_uri` is NOT NULL and is the
 -- durable part.
 --
--- Positions are a deferrable primary key so that a later phase could compact a library
--- in one `UPDATE` inside a transaction. This phase does not compact: only an explicit
--- removal shifts later items down, which is the one case where the reader asked for it.
+-- Positions are a deferrable primary key so the shift-down in `libraries::remove` can
+-- renumber `(library_id, position)` in one `UPDATE` inside the transaction that deleted
+-- the row, without a transient collision. Only an explicit removal ever renumbers; the
+-- status-deletion case above leaves every later position alone.
 
 ALTER TABLE status
     ADD CONSTRAINT status_id_account_unique UNIQUE (id, account_id);
