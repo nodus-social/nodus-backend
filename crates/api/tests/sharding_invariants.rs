@@ -49,8 +49,8 @@ struct Table {
 
 /// What the migrations ship, bucketed as `docs/18-sharding.md` §2.1-§2.3 buckets it.
 ///
-/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 83: migrations `0062` to
-/// `0070` landed after §2 was written and add eleven tables, each marked `QUESTION` below.
+/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 87: migrations `0062` to
+/// `0072` landed after §2 was written and add fifteen tables, each marked `QUESTION` below.
 /// This is the discrepancy the test reports rather than hides — see the counts assertion in
 /// `every_shipped_table_has_a_bucket`.
 #[rustfmt::skip]
@@ -103,6 +103,12 @@ const TABLES: &[Table] = &[
     // QUESTION: `0070` postdates the roster. The recipient's queue, same owner as the
     // notification it delivers; see the `notification_id` edge.
     Table { name: "push_outbox", bucket: Bucket::ShardAffine, why: "Recipient's push queue; same owner as its notification." },
+    // QUESTION: `0072` postdates the roster. The shelf belongs to its author, and every
+    // item is one of that author's own posts.
+    Table { name: "library", bucket: Bucket::ShardAffine, why: "Author's shelf; one owner, and its cover is that owner's media." },
+    // QUESTION: `0072` postdates the roster. Child of a library; both references prove the
+    // same owner, so the row cannot be routed anywhere but the library's shard.
+    Table { name: "library_item", bucket: Bucket::ShardAffine, why: "Child of one library; the composite FKs pin it to the author." },
 
     // §2.2 GLOBAL-REPLICATED (26).
     Table { name: "admin_alert", bucket: Bucket::GlobalReplicated, why: "Instance-wide alert stream; `account_id` is a pointer, not an owner." },
@@ -160,6 +166,9 @@ const TABLES: &[Table] = &[
     Table { name: "status_mention", bucket: Bucket::CrossShardByDesign, why: "Mentioned account on someone else's post." },
     Table { name: "status_reaction", bucket: Bucket::CrossShardByDesign, why: "Reactor and author." },
     Table { name: "timeline_entry", bucket: Bucket::CrossShardByDesign, why: "Reader's timeline holding another account's status." },
+    // QUESTION: `0072` postdates the roster. The reader is not the author: the row names
+    // both accounts, and the library it points at lives with its author.
+    Table { name: "library_progress", bucket: Bucket::CrossShardByDesign, why: "Reader's place in another account's library: two accounts." },
 ];
 
 /// What happens to a foreign key when the two buckets are not the same database.
@@ -291,6 +300,9 @@ const EDGES: &[Edge] = &[
     Edge { child: "escalation_policy", column: "updated_by", parent: "account", rule: Rule::Soft },
     Edge { child: "domain_pause", column: "created_by", parent: "account", rule: Rule::Soft },
     Edge { child: "push_outbox", column: "notification_id", parent: "notification", rule: Rule::SameShard },
+    Edge { child: "library_progress", column: "account_id", parent: "account", rule: Rule::SameShard },
+    Edge { child: "library_progress", column: "library_id", parent: "library", rule: Rule::Soft },
+    Edge { child: "library_progress", column: "status_id", parent: "status", rule: Rule::Soft },
 ];
 
 /// A key the database assigns instead of the application, and why the design tolerates it.
@@ -656,8 +668,8 @@ fn every_shipped_table_has_a_bucket() {
     }
 
     let count = |bucket: Bucket| TABLES.iter().filter(|table| table.bucket == bucket).count();
-    // docs/18-sharding.md §2 says 28 / 26 / 18 = 72. The twelve rows marked QUESTION above
-    // are migrations 0062-0071 landing after that roster; this is the parse's answer, kept
+    // docs/18-sharding.md §2 says 28 / 26 / 18 = 72. The fifteen rows marked QUESTION above
+    // are migrations 0062-0072 landing after that roster; this is the parse's answer, kept
     // exact so the difference has to be a deliberate edit rather than a quiet drift.
     assert_eq!(
         (
@@ -666,9 +678,9 @@ fn every_shipped_table_has_a_bucket() {
             count(Bucket::GlobalReplicated),
             count(Bucket::CrossShardByDesign),
         ),
-        (84, 36, 30, 18),
+        (87, 38, 30, 19),
         "the doc's roster is 72 (28 affine / 26 global / 18 cross-shard); the parse finds \
-         84, and the extra twelve must be the QUESTION rows above"
+         87, and the extra fifteen must be the QUESTION rows above"
     );
 }
 
