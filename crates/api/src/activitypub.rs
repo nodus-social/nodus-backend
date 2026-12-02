@@ -5,6 +5,7 @@
 //! policy stay in `nodus-server-store`; this module only maps rows to protocol
 //! documents and protocol requests to store calls.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use axum::body::Bytes;
@@ -20,13 +21,16 @@ use rsa::RsaPrivateKey;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use nodus_server_core::limits::{LIBRARY_MAX_ITEMS, PAGE_MAX};
 use nodus_server_core::PageParams;
 use nodus_server_federation::{prepare, verify_prepared};
+use nodus_server_sdk::activitypub::context::activity_context;
 use nodus_server_sdk::activitypub::{
     Activity, ActivityKind, ActivityObject, Actor, Attachment, Collection, CollectionPage, Note,
     Webfinger, WebfingerLink,
 };
 use nodus_server_store::accounts::{self, AccountRow};
+use nodus_server_store::libraries;
 use nodus_server_store::media;
 use nodus_server_store::polls;
 use nodus_server_store::relay;
@@ -115,6 +119,10 @@ pub fn router(state: AppState) -> Router {
         .route("/actor", get(instance_actor))
         .route("/users/{username}", get(actor))
         .route("/users/{username}/outbox", get(outbox))
+        .route(
+            "/users/{username}/libraries/{slug}",
+            get(library_collection),
+        )
         .route("/users/{username}/followers", get(followers))
         .route("/users/{username}/following", get(following))
         .route("/users/{username}/inbox", post(inbox))
@@ -187,6 +195,109 @@ async fn instance_actor(State(state): State<AppState>) -> Response {
         });
     }
     document_response(&InstanceActor(document))
+}
+
+#[derive(Debug, Deserialize)]
+struct LibraryQuery {
+    page: Option<bool>,
+    after_position: Option<i32>,
+}
+
+/// `GET /users/{name}/libraries/{slug}` — a library as an AS2 `OrderedCollection`.
+///
+/// Hand-built rather than routed through the sdk's `Collection`, because a library
+/// carries four fields the generic type has no place for: `name`, `summary`, the
+/// `attachment` that tells a reader how to interpret the URIs (`format`), and the
+/// timestamps. The page is an ordinary `OrderedCollectionPage` and does reuse the shape
+/// the outbox serves.
+///
+/// Private libraries are a `404` for everyone, the owner included: the AP document is a
+/// peer-facing view, and a slug is not a capability. `unlisted` is served by slug but is
+/// never linked from the actor document, so it is reachable only by a reader who already
+/// has the address.
+async fn library_collection(
+    State(state): State<AppState>,
+    Path((username, slug)): Path<(String, String)>,
+    Query(query): Query<LibraryQuery>,
+) -> ApiResult<Response> {
+    let account = accounts::local_by_username(state.store().pool(), &username)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = ensure_identity(&state, account).await?;
+    let library = libraries::library_by_slug(state.store().pool(), &account.id, &slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such library"))?;
+    if library.visibility == "private" {
+        return Err(ApiError::not_found("No such library"));
+    }
+
+    // A library holds at most `LIBRARY_MAX_ITEMS`, so the totals below are one honest
+    // read rather than a second count query that could disagree with the page.
+    let rows = libraries::items(
+        state.store().pool(),
+        &library.id,
+        -1,
+        i64::from(LIBRARY_MAX_ITEMS),
+    )
+    .await?;
+    let ids: Vec<String> = rows.iter().filter_map(|row| row.status_id.clone()).collect();
+    let statuses = statuses::by_ids(state.store().pool(), &ids).await?;
+    let live: HashSet<String> = statuses
+        .into_iter()
+        .filter(|status| matches!(status.visibility.as_str(), "public" | "unlisted"))
+        .map(|status| status.id)
+        .collect();
+    let emitted: Vec<&libraries::LibraryItemRow> = rows
+        .iter()
+        .filter(|row| row.status_id.as_deref().is_some_and(|id| live.contains(id)))
+        .collect();
+    let total = emitted.len();
+
+    let collection_url = format!("{}/libraries/{}", actor_url(&state, &account), slug);
+    let published = library.created_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let updated = library.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let attachment = json!([{
+        "type": "Document",
+        "mediaType": "application/vnd.nodus.library+json",
+        "name": "format",
+        "content": library.format,
+    }]);
+
+    if !query.page.unwrap_or(false) {
+        let mut document = json!({
+            "@context": activity_context(),
+            "id": &collection_url,
+            "type": "OrderedCollection",
+            "name": library.name,
+            "summary": library.summary,
+            "totalItems": total,
+            "published": published,
+            "updated": updated,
+            "attachment": attachment,
+        });
+        if total > 0 {
+            document["first"] = json!(format!("{collection_url}?page=true"));
+        }
+        return Ok(document_response(&document));
+    }
+
+    let after = query.after_position.unwrap_or(-1);
+    let start = emitted.iter().position(|row| row.position > after).unwrap_or(emitted.len());
+    let end = (start + PAGE_MAX as usize).min(emitted.len());
+    let page_rows = &emitted[start.min(emitted.len())..end];
+    let ordered: Vec<Value> = page_rows
+        .iter()
+        .map(|row| json!(row.status_uri))
+        .collect();
+    let page_id = format!("{collection_url}?page=true&after_position={after}");
+    let next = (end < emitted.len())
+        .then(|| format!("{collection_url}?page=true&after_position={}", page_rows.last().map_or(after, |row| row.position)));
+    Ok(document_response(&CollectionPage {
+        items: ordered,
+        next,
+        total_items: u64::try_from(total).unwrap_or_default(),
+    }
+    .to_json(&page_id, &collection_url)))
 }
 
 #[derive(Debug, Deserialize)]

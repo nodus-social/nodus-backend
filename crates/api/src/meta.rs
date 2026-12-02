@@ -36,7 +36,7 @@ use crate::state::AppState;
 /// have without losing the area's door — and a peer that serves them all must draw every
 /// one. New names are appended rather than sorted: clients compare the array, so a reorder
 /// is churn with no meaning.
-pub const FEATURES: [&str; 74] = [
+pub const FEATURES: [&str; 76] = [
     // Recommender (`nodus-feed`), same origin: `/api/v1/feed/accounts`, `/api/v1/events`,
     // `/api/v1/sync/token`.
     "feed_accounts",
@@ -183,6 +183,13 @@ pub const FEATURES: [&str; 74] = [
     // each, and a remove route for what is unused. Shipped without a name in `86618da` — a
     // screen nobody could reach — so the web child's tab stayed hidden.
     "media_library", // GET /api/v1/media/library; DELETE /api/v1/media/library/{id}
+    // Libraries: an account's ordered, publishable reading lists. `libraries` is the
+    // owner's collection (`GET /api/v1/libraries`); `library_progress` is the reader's
+    // place in one library (`GET /api/v1/libraries/{id}/progress`). The second name is not
+    // `library:mark`: a feature name is a wire token, and `Feature::as_str` has no case
+    // that spells a colon, so a name with one is not expressible in the SDK vocabulary.
+    "libraries", // GET /api/v1/libraries
+    "library_progress", // GET /api/v1/libraries/{id}/progress
 ];
 
 /// The capability names this deployment can actually honour, as owned strings.

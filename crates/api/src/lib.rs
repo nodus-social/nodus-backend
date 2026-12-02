@@ -30,6 +30,7 @@ pub mod guard;
 pub mod highlights;
 pub mod home;
 pub mod html;
+pub mod libraries;
 pub mod lists;
 pub mod markers;
 pub mod mastodon;
@@ -189,6 +190,7 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(filters::router())
         .merge(tags::router())
         .merge(suggestions::router())
+        .merge(libraries::router())
         .merge(lists::router())
         .merge(highlights::router())
         .merge(schedules::router())

@@ -41,6 +41,9 @@ pub const PAGE_MAX: u32 = 40;
 /// allows more.
 pub const PAGE_MAX_ACCOUNTS: u32 = 80;
 
+/// The most items one library may hold, and one write may name.
+pub const LIBRARY_MAX_ITEMS: u32 = 1000;
+
 /// Maximum characters in a media description (alt text).
 pub const MEDIA_DESCRIPTION_MAX_CHARS: usize = 1_500;
 

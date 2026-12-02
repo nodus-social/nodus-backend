@@ -32,6 +32,7 @@ pub mod hydrate;
 pub mod invalidate;
 pub mod ip_block;
 pub mod jobs;
+pub mod libraries;
 pub mod lists;
 pub mod live;
 pub mod markers;
