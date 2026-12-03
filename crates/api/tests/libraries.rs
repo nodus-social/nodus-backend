@@ -6,15 +6,10 @@
 
 mod support;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use support::{create_account, create_status, create_token, run_db_test, send, send_anon};
 
-async fn create_library(
-    app: &axum::Router,
-    token: &str,
-    slug: &str,
-    visibility: &str,
-) -> String {
+async fn create_library(app: &axum::Router, token: &str, slug: &str, visibility: &str) -> String {
     let (status, body) = send(
         app,
         token,
@@ -81,12 +76,7 @@ async fn an_empty_public_library_is_an_ordered_collection_without_first() {
         let token = create_token(store.pool(), &owner, &["read", "write"]).await;
         create_library(&app, &token, "shelf", "public").await;
 
-        let (status, body) = send_anon(
-            &app,
-            "GET",
-            "/users/pgtest_nobody/libraries/shelf",
-        )
-        .await;
+        let (status, body) = send_anon(&app, "GET", "/users/pgtest_nobody/libraries/shelf").await;
         assert_eq!(status, 404, "unknown account: {body}");
 
         let account = store.account(&owner).await.unwrap().expect("account");
@@ -330,7 +320,17 @@ async fn the_ap_page_boundary_is_page_max_and_next_stops_at_the_end() {
         let library_id = create_library(&app, &token, "long", "public").await;
         let mut ids = Vec::new();
         for index in 0..45 {
-            ids.push(create_status(store.pool(), &owner, &format!("item {index}"), "public", &[], &[]).await);
+            ids.push(
+                create_status(
+                    store.pool(),
+                    &owner,
+                    &format!("item {index}"),
+                    "public",
+                    &[],
+                    &[],
+                )
+                .await,
+            );
         }
         add_items(&app, &token, &library_id, &ids).await;
 
@@ -370,7 +370,17 @@ async fn every_library_list_endpoint_honours_page_max() {
         let library_id = create_library(&app, &token, "paged-items", "public").await;
         let mut ids = Vec::new();
         for index in 0..45 {
-            ids.push(create_status(store.pool(), &owner, &format!("p {index}"), "public", &[], &[]).await);
+            ids.push(
+                create_status(
+                    store.pool(),
+                    &owner,
+                    &format!("p {index}"),
+                    "public",
+                    &[],
+                    &[],
+                )
+                .await,
+            );
         }
         add_items(&app, &token, &library_id, &ids).await;
 

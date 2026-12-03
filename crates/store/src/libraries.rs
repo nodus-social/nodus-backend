@@ -80,7 +80,9 @@ pub enum PatchError {
     CoverNotOwned,
     CoverNotImage,
     /// Publishing would expose an item at this position.
-    VisibilityConflict { position: i32 },
+    VisibilityConflict {
+        position: i32,
+    },
     Database(sqlx::Error),
 }
 
@@ -171,9 +173,7 @@ pub async fn library_by_slug(
     account_id: &str,
     slug: &str,
 ) -> Result<Option<LibraryRow>, sqlx::Error> {
-    let sql = format!(
-        "SELECT {LIBRARY_COLUMNS} FROM library WHERE account_id = $1 AND slug = $2"
-    );
+    let sql = format!("SELECT {LIBRARY_COLUMNS} FROM library WHERE account_id = $1 AND slug = $2");
     sqlx::query_as::<_, LibraryRow>(&sql)
         .bind(account_id)
         .bind(slug)
@@ -210,11 +210,13 @@ pub async fn create(
 ) -> Result<LibraryRow, CreateError> {
     let mut tx = pool.begin().await?;
     if let Some(cover) = new.cover_media_id {
-        check_cover(&mut tx, account_id, cover).await.map_err(|error| match error {
-            CoverError::NotOwned => CreateError::CoverNotOwned,
-            CoverError::NotImage => CreateError::CoverNotImage,
-            CoverError::Database(error) => CreateError::Database(error),
-        })?;
+        check_cover(&mut tx, account_id, cover)
+            .await
+            .map_err(|error| match error {
+                CoverError::NotOwned => CreateError::CoverNotOwned,
+                CoverError::NotImage => CreateError::CoverNotImage,
+                CoverError::Database(error) => CreateError::Database(error),
+            })?;
     }
     let id = Id::new().to_string();
     let sql = format!(
@@ -509,11 +511,12 @@ pub async fn clear_progress(
     account_id: &str,
     library_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query("DELETE FROM library_progress WHERE account_id = $1 AND library_id = $2")
-        .bind(account_id)
-        .bind(library_id)
-        .execute(pool)
-        .await?;
+    let done =
+        sqlx::query("DELETE FROM library_progress WHERE account_id = $1 AND library_id = $2")
+            .bind(account_id)
+            .bind(library_id)
+            .execute(pool)
+            .await?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -572,7 +575,13 @@ async fn check_cover(
 }
 
 /// The status columns a library item write validates before it inserts.
-type ItemRow = (String, String, String, Option<String>, Option<DateTime<Utc>>);
+type ItemRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<DateTime<Utc>>,
+);
 
 async fn validate_items(
     tx: &mut Transaction<'_, Postgres>,

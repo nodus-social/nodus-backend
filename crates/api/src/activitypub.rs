@@ -240,7 +240,10 @@ async fn library_collection(
         i64::from(LIBRARY_MAX_ITEMS),
     )
     .await?;
-    let ids: Vec<String> = rows.iter().filter_map(|row| row.status_id.clone()).collect();
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.status_id.clone())
+        .collect();
     let statuses = statuses::by_ids(state.store().pool(), &ids).await?;
     let live: HashSet<String> = statuses
         .into_iter()
@@ -254,8 +257,12 @@ async fn library_collection(
     let total = emitted.len();
 
     let collection_url = format!("{}/libraries/{}", actor_url(&state, &account), slug);
-    let published = library.created_at.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let updated = library.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let published = library
+        .created_at
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let updated = library
+        .updated_at
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
     let attachment = json!([{
         "type": "Document",
         "mediaType": "application/vnd.nodus.library+json",
@@ -282,22 +289,28 @@ async fn library_collection(
     }
 
     let after = query.after_position.unwrap_or(-1);
-    let start = emitted.iter().position(|row| row.position > after).unwrap_or(emitted.len());
+    let start = emitted
+        .iter()
+        .position(|row| row.position > after)
+        .unwrap_or(emitted.len());
     let end = (start + PAGE_MAX as usize).min(emitted.len());
     let page_rows = &emitted[start.min(emitted.len())..end];
-    let ordered: Vec<Value> = page_rows
-        .iter()
-        .map(|row| json!(row.status_uri))
-        .collect();
+    let ordered: Vec<Value> = page_rows.iter().map(|row| json!(row.status_uri)).collect();
     let page_id = format!("{collection_url}?page=true&after_position={after}");
-    let next = (end < emitted.len())
-        .then(|| format!("{collection_url}?page=true&after_position={}", page_rows.last().map_or(after, |row| row.position)));
-    Ok(document_response(&CollectionPage {
-        items: ordered,
-        next,
-        total_items: u64::try_from(total).unwrap_or_default(),
-    }
-    .to_json(&page_id, &collection_url)))
+    let next = (end < emitted.len()).then(|| {
+        format!(
+            "{collection_url}?page=true&after_position={}",
+            page_rows.last().map_or(after, |row| row.position)
+        )
+    });
+    Ok(document_response(
+        &CollectionPage {
+            items: ordered,
+            next,
+            total_items: u64::try_from(total).unwrap_or_default(),
+        }
+        .to_json(&page_id, &collection_url),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

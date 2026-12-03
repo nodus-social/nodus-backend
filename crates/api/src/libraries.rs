@@ -148,7 +148,10 @@ pub fn router() -> Router<AppState> {
             "/api/v1/libraries/{id}/items",
             get(items).post(append).put(replace),
         )
-        .route("/api/v1/libraries/{id}/items/{position}", axum::routing::delete(remove))
+        .route(
+            "/api/v1/libraries/{id}/items/{position}",
+            axum::routing::delete(remove),
+        )
         .route(
             "/api/v1/libraries/{id}/progress",
             get(progress).put(save_progress),
@@ -196,7 +199,13 @@ pub async fn create(
 ) -> ApiResult<Json<LibraryDto>> {
     auth.require_scope("write:statuses")?;
     let visibility = form.visibility.as_deref().unwrap_or("private");
-    validate_library(&form.slug, &form.name, &form.summary, visibility, &form.format)?;
+    validate_library(
+        &form.slug,
+        &form.name,
+        &form.summary,
+        visibility,
+        &form.format,
+    )?;
     let new = NewLibrary {
         slug: &form.slug,
         name: form.name.trim(),
@@ -293,8 +302,10 @@ pub async fn items(
         .ok_or_else(|| ApiError::not_found("library does not exist"))?;
     let size = PageSize::default_max(query.limit);
     let after = query.after_position.unwrap_or(-1);
-    let rows = libraries::items(state.store().pool(), &row.id, after, i64::from(size.get())).await?;
-    let next = page_next(&rows, size).map(|position| format!("?after_position={position}&limit={}", size.get()));
+    let rows =
+        libraries::items(state.store().pool(), &row.id, after, i64::from(size.get())).await?;
+    let next = page_next(&rows, size)
+        .map(|position| format!("?after_position={position}&limit={}", size.get()));
     let items = item_dtos(&state, &rows, Some(&auth.0.account.id)).await?;
     Ok(paged_json(
         items,
@@ -401,7 +412,9 @@ pub async fn save_progress(
     auth.require_scope("write:statuses")?;
     let row = readable_library(&state, &id, &auth.0.account.id).await?;
     if !(0..=3).contains(&form.page_index) {
-        return Err(ApiError::unprocessable("page_index must be between 0 and 3"));
+        return Err(ApiError::unprocessable(
+            "page_index must be between 0 and 3",
+        ));
     }
     if let Some(status_id) = &form.status_id {
         let attachments = media::by_status(state.store().pool(), status_id).await?;
@@ -488,8 +501,10 @@ pub async fn account_library_items(
     visible_to(&row, viewer)?;
     let size = PageSize::default_max(query.limit);
     let after = query.after_position.unwrap_or(-1);
-    let rows = libraries::items(state.store().pool(), &row.id, after, i64::from(size.get())).await?;
-    let next = page_next(&rows, size).map(|position| format!("?after_position={position}&limit={}", size.get()));
+    let rows =
+        libraries::items(state.store().pool(), &row.id, after, i64::from(size.get())).await?;
+    let next = page_next(&rows, size)
+        .map(|position| format!("?after_position={position}&limit={}", size.get()));
     let items = item_dtos(&state, &rows, viewer).await?;
     Ok(paged_json(
         items,
@@ -518,19 +533,17 @@ async fn page_for(
 async fn library_dto(state: &AppState, row: &LibraryRow) -> ApiResult<LibraryDto> {
     let cover = match &row.cover_media_id {
         None => None,
-        Some(id) => media::by_id(state.store().pool(), id)
-            .await?
-            .map(|media| {
-                let dto = MediaAttachmentDto::from_row(&media, state.instance());
-                LibraryCoverDto {
-                    id: dto.id,
-                    url: dto.url,
-                    preview_url: dto.preview_url,
-                    width: media.width,
-                    height: media.height,
-                    description: dto.description,
-                }
-            }),
+        Some(id) => media::by_id(state.store().pool(), id).await?.map(|media| {
+            let dto = MediaAttachmentDto::from_row(&media, state.instance());
+            LibraryCoverDto {
+                id: dto.id,
+                url: dto.url,
+                preview_url: dto.preview_url,
+                width: media.width,
+                height: media.height,
+                description: dto.description,
+            }
+        }),
     };
     Ok(LibraryDto {
         id: row.id.clone(),
@@ -581,10 +594,8 @@ async fn item_dtos(
         None,
     )
     .await?;
-    let mut dto_by_id: HashMap<String, StatusDto> = dtos
-        .into_iter()
-        .map(|dto| (dto.id.clone(), dto))
-        .collect();
+    let mut dto_by_id: HashMap<String, StatusDto> =
+        dtos.into_iter().map(|dto| (dto.id.clone(), dto)).collect();
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -617,7 +628,10 @@ async fn item_dtos(
     Ok(out)
 }
 
-async fn resolve_items(state: &AppState, status_ids: &[String]) -> ApiResult<Vec<(String, String)>> {
+async fn resolve_items(
+    state: &AppState,
+    status_ids: &[String],
+) -> ApiResult<Vec<(String, String)>> {
     if status_ids.is_empty() || status_ids.len() > LIBRARY_MAX_ITEMS as usize {
         return Err(ApiError::unprocessable(format!(
             "status_ids must name between 1 and {LIBRARY_MAX_ITEMS} statuses"
@@ -662,7 +676,10 @@ fn visible_to(row: &LibraryRow, viewer: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
-async fn owned_account(state: &AppState, id: &str) -> ApiResult<nodus_server_store::accounts::AccountRow> {
+async fn owned_account(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<nodus_server_store::accounts::AccountRow> {
     let account = state
         .store()
         .account(id)
@@ -751,7 +768,9 @@ fn validate_name(name: &str) -> ApiResult<()> {
 
 fn validate_summary(summary: &str) -> ApiResult<()> {
     if summary.chars().count() > 2000 {
-        return Err(ApiError::unprocessable("summary must be at most 2000 characters"));
+        return Err(ApiError::unprocessable(
+            "summary must be at most 2000 characters",
+        ));
     }
     Ok(())
 }
@@ -771,9 +790,9 @@ fn validate_format(format: &str) -> ApiResult<()> {
     let valid = !bytes.is_empty()
         && bytes.len() <= 64
         && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-        })
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         && bytes[0].is_ascii_lowercase();
     if valid {
         Ok(())
@@ -811,9 +830,7 @@ fn items_error(error: ItemsError) -> ApiError {
         ItemsError::StatusNotFound(id) => {
             ApiError::unprocessable(format!("status {id} does not exist"))
         }
-        ItemsError::StatusDeleted(id) => {
-            ApiError::unprocessable(format!("status {id} is deleted"))
-        }
+        ItemsError::StatusDeleted(id) => ApiError::unprocessable(format!("status {id} is deleted")),
         ItemsError::StatusNotOwned(id) => {
             ApiError::unprocessable(format!("status {id} belongs to another account"))
         }
@@ -826,18 +843,16 @@ fn items_error(error: ItemsError) -> ApiError {
         ItemsError::Duplicate(id) => {
             ApiError::unprocessable(format!("status {id} is already in the library"))
         }
-        ItemsError::TooMany => ApiError::unprocessable(format!(
-            "a library holds at most {LIBRARY_MAX_ITEMS} items"
-        )),
+        ItemsError::TooMany => {
+            ApiError::unprocessable(format!("a library holds at most {LIBRARY_MAX_ITEMS} items"))
+        }
         ItemsError::Database(error) => error.into(),
     }
 }
 
 fn progress_error(error: ProgressError) -> ApiError {
     match error {
-        ProgressError::NotInLibrary => {
-            ApiError::unprocessable("status_id is not in this library")
-        }
+        ProgressError::NotInLibrary => ApiError::unprocessable("status_id is not in this library"),
         ProgressError::PageOutOfRange => {
             ApiError::unprocessable("page_index must be between 0 and 3")
         }
