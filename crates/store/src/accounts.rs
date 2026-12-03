@@ -165,10 +165,21 @@ async fn resolve_token(
         .await?;
     if row.is_some() {
         // Best-effort: a failed stamp must not fail the request it authenticates.
-        let _ = sqlx::query("UPDATE oauth_token SET last_used_at = now() WHERE token_hash = $1")
-            .bind(token_hash)
-            .execute(pool)
-            .await;
+        //
+        // A client that reuses one token sends every request through here, and the
+        // settings page only needs "last used" to be true to a minute. The conditional
+        // UPDATE matches nothing while the stored value is fresh, so requests inside the
+        // interval take no row lock at all; when the value is stale one request writes and
+        // the rest recheck against the committed row and skip. The timestamp still moves
+        // for any token that is being used.
+        let _ = sqlx::query(
+            "UPDATE oauth_token SET last_used_at = now() \
+             WHERE token_hash = $1 \
+               AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')",
+        )
+        .bind(token_hash)
+        .execute(pool)
+        .await;
     }
     Ok(row)
 }
