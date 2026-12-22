@@ -28,6 +28,17 @@ const QUOTA: i64 = 4096;
 /// The key this binary signs share links with.
 const SHARE_SECRET: &str = "drive-share-test-secret";
 
+/// A 1×1 RGBA PNG: real media, so the upload sniffer recognises it.
+#[rustfmt::skip]
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+    0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 fn init_drive_env() {
     DRIVE_ENV.call_once(|| {
         let media = std::env::temp_dir().join(format!("nodus-drive-{}", Id::new()));
@@ -430,7 +441,8 @@ async fn content_honours_ranges_and_reports_its_length() {
         let (status, headers, bytes) =
             raw(&app, "GET", &uri, Some(&token), &[], Body::empty()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+        // Non-media bytes are stored as opaque bytes whatever header uploaded them.
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(
             headers[header::CONTENT_DISPOSITION],
             "attachment; filename=\"digits.txt\""
@@ -790,7 +802,7 @@ async fn a_stored_object_becomes_an_attachment_without_copying_its_bytes() {
             &["read:drive", "write:drive", "write"],
         )
         .await;
-        let payload = b"zero-copy attachment".as_slice();
+        let payload = TINY_PNG;
         let (status, object) = upload(
             &app,
             &token,
@@ -821,8 +833,8 @@ async fn a_stored_object_becomes_an_attachment_without_copying_its_bytes() {
         );
         assert_eq!(s(&attachment, "description"), "the same bytes");
         assert_eq!(s(&attachment, "processing"), "ready");
-        // The attachment carries the drive object's own mime type, not a guess.
-        assert_eq!(s(&attachment, "type"), "unknown");
+        // The attachment carries the type the bytes sniffed as, not the upload header.
+        assert_eq!(s(&attachment, "type"), "image");
 
         // No bytes were written for the attachment: same quota figure, same object count.
         let (_, after) = json(&app, "GET", "/api/v1/drive", &token, None).await;
@@ -853,8 +865,8 @@ async fn an_object_attaches_to_a_post_through_the_drive_route() {
     run_db_test(|store, app| async move {
         let account = create_account(store.pool(), "drive_attach_route").await;
         let token = create_token(store.pool(), &account, &["read:drive", "write:drive"]).await;
-        let payload = b"a file with somewhere to go".as_slice();
-        let (status, object) = upload(&app, &token, "post.txt", payload, &[]).await;
+        let payload = TINY_PNG;
+        let (status, object) = upload(&app, &token, "post.png", payload, &[]).await;
         assert_eq!(status, StatusCode::CREATED, "{object}");
         let id = s(&object, "id");
 

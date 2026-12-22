@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use nodus_server_core::limits::PAGE_MAX;
+use nodus_server_core::mime::{is_attachable_media_type, sniff_media_type};
 use nodus_server_core::PageSize;
 use nodus_server_media::cluster;
 use nodus_server_store::drive::{self, DriveFolder, DriveObject, ProcessingState, Visibility};
@@ -313,7 +314,6 @@ pub async fn upload_file(
     auth.require_scope("write:drive")?;
     let mut bytes: Option<Vec<u8>> = None;
     let mut filename = "upload.bin".to_owned();
-    let mut mime_type = "application/octet-stream".to_owned();
     let mut folder: Option<String> = None;
     let mut visibility = Visibility::Private;
 
@@ -329,9 +329,6 @@ pub async fn upload_file(
                     if !name.is_empty() {
                         filename = name;
                     }
-                }
-                if let Some(value) = field.content_type() {
-                    mime_type = value.to_owned();
                 }
                 bytes = Some(
                     field
@@ -367,6 +364,10 @@ pub async fn upload_file(
     if bytes.is_empty() {
         return Err(ApiError::unprocessable("The upload is empty"));
     }
+    // The multipart `Content-Type` is a client claim. Record what the bytes declare, or
+    // `application/octet-stream` when they are not an allowlisted media type: an HTML or
+    // SVG document must never reach the catalogue as `text/html` or `image/svg+xml`.
+    let mime_type = sniff_media_type(&bytes).unwrap_or("application/octet-stream");
     let folder = parse_id(folder.as_deref())?;
     let account = &auth.0.account.id;
     let pool = state.store().pool();
@@ -403,7 +404,7 @@ pub async fn upload_file(
 
     let row = state
         .writer()
-        .create_object(account, folder, &filename, &mime_type, &digest, byte_size)
+        .create_object(account, folder, &filename, mime_type, &digest, byte_size)
         .await
         .map_err(|error| {
             if error.is_foreign_key_violation() {
@@ -461,6 +462,12 @@ pub async fn attach_file(
     let description = input.description.as_deref().unwrap_or_default();
     if description.chars().count() > crate::media::MAX_DESCRIPTION {
         return Err(ApiError::unprocessable("The description is too long"));
+    }
+    let Some(object) = drive::object(pool, account, id).await? else {
+        return Err(ApiError::not_found("Record not found"));
+    };
+    if !is_attachable_media_type(&object.mime_type) {
+        return Err(ApiError::unprocessable("Unsupported media type"));
     }
     let Some(attachment_id) = state
         .writer()
@@ -716,6 +723,12 @@ pub async fn shared_content(Path(token): Path<String>, headers: HeaderMap) -> Re
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, body.len())
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
+        .header(header::CONTENT_DISPOSITION, "attachment")
         .header(
             header::CACHE_CONTROL,
             format!("private, max-age={remaining}"),
@@ -789,7 +802,12 @@ pub async fn file_content(
     }
     response = response
         .header(header::CONTENT_LENGTH, body.len())
-        .header(header::ACCEPT_RANGES, "bytes");
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        );
     if let Some((_, start, end)) = ranged {
         if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
             response = response.header(header::CONTENT_RANGE, value);

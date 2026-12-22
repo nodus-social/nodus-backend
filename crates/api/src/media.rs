@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use nodus_server_core::id::Id;
 use nodus_server_core::limits::{IMAGE_SIZE_LIMIT, PAGE_MAX, VIDEO_SIZE_LIMIT};
+use nodus_server_core::mime::is_attachable_media_type;
 use nodus_server_core::PageSize;
 use nodus_server_media::{
     expires_in, plan_with_permissions, CachePolicy, Kind, Layer, LosslessPermissions, VariantSpec,
@@ -396,10 +397,8 @@ pub(crate) async fn ingest_upload(
     if bytes.is_empty() {
         return Err(ApiError::unprocessable("The upload is empty"));
     }
-    if !(content_type.starts_with("image/")
-        || content_type.starts_with("video/")
-        || content_type.starts_with("audio/"))
-    {
+    let content_type = content_type.split(';').next().unwrap_or_default().trim();
+    if !is_attachable_media_type(content_type) {
         return Err(ApiError::unprocessable("Unsupported media type"));
     }
     if description.chars().count() > MAX_DESCRIPTION {
@@ -702,8 +701,11 @@ async fn attach_stored(
     }
     let account = &auth.0.account.id;
     let pool = state.store().pool();
-    if drive::object(pool, account, object_id).await?.is_none() {
+    let Some(object) = drive::object(pool, account, object_id).await? else {
         return Err(ApiError::not_found("Record not found"));
+    };
+    if !is_attachable_media_type(&object.mime_type) {
+        return Err(ApiError::unprocessable("Unsupported media type"));
     }
     let Some(attachment_id) =
         drive::attach_object(pool, account, object_id, None, description, None, None).await?
