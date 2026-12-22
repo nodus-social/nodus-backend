@@ -379,7 +379,7 @@ async fn a_committed_batch_reports_exactly_its_keys() {
         .expect("create folder");
     let sha = "0".repeat(64);
     let object = writer
-        .create_object(&account, None, "keys.txt", "text/plain", &sha, 3)
+        .create_object(&account, None, "keys.png", "image/png", &sha, 3)
         .await
         .expect("create object");
     let attachment = writer

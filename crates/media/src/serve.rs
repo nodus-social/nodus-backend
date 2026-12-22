@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify};
 
+use nodus_server_core::mime::is_attachable_media_type;
 use nodus_server_store::media::{self, VariantRow};
 use nodus_server_store::media_nodes;
 use nodus_storage::{ByteRange, RangeError};
@@ -618,6 +619,11 @@ async fn variant_response(
 /// The range is applied to whichever bytes this answer carries, so a client is never handed
 /// a slice of a variant with the length of the original.
 ///
+/// Every answer carries `nosniff` and a sandbox CSP: these bytes are user uploads on the
+/// primary origin, where the session lives. Only an allowlisted media type may render
+/// inline; anything else (a legacy `text/html` or `image/svg+xml` row included) is forced
+/// to `application/octet-stream` with an `attachment` disposition.
+///
 /// A 416 is the one answer that must not inherit the public policy. A refused range is a
 /// fact about this request, not about the resource, so the answer says `no-store`: a shared
 /// cache that pinned "416, length 16" for a year would keep refusing an otherwise healthy
@@ -628,8 +634,13 @@ fn with_cache(
     cache: &str,
     range: Option<&HeaderValue>,
 ) -> Response {
-    let content_type = HeaderValue::from_str(content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let parsed = HeaderValue::from_str(content_type).ok();
+    let inline = is_attachable_media_type(content_type) && parsed.is_some();
+    let content_type = if inline {
+        parsed.unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"))
+    } else {
+        HeaderValue::from_static("application/octet-stream")
+    };
     let cache = HeaderValue::from_str(cache)
         .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=3600"));
     let mut response = sliced_response(slice(bytes, range));
@@ -641,6 +652,20 @@ fn with_cache(
     let out = response.headers_mut();
     out.insert(header::CONTENT_TYPE, content_type);
     out.insert(header::CACHE_CONTROL, cache);
+    out.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if !inline {
+        out.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
     response
 }
 
@@ -1602,6 +1627,72 @@ mod tests {
         assert_eq!(
             bytes, body,
             "an unreadable range must not truncate the answer"
+        );
+    }
+
+    /// Active content recorded in the catalogue is never rendered inline: every answer
+    /// carries the sniff guard and sandbox CSP, and a non-media type becomes a download.
+    #[tokio::test]
+    async fn a_public_answer_never_renders_active_content_inline() {
+        for content_type in ["text/html", "image/svg+xml"] {
+            let response = super::with_cache(
+                b"<script>alert(1)</script>".to_vec(),
+                content_type,
+                "public, max-age=31536000, immutable",
+                None,
+            );
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream"),
+                "{content_type}"
+            );
+            assert_eq!(
+                headers
+                    .get("content-disposition")
+                    .and_then(|v| v.to_str().ok()),
+                Some("attachment"),
+                "{content_type}"
+            );
+            assert_eq!(
+                headers
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                headers
+                    .get("content-security-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("default-src 'none'; sandbox")
+            );
+            assert_eq!(bytes.as_ref(), b"<script>alert(1)</script>");
+        }
+
+        // A raster image stays inline and keeps its type, with the same guard headers.
+        let response = super::with_cache(vec![0x89, 0x50], "image/png", "public, max-age=60", None);
+        let headers = response.headers().clone();
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert!(headers.get("content-disposition").is_none());
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
         );
     }
 

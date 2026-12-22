@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 axum = { workspace = true }
+nodus-server-core = { workspace = true }
 nodus-server-runtime = { path = "../runtime" }
 nodus-server-store = { path = "../store" }
 nodus-server-transport = { path = "../transport" }
