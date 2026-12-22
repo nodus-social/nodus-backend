@@ -143,7 +143,14 @@ CT 118 runs `nodus-api2` beside `nodus-api`: the same binary and the same
 | `nodus-api2.service` | `0.0.0.0:3004` | `/var/lib/nodus/run/api2-telemetry.sock` |
 
 The separate telemetry socket is required: both units would otherwise bind the same path and
-the second process fails to start. Install the replica from the repository:
+the second process fails to start. Both API units also set
+`NODUS_TRUSTED_PROXIES=10.0.1.2/32`, CT 100's address: Caddy reaches them over TCP, so
+without that entry `X-Forwarded-For` is ignored and every request appears to come from
+Caddy's network instead of the real client. Never widen this to the client network — a
+trusted peer can name any address in the header, and `ip_block` is evaluated against the
+named address. A deployment that changes CT 100's address must update the units or put the
+line in `/etc/nodus-backend.env`, which overrides the units' `Environment=`. Install the
+replica from the repository:
 
 ```bash
 install -m0644 deploy/systemd/nodus-api2.service /etc/systemd/system/
