@@ -7,7 +7,8 @@
 
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -32,6 +33,16 @@ use support::{create_account, run_db_test, test_vapid};
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The local stub listens on loopback, which the outbound guard refuses unless the host is
+/// named. These tests play the operator naming it, once for the whole binary.
+fn allow_loopback_stub() {
+    static ALLOW: Once = Once::new();
+    ALLOW.call_once(|| {
+        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", "127.0.0.1");
+        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", "127.0.0.1");
+    });
 }
 
 fn alerts(mention: bool, follow: bool) -> Value {
@@ -177,6 +188,7 @@ fn decrypt(secret: &SecretKey, auth: &str, body: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_mention_payload_decrypts_and_a_follow_only_subscriber_is_skipped() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-mention").await;
         let actor = create_account(store.pool(), "push-delivery-actor").await;
@@ -298,6 +310,7 @@ async fn a_mention_payload_decrypts_and_a_follow_only_subscriber_is_skipped() {
 
 #[tokio::test]
 async fn a_follow_payload_tags_the_account_and_points_at_the_profile() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-follow").await;
         let actor = create_account(store.pool(), "push-delivery-follow-actor").await;
@@ -354,6 +367,7 @@ async fn a_follow_payload_tags_the_account_and_points_at_the_profile() {
 
 #[tokio::test]
 async fn a_favourite_payload_replaces_the_banner_and_alerts_again() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-favourite").await;
         let actor = create_account(store.pool(), "push-delivery-favourite-actor").await;
@@ -448,6 +462,7 @@ async fn a_favourite_payload_replaces_the_banner_and_alerts_again() {
 
 #[tokio::test]
 async fn the_request_carries_the_headers_a_push_service_requires() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-headers").await;
         let actor = create_account(store.pool(), "push-delivery-headers-actor").await;
@@ -542,6 +557,7 @@ async fn the_request_carries_the_headers_a_push_service_requires() {
 
 #[tokio::test]
 async fn a_410_from_the_push_service_removes_the_subscription() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-gone").await;
         let actor = create_account(store.pool(), "push-delivery-gone-actor").await;
@@ -580,6 +596,7 @@ async fn a_410_from_the_push_service_removes_the_subscription() {
 
 #[tokio::test]
 async fn ten_failures_retire_the_subscription() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-cap").await;
         let actor = create_account(store.pool(), "push-delivery-cap-actor").await;
@@ -633,6 +650,7 @@ async fn ten_failures_retire_the_subscription() {
 
 #[tokio::test]
 async fn a_note_longer_than_one_record_is_shortened_before_encryption() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let recipient = create_account(store.pool(), "push-delivery-long-note").await;
         let actor = create_account(store.pool(), "push-delivery-long-note-actor").await;
@@ -689,6 +707,88 @@ async fn a_note_longer_than_one_record_is_shortened_before_encryption() {
             "the body was shortened to fit: {} chars",
             shortened.len()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_loopback_is_not_followed() {
+    allow_loopback_stub();
+    run_db_test(|store, _app| async move {
+        let recipient = create_account(store.pool(), "push-delivery-redirect").await;
+        let actor = create_account(store.pool(), "push-delivery-redirect-actor").await;
+        social::notify_with_note(store.pool(), &recipient, "follow", &actor, None, None)
+            .await
+            .expect("notification");
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect target");
+        let target_address = target_listener
+            .local_addr()
+            .expect("redirect target address");
+        let accepted = Arc::clone(&target_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = target_listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let target = format!("http://{target_address}/push");
+
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&redirect_hits);
+        let redirect_app = Router::new().route(
+            "/push",
+            post(move || {
+                let counted = Arc::clone(&counted);
+                let target = target.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    axum::response::Redirect::temporary(&target)
+                }
+            }),
+        );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect stub");
+        let redirect_address = redirect_listener
+            .local_addr()
+            .expect("redirect stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+        let endpoint = format!("http://{redirect_address}/push");
+
+        let (_, p256dh, auth) = browser_keys();
+        push::upsert(
+            store.pool(),
+            &recipient,
+            &endpoint,
+            &p256dh,
+            &auth,
+            &alerts(true, true),
+            None,
+        )
+        .await
+        .expect("subscription");
+
+        let report = webpush::deliver_due(store.pool(), &test_vapid(), 100)
+            .await
+            .expect("deliver");
+        assert_eq!(
+            redirect_hits.load(Ordering::SeqCst),
+            1,
+            "the first hop must have been reached"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "a redirect to loopback must not be followed"
+        );
+        assert_eq!(report.sent, 0);
+        assert_eq!(report.failed, 1);
     })
     .await;
 }

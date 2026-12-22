@@ -1301,8 +1301,14 @@ async fn upsert_remote_actor(
             note: &note,
             avatar_url: actor.avatar.as_deref(),
             header_url: actor.header.as_deref(),
-            inbox_url: actor.inbox.as_deref(),
-            shared_inbox_url: actor.shared_inbox.as_deref(),
+            inbox_url: actor
+                .inbox
+                .as_deref()
+                .filter(|url| validate_remote_url(url).is_ok()),
+            shared_inbox_url: actor
+                .shared_inbox
+                .as_deref()
+                .filter(|url| validate_remote_url(url).is_ok()),
             public_key_pem: actor.public_key_pem.as_deref(),
             locked: actor.manually_approves_followers,
             bot: actor.kind == "Service" || actor.kind == "Application",
@@ -2514,6 +2520,63 @@ mod tests {
                 "bio was: {}",
                 row.note
             );
+            assert_eq!(row.inbox_url, Some(format!("{actor_url}/inbox")));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn upsert_remote_actor_drops_non_public_inboxes() {
+        with_isolated_state(|_store, state| async move {
+            let cases = [
+                (
+                    "https://127.0.0.1/users/mallory/inbox",
+                    "https://169.254.169.254/inbox",
+                ),
+                (
+                    "https://10.0.0.1/users/mallory/inbox",
+                    "https://192.168.1.5/inbox",
+                ),
+                (
+                    "http://remote.test/users/mallory/inbox",
+                    "https://[fe80::1]/inbox",
+                ),
+            ];
+            for (index, (inbox, shared_inbox)) in cases.into_iter().enumerate() {
+                let actor_url = format!("https://remote.test/users/{}", Id::new());
+                let username = format!("mallory{index}");
+                let actor = Actor {
+                    id: actor_url.clone(),
+                    kind: "Person".to_owned(),
+                    username,
+                    name: "Mallory".to_owned(),
+                    summary: String::new(),
+                    url: actor_url.clone(),
+                    avatar: None,
+                    header: None,
+                    followers: None,
+                    following: None,
+                    outbox: None,
+                    inbox: Some(inbox.to_owned()),
+                    shared_inbox: Some(shared_inbox.to_owned()),
+                    public_key_pem: None,
+                    public_key_id: None,
+                    published: None,
+                    discoverable: true,
+                    indexable: true,
+                    manually_approves_followers: false,
+                    extra: Map::default(),
+                };
+
+                let row = upsert_remote_actor(&state, &actor_url, "remote.test", &actor)
+                    .await
+                    .expect("upsert remote actor");
+                assert_eq!(row.inbox_url, None, "inbox {inbox} must be dropped");
+                assert_eq!(
+                    row.shared_inbox_url, None,
+                    "shared inbox {shared_inbox} must be dropped"
+                );
+            }
         })
         .await;
     }

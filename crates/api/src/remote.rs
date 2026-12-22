@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::Value;
 
-use crate::activitypub::{is_disallowed_ipv4, is_disallowed_ipv6};
+use crate::activitypub::{is_disallowed_ipv4, is_disallowed_ipv6, validate_remote_url};
 use crate::error::{ApiError, ApiResult};
 
 const USER_AGENT: &str = concat!("nodus/", env!("CARGO_PKG_VERSION"));
@@ -601,10 +601,12 @@ pub fn actor_from_document(
         inbox_url: document
             .get("inbox")
             .and_then(Value::as_str)
+            .filter(|url| validate_remote_url(url).is_ok())
             .map(str::to_owned),
         shared_inbox_url: endpoints
             .and_then(|value| value.get("sharedInbox"))
             .and_then(Value::as_str)
+            .filter(|url| validate_remote_url(url).is_ok())
             .map(str::to_owned),
         public_key_pem: document
             .get("publicKey")
@@ -727,11 +729,46 @@ mod tests {
             Some("https://remote.test/alice-header.png")
         );
         assert_eq!(
+            actor.inbox_url.as_deref(),
+            Some("https://remote.test/users/alice/inbox")
+        );
+        assert_eq!(
             actor.shared_inbox_url.as_deref(),
             Some("https://remote.test/inbox")
         );
         assert!(actor.locked);
         assert!(!actor.bot);
+    }
+
+    #[test]
+    fn a_non_public_inbox_is_dropped() {
+        let inboxes = [
+            "https://127.0.0.1/inbox",
+            "https://10.0.0.1/inbox",
+            "http://remote.test/inbox",
+            "https://localhost/inbox",
+        ];
+        let shared_inboxes = [
+            "https://169.254.169.254/inbox",
+            "https://[fe80::1]/inbox",
+            "http://localhost/inbox",
+            "https://192.168.1.5/inbox",
+        ];
+        for (inbox, shared_inbox) in inboxes.into_iter().zip(shared_inboxes) {
+            let document = serde_json::json!({
+                "id": "https://remote.test/users/alice",
+                "type": "Person",
+                "preferredUsername": "alice",
+                "inbox": inbox,
+                "endpoints": { "sharedInbox": shared_inbox },
+            });
+            let actor = actor_from_document(&document, "alice", "remote.test").expect("actor");
+            assert_eq!(actor.inbox_url, None, "inbox {inbox} must be dropped");
+            assert_eq!(
+                actor.shared_inbox_url, None,
+                "shared inbox {shared_inbox} must be dropped"
+            );
+        }
     }
 
     #[test]

@@ -5,10 +5,12 @@
 //! instance that was unreachable for an hour still learns about the post an hour later.
 //! The worker below is the only thing that talks to a peer's inbox.
 //!
-//! A note on addresses: inbox URLs come from actor documents that were already fetched
-//! through `remote::client_for`, which refuses private addresses unless the operator named
-//! the host. They are not re-checked here, because a shared inbox is usually not the host
-//! the actor lives on and a second guess would only reject valid peers.
+//! A note on addresses: inbox URLs are validated with `activitypub::validate_remote_url`
+//! when an actor document is ingested, and the worker still dials every URL through
+//! `remote::outbound_client`, which resolves the host, refuses private addresses unless the
+//! operator named it, pins the connection and follows no redirects. A shared inbox lives on
+//! a different host from the actor, so the check is per URL rather than against the actor's
+//! own origin.
 
 use chrono::Utc;
 use nodus_server_core::Id;
@@ -26,6 +28,9 @@ const BATCH: i64 = 20;
 
 /// How often the worker looks for work.
 const TICK: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long one inbox is given before it counts as failed.
+const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The actor document URL of a local account, as peers fetch it.
 pub fn actor_of(state: &AppState, username: &str, uri: Option<&str>) -> String {
@@ -624,6 +629,9 @@ async fn post(
         || url.path().to_owned(),
         |query| format!("{}?{query}", url.path()),
     );
+    let client = crate::remote::outbound_client(&row.inbox_url, DELIVERY_TIMEOUT)
+        .await
+        .map_err(|error| DeliveryFailure::network(error.message().to_owned()))?;
     let body = serde_json::to_vec(&row.activity).map_err(|error| error.to_string())?;
     let (uri, pem) =
         nodus_server_store::delivery::signing_key(state.store().pool(), &row.account_id)
@@ -635,11 +643,6 @@ async fn post(
         nodus_server_federation::sign("POST", &path, &host, Utc::now(), &body, &key_id, &pem)
             .map_err(|error| error.to_string())?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(concat!("nodus/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| error.to_string())?;
     let mut request = client
         .post(url)
         .header(

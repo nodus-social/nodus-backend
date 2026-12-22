@@ -37,6 +37,7 @@ use nodus_server_store::push;
 
 use nodus_server_runtime::Vapid;
 
+use crate::activitypub::validate_remote_url;
 use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -57,6 +58,10 @@ pub const ALERTS: [&str; 10] = [
     "admin.sign_up",
     "admin.report",
 ];
+
+/// How many push subscriptions one account may register. A person browses from a few
+/// devices; a cap keeps one account from registering endpoints without bound.
+pub const MAX_SUBSCRIPTIONS_PER_ACCOUNT: usize = 20;
 
 /// The entity a client reads back.
 #[derive(Debug, Serialize)]
@@ -124,6 +129,9 @@ pub async fn create(
     let vapid = require_vapid(&state)?;
     let input = parse_body(&headers, &body)?;
     let endpoint = required(&input.subscription.endpoint, "subscription[endpoint]")?;
+    validate_remote_url(endpoint).map_err(|_| {
+        ApiError::unprocessable("subscription[endpoint] must be a public HTTPS URL")
+    })?;
     let p256dh = required(
         &input.subscription.keys.p256dh,
         "subscription[keys][p256dh]",
@@ -133,6 +141,14 @@ pub async fn create(
         .map_err(|error| ApiError::unprocessable(format!("subscription keys: {error}")))?;
     let alerts = resolve_alerts(&input.data.alerts, None)?;
     let user_agent = user_agent(&headers);
+
+    let subscriptions = push::list(state.store().pool(), &auth.0.account.id).await?;
+    let known_endpoint = subscriptions.iter().any(|row| row.endpoint == endpoint);
+    if !known_endpoint && subscriptions.len() >= MAX_SUBSCRIPTIONS_PER_ACCOUNT {
+        return Err(ApiError::unprocessable(format!(
+            "An account may have at most {MAX_SUBSCRIPTIONS_PER_ACCOUNT} push subscriptions"
+        )));
+    }
 
     let row = push::upsert(
         state.store().pool(),
