@@ -2,10 +2,10 @@
 //! already has a password, and the link the outbox was asked to deliver.
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
-use nodus_auth::store::PgAuthStore;
-use nodus_auth::{hash_password, AppState, EmailConfirmation};
+use nodus_auth::store::{AuthStore, PgAuthStore};
+use nodus_auth::{hash_password, totp, AppState, EmailConfirmation};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -59,12 +59,12 @@ pub async fn csrf(app: &axum::Router, uri: &str) -> (String, String) {
     (cookie, token)
 }
 
-pub async fn post_form_full(
+pub async fn post_form_with_cookies(
     app: &axum::Router,
     uri: &str,
-    cookie: &str,
+    cookies: &str,
     form: &[(&str, &str)],
-) -> (StatusCode, Vec<u8>, Option<String>) {
+) -> (StatusCode, Vec<u8>, HeaderMap) {
     let encoded = form
         .iter()
         .fold(
@@ -79,19 +79,37 @@ pub async fn post_form_full(
     let request = Request::builder()
         .method("POST")
         .uri(uri)
-        .header(header::COOKIE, format!("nodus_csrf={cookie}"))
+        .header(header::COOKIE, cookies)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(encoded))
         .expect("build request");
     let response = app.clone().oneshot(request).await.expect("send request");
-    let session = response
-        .headers()
+    let headers = response.headers().clone();
+    let (status, page) = body(response).await;
+    (status, page, headers)
+}
+
+/// The named cookie's value, if the response set it.
+pub fn response_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .find_map(|value| value.strip_prefix("nodus_auth="))
-        .map(|value| value.split(';').next().unwrap_or_default().to_owned());
-    let (status, page) = body(response).await;
+        .find_map(|value| {
+            let (key, rest) = value.split_once('=')?;
+            (key.trim() == name).then(|| rest.split(';').next().unwrap_or_default().to_owned())
+        })
+}
+
+pub async fn post_form_full(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    form: &[(&str, &str)],
+) -> (StatusCode, Vec<u8>, Option<String>) {
+    let (status, page, headers) =
+        post_form_with_cookies(app, uri, &format!("nodus_csrf={cookie}"), form).await;
+    let session = response_cookie(&headers, "nodus_auth");
     (status, page, session)
 }
 
@@ -141,6 +159,47 @@ pub async fn create_session(pool: &PgPool, account_id: &str, token: &str) {
     .execute(pool)
     .await
     .expect("insert session");
+}
+
+/// Turns on a confirmed authenticator and returns its secret and the step it spent.
+pub async fn activate_two_factor(pool: &PgPool, account_id: &str) -> (String, u64) {
+    let store = PgAuthStore::new(pool.clone());
+    let secret = totp::generate_secret();
+    let step = totp::step_at(chrono::Utc::now().timestamp());
+    store
+        .start_totp_enrolment(account_id, &secret)
+        .await
+        .expect("enrol");
+    store
+        .confirm_totp(
+            account_id,
+            i64::try_from(step).expect("step fits an i64"),
+            &[],
+        )
+        .await
+        .expect("confirm");
+    (secret, step)
+}
+
+pub async fn issue_oauth_token(pool: &PgPool, account_id: &str, token_hash: &str) {
+    sqlx::query(
+        "INSERT INTO oauth_app (id, client_id, client_secret_hash, name, redirect_uris, scopes) \
+         VALUES ('app-1', 'client-1', 'unused', 'Test app', '{}', ARRAY['read']) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .expect("insert oauth app");
+    sqlx::query(
+        "INSERT INTO oauth_token (id, app_id, account_id, token_hash, scopes) \
+         VALUES ($1, 'app-1', $2, $3, ARRAY['read'])",
+    )
+    .bind(ulid::Ulid::new().to_string())
+    .bind(account_id)
+    .bind(token_hash)
+    .execute(pool)
+    .await
+    .expect("insert oauth token");
 }
 
 pub async fn request_reset(app: &axum::Router, email: &str) -> (StatusCode, Vec<u8>) {
