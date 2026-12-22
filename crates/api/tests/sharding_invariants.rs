@@ -144,8 +144,9 @@ const TABLES: &[Table] = &[
     // QUESTION: `0067` postdates the roster. Keyed by email, like `email_domain_block`; the
     // account may not exist, which is the point of a reset request.
     Table { name: "password_reset_attempt", bucket: Bucket::GlobalReplicated, why: "Reset rate limit keyed by email; names no account." },
-    // QUESTION: `0071` postdates the roster. Instance-wide relay subscriptions; no account.
-    Table { name: "relay", bucket: Bucket::GlobalReplicated, why: "Instance's own relay subscriptions; names no local account." },
+    // QUESTION: `0071` postdates the roster. Instance-wide relay subscriptions; `account_id`
+    // from `0073` names the admin whose key signs the Follow/Undo, not the row's owner.
+    Table { name: "relay", bucket: Bucket::GlobalReplicated, why: "Instance's own relay subscriptions; `account_id` is the subscribing admin pointer, not an owner." },
 
     // §2.3 CROSS-SHARD-BY-DESIGN (18).
     Table { name: "account_relation", bucket: Bucket::CrossShardByDesign, why: "Two accounts; blocks must be readable from both sides." },
@@ -300,6 +301,7 @@ const EDGES: &[Edge] = &[
     Edge { child: "escalation_policy", column: "updated_by", parent: "account", rule: Rule::Soft },
     Edge { child: "domain_pause", column: "created_by", parent: "account", rule: Rule::Soft },
     Edge { child: "push_outbox", column: "notification_id", parent: "notification", rule: Rule::SameShard },
+    Edge { child: "relay", column: "account_id", parent: "account", rule: Rule::Soft },
     Edge { child: "library_progress", column: "account_id", parent: "account", rule: Rule::SameShard },
     Edge { child: "library_progress", column: "library_id", parent: "library", rule: Rule::Soft },
     Edge { child: "library_progress", column: "status_id", parent: "status", rule: Rule::Soft },

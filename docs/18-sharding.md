@@ -305,7 +305,7 @@ is created.
 | `email_outbox` | `0065` | GLOBAL-REPLICATED | Addressed before an account is confirmed; one SMTP egress.** |
 | `password_reset_attempt` | `0067` | GLOBAL-REPLICATED | Keyed by address, so it exists before an account is known.** |
 | `ip_block` | `0063` | GLOBAL-REPLICATED | Instance-wide address policy, evaluated at every door. |
-| `relay` | `0071` | GLOBAL-REPLICATED | Instance's own relay subscriptions; names no local account. |
+| `relay` | `0071` | GLOBAL-REPLICATED | Instance's own relay subscriptions; `account_id` (`0073`) points at the subscribing admin's key, not an owner. |
 
 ** The two rows that disagree with the "a queue every worker polls is global" reading are
 both here on purpose, and the tension is real: `push_outbox` is a queue too. It stays affine

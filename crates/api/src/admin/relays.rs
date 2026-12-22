@@ -1,9 +1,11 @@
 //! Relays: the instance's own subscriptions to relays that carry the wider fediverse.
 //!
-//! A relay is not an account, so nothing here takes an account id except the queue's: the
-//! `Follow` is delivered by the queue, which signs with a local account's key, and the staff
-//! member who subscribed is that account. Once the relay answers `Accept` or `Reject`, the
-//! inbox moves the row's state and the console shows "waiting for the relay" no longer.
+//! A relay is not an account, so the row owns no person: the `Follow` is delivered by the
+//! queue, which signs with a local account's key, and the staff member who subscribed is
+//! that account. Its id is stored on the row so an `Undo` sent by a different admin still
+//! names and signs as the actor the relay accepted. Once the relay answers `Accept` or
+//! `Reject`, the inbox moves the row's state and the console shows "waiting for the relay"
+//! no longer.
 
 use axum::extract::{Path, State};
 use axum::routing::{delete, get};
@@ -73,7 +75,7 @@ async fn subscribe(
             "a relay inbox is an https URL with a host",
         ));
     }
-    let account = &auth.0.account;
+    let account = crate::activitypub::ensure_identity(&state, auth.0.account.clone()).await?;
     let actor = outbox::actor_of(&state, &account.username, account.uri.as_deref());
     let follow = outbox::relay_follow(&actor, inbox);
     let Some(follow_id) = follow.get("id").and_then(serde_json::Value::as_str) else {
@@ -86,6 +88,7 @@ async fn subscribe(
         state.store().pool(),
         &NewRelay {
             actor_uri: inbox,
+            account_id: &account.id,
             follow_activity_id: follow_id,
         },
     )
@@ -122,7 +125,19 @@ async fn unsubscribe(
     let Some(row) = relay::by_id(state.store().pool(), &id).await? else {
         return Err(ApiError::not_found("that relay is not subscribed"));
     };
-    let account = &auth.0.account;
+    // The relay only accepts an `Undo` from the actor whose `Follow` it stored, so withdraw
+    // with the subscribing account even when a different admin is at the console. Legacy
+    // rows and rows whose account was purged have no id to reuse and fall back to the
+    // current admin, which is what the console always did before.
+    let account = match row.account_id.as_deref() {
+        Some(subscriber_id) => state.store().account(subscriber_id).await?,
+        None => None,
+    };
+    let account = match account {
+        Some(account) => account,
+        None => auth.0.account.clone(),
+    };
+    let account = crate::activitypub::ensure_identity(&state, account).await?;
     if let Some(follow_id) = row.follow_activity_id.as_deref() {
         let actor = outbox::actor_of(&state, &account.username, account.uri.as_deref());
         let undo = outbox::relay_undo(&actor, &row.actor_uri, follow_id);

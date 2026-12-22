@@ -421,7 +421,8 @@ pub fn relay_undo(actor: &str, relay_uri: &str, follow_id: &str) -> Value {
 /// Queues an already-built relay activity for the relay's inbox.
 ///
 /// The queue is the only delivery path: a relay that is down must not fail the console
-/// request, and the worker signs the activity with the subscribing account's key.
+/// request, and the worker signs the activity with the subscribing account's key, minting
+/// the account's actor identity first when the account has never been fetched.
 pub async fn queue_relay(
     state: &AppState,
     account_id: &str,
@@ -633,6 +634,17 @@ async fn post(
         .await
         .map_err(|error| DeliveryFailure::network(error.message().to_owned()))?;
     let body = serde_json::to_vec(&row.activity).map_err(|error| error.to_string())?;
+    // An account whose actor document was never fetched has no key yet; mint it here so a
+    // fresh account's first delivery can be signed instead of failing forever.
+    let account = state
+        .store()
+        .account(&row.account_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "this account no longer exists".to_owned())?;
+    crate::activitypub::ensure_identity(state, account)
+        .await
+        .map_err(|error| error.message().to_owned())?;
     let (uri, pem) =
         nodus_server_store::delivery::signing_key(state.store().pool(), &row.account_id)
             .await

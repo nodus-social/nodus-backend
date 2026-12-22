@@ -326,6 +326,103 @@ async fn a_queued_activity_arrives_signed_and_is_marked_delivered() {
 }
 
 #[tokio::test]
+async fn a_fresh_account_gets_a_signing_key_before_its_delivery_is_signed() {
+    allow_loopback_stub();
+    run_db_test(|store, _app| async move {
+        let pool = store.pool().clone();
+        let author = create_account(&pool, "fresh-author").await;
+        let username = username_of(&pool, &author).await;
+        let before: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT uri, private_key_pem FROM account WHERE id = $1")
+                .bind(&author)
+                .fetch_one(&pool)
+                .await
+                .expect("fresh account row");
+        assert_eq!(
+            before,
+            (None, None),
+            "the account starts without an actor key"
+        );
+
+        let stub = Stub {
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let router = Router::new()
+            .route("/inbox", post(record))
+            .with_state(stub.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let activity = json!({
+            "id": "https://social.test/users/fresh#follows/1",
+            "type": "Follow",
+            "actor": format!("https://social.test/users/{username}"),
+            "object": "https://remote.test/users/first",
+        });
+        let inbox = format!("http://{address}/inbox");
+        nodus_server_store::delivery::enqueue(
+            &pool,
+            &author,
+            &activity,
+            std::slice::from_ref(&inbox),
+        )
+        .await
+        .expect("enqueue");
+
+        let state = AppState::new(store.clone(), instance_config());
+        assert!(
+            nodus_server_api::outbox::deliver_once(&state)
+                .await
+                .expect("delivery"),
+            "there was work to do"
+        );
+
+        let seen = stub.seen.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 1, "the fresh account's delivery must go out");
+        let signature = seen[0]
+            .0
+            .get("signature")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            signature.contains(&format!(
+                "keyId=\"https://social.test/users/{username}#main-key\""
+            )),
+            "the minted key signs the delivery: {signature}"
+        );
+
+        let after: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT uri, private_key_pem FROM account WHERE id = $1")
+                .bind(&author)
+                .fetch_one(&pool)
+                .await
+                .expect("account row after delivery");
+        assert_eq!(
+            after.0,
+            Some(format!("https://social.test/users/{username}")),
+            "the actor identity is written beside the key"
+        );
+        assert!(
+            after
+                .1
+                .as_deref()
+                .is_some_and(|pem| pem.contains("PRIVATE KEY")),
+            "the account has a private key after delivery"
+        );
+        let pending = nodus_server_store::delivery::pending(&pool, 10)
+            .await
+            .expect("pending");
+        assert!(pending.is_empty(), "the delivery was marked done");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_failed_delivery_keeps_its_error_and_waits() {
     allow_loopback_stub();
     run_db_test(|store, _app| async move {

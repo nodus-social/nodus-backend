@@ -637,8 +637,10 @@ async fn ingest_activity(state: &AppState, activity: &Activity) -> ApiResult<()>
 ///
 /// The relay echoes the `Follow` id as the activity's object, which is why it is stored:
 /// the answer is matched by that id rather than by an actor URL a relay may spell its own
-/// way. `false` means no subscription names that `Follow`, so the activity is not ours and
-/// the caller can ignore it as it did before.
+/// way. Only a pending subscription's own relay host can answer it: the id is deterministic,
+/// so without that check any remote actor could flip a subscription's state. `false` means
+/// no subscription names that `Follow`, so the activity is not ours and the caller can
+/// ignore it as it did before.
 async fn relay_answer(state: &AppState, activity: &Activity) -> ApiResult<bool> {
     let Some(follow_id) = follow_id_of(activity) else {
         return Ok(false);
@@ -646,6 +648,16 @@ async fn relay_answer(state: &AppState, activity: &Activity) -> ApiResult<bool> 
     let Some(row) = relay::by_follow_activity(state.store().pool(), follow_id).await? else {
         return Ok(false);
     };
+    if row.state != relay::PENDING || !same_host(&row.actor_uri, &activity.actor) {
+        tracing::warn!(
+            relay = %row.actor_uri,
+            actor = %activity.actor,
+            state = %row.state,
+            kind = %activity.kind.as_str(),
+            "ignored a relay answer that does not match a pending subscription"
+        );
+        return Ok(true);
+    }
     let accepted = activity.kind == ActivityKind::Accept;
     let state_name = if accepted {
         relay::ACCEPTED
@@ -673,16 +685,18 @@ fn follow_id_of(activity: &Activity) -> Option<&str> {
     }
 }
 
-/// Whether this `Announce` came from a relay we are subscribed to.
+/// Whether this `Announce` came from the accepted relay itself.
 ///
 /// Ingesting what a relay announces is a separate slice. Until then the activity is
 /// acknowledged with a log line naming that gap, so the relay stops retrying and an
-/// operator can see the traffic arriving rather than wonder where it went.
+/// operator can see the traffic arriving rather than wonder where it went. Only an accepted
+/// subscription's exact actor is dropped here: matching by host would swallow an ordinary
+/// boost from every account on the relay's instance.
 async fn relay_announce(state: &AppState, activity: &Activity) -> ApiResult<bool> {
     let subscribed = relay::list(state.store().pool())
         .await?
         .into_iter()
-        .any(|row| row.actor_uri == activity.actor || same_host(&row.actor_uri, &activity.actor));
+        .any(|row| row.state == relay::ACCEPTED && row.actor_uri == activity.actor);
     if !subscribed {
         return Ok(false);
     }
@@ -695,8 +709,8 @@ async fn relay_announce(state: &AppState, activity: &Activity) -> ApiResult<bool
 
 /// Whether two URLs name the same host.
 ///
-/// A relay's inbox and the actor it announces from need not be the same URL, so the host is
-/// the strongest match available without fetching the relay's actor document.
+/// A relay's inbox and the actor that answers a `Follow` need not be the same URL, so the
+/// host is the strongest match available without fetching the relay's actor document.
 fn same_host(left: &str, right: &str) -> bool {
     let host = |raw: &str| {
         url::Url::parse(raw)

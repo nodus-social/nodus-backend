@@ -1,9 +1,11 @@
 //! Relay subscriptions: the instance's own `Follow` of a relay actor.
 //!
-//! These rows name no account — a relay is instance infrastructure, not a person — and are
-//! read by the shared inbox and by the staff console. The state is a one-way walk from
-//! `pending` to `accepted` or `rejected`, and the `Follow`'s id is kept because the `Undo`
-//! that unsubscribes has to name the very activity the relay stored.
+//! A relay is instance infrastructure, not a person, but the `Follow` and `Undo` that manage
+//! a subscription are queued and signed by the local account that sent them. The row keeps
+//! that account id so another admin can withdraw the same `Follow` as the same actor. The
+//! state is a one-way walk from `pending` to `accepted` or `rejected`, and the `Follow`'s id
+//! is kept because the `Undo` that unsubscribes has to name the very activity the relay
+//! stored.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -26,6 +28,9 @@ pub struct RelayRow {
     /// The relay URL the `Follow` is addressed to and names as its object; the delivery
     /// target too, because a relay is reached at the same URL it is addressed by.
     pub actor_uri: String,
+    /// The local account that queued the `Follow`; `None` for rows written before this was
+    /// remembered or after the account was purged.
+    pub account_id: Option<String>,
     pub state: String,
     pub follow_activity_id: Option<String>,
     pub last_attempt_at: Option<DateTime<Utc>>,
@@ -33,13 +38,14 @@ pub struct RelayRow {
     pub updated_at: DateTime<Utc>,
 }
 
-const COLUMNS: &str = "id, actor_uri, state, follow_activity_id, last_attempt_at, \
-     created_at, updated_at";
+const COLUMNS: &str = "id, actor_uri, account_id, state, follow_activity_id, \
+     last_attempt_at, created_at, updated_at";
 
 /// What subscribing needs before the row exists.
 #[derive(Debug, Clone)]
 pub struct NewRelay<'a> {
     pub actor_uri: &'a str,
+    pub account_id: &'a str,
     pub follow_activity_id: &'a str,
 }
 
@@ -49,13 +55,15 @@ pub struct NewRelay<'a> {
 /// the console refuses with a sentence, so it is a value here rather than an error.
 pub async fn create(pool: &PgPool, relay: &NewRelay<'_>) -> Result<Option<RelayRow>, sqlx::Error> {
     sqlx::query_as(&format!(
-        "INSERT INTO relay (id, actor_uri, state, follow_activity_id, last_attempt_at) \
-         VALUES ($1, $2, $3, $4, now()) \
+        "INSERT INTO relay (id, actor_uri, account_id, state, follow_activity_id, \
+                             last_attempt_at) \
+         VALUES ($1, $2, $3, $4, $5, now()) \
          ON CONFLICT (actor_uri) DO NOTHING \
          RETURNING {COLUMNS}"
     ))
     .bind(Ulid::new().to_string())
     .bind(relay.actor_uri)
+    .bind(relay.account_id)
     .bind(PENDING)
     .bind(relay.follow_activity_id)
     .fetch_optional(pool)
