@@ -19,8 +19,8 @@ use crate::password_reset_mail::reset_message;
 use crate::password_reset_pages::{gone_page, notice_page, request_form, reset_form};
 use crate::store::AuthStore;
 use crate::{
-    csrf_cookie, ensure_csrf, has_valid_csrf, hash_password, issue_session, validated_password,
-    AppState, Peer,
+    csrf_cookie, ensure_csrf, has_valid_csrf, hash_password, issue_session, two_factor_cookie,
+    validated_password, AppState, Peer, CHALLENGE_MINUTES,
 };
 
 /// Long enough to survive a slow mail queue, short enough that a link found in an old
@@ -148,12 +148,12 @@ pub async fn form_submit<S: AuthStore>(
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    let token_hash = token_hash(&token);
+    let reset_hash = token_hash(&token);
     // Check the link before the password so an expired link says "expired" rather than
     // handing back a form whose only possible next attempt will also expire.
     if state
         .store
-        .password_reset_account(&token_hash)
+        .password_reset_account(&reset_hash)
         .await
         .ok()
         .flatten()
@@ -174,16 +174,42 @@ pub async fn form_submit<S: AuthStore>(
     };
     let Some(account_id) = state
         .store
-        .complete_password_reset(&token_hash, &password_hash)
+        .complete_password_reset(&reset_hash, &password_hash)
         .await
         .ok()
         .flatten()
     else {
         return gone_page();
     };
-    // Every session was deleted in the same transaction. The one minted here is therefore
-    // the only surviving session for the account; if minting fails, the account is left
-    // signed out everywhere, which is the safe side of that failure.
+    // A confirmed authenticator moves the reset to a challenge, exactly as it does a
+    // password login: the new password alone must not mint a session. Every session was
+    // deleted in the same transaction, so the challenge and its eventual session are the
+    // only keys the reset leaves.
+    let totp = state.store.totp_state(&account_id).await.ok().flatten();
+    if totp.is_some_and(|state| state.confirmed) {
+        let challenge = opaque_token();
+        let expiry = Utc::now() + Duration::minutes(CHALLENGE_MINUTES);
+        if state
+            .store
+            .create_2fa_challenge(&token_hash(&challenge), &account_id, expiry)
+            .await
+            .is_err()
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "password changed, but a sign-in challenge could not be stored",
+            )
+                .into_response();
+        }
+        return (
+            jar.add(two_factor_cookie(challenge, state.config.secure_cookies)),
+            Redirect::to("/auth/2fa"),
+        )
+            .into_response();
+    }
+    // The one session minted here is therefore the only surviving session for the
+    // account; if minting fails, the account is left signed out everywhere, which is the
+    // safe side of that failure.
     let Ok(cookie) = issue_session(&state, &account_id, &headers, peer).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

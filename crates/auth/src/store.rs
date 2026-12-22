@@ -346,7 +346,8 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         token_hash: &str,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send;
 
-    /// Spends the token, replaces the password and removes every session for the account.
+    /// Spends the token, replaces the password, removes every session and revokes every
+    /// active OAuth token for the account.
     ///
     /// Deleting all sessions in this transaction is deliberate: if the caller then fails
     /// to mint the new session, the account is still safe, whereas deleting "all but the
@@ -1240,12 +1241,22 @@ impl AuthStore for PgAuthStore {
         .execute(&mut *tx)
         .await?;
         // A reset that leaves the stolen session alive is theatre. Every browser session
-        // goes; the handler mints the reset's own session after this commits, so the only
-        // surviving key is the one created from the new password.
+        // goes; the handler mints the reset's own session (or its second-factor challenge)
+        // after this commits, so the only surviving keys are the ones created from the new
+        // password.
         sqlx::query("DELETE FROM auth_session WHERE account_id = $1")
             .bind(&account_id)
             .execute(&mut *tx)
             .await?;
+        // Bearer tokens are keys to the same account. Revoking them here means a stolen
+        // token dies with the password it was taken alongside.
+        sqlx::query(
+            "UPDATE oauth_token SET revoked_at = now() \
+             WHERE account_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(&account_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE password_reset SET used_at = now() \
              WHERE account_id = $1 AND token_hash <> $2 AND used_at IS NULL",
