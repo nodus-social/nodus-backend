@@ -10,6 +10,7 @@ pub mod content;
 pub mod id;
 pub mod instance;
 pub mod limits;
+pub mod mime;
 pub mod pagination;
 pub mod visibility;
 

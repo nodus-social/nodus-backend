@@ -501,6 +501,49 @@ async fn attach_object_copies_the_digest_and_outlives_the_object(pool: PgPool) {
     );
 }
 
+/// The store itself refuses to turn active content into a media attachment, even if a
+/// row was written with an active type before the upload path started sniffing bytes.
+#[sqlx::test(migrations = "./migrations")]
+async fn attach_object_refuses_a_type_outside_the_media_allowlist(pool: PgPool) {
+    let alice = seed_account(&pool, "alice").await;
+
+    for (filename, mime_type) in [
+        ("evil.html", "text/html"),
+        ("evil.svg", "image/svg+xml"),
+        ("notes.txt", "text/plain"),
+    ] {
+        let object = drive::create_object(&pool, &alice, None, filename, mime_type, SHA_A, 8)
+            .await
+            .expect("object");
+        assert!(
+            drive::attach_object(&pool, &alice, object.id, None, "", None, None)
+                .await
+                .expect("attach")
+                .is_none(),
+            "{mime_type} must not become an attachment"
+        );
+    }
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM media_attachment WHERE account_id = $1")
+            .bind(&alice)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(count, 0);
+
+    let image = drive::create_object(&pool, &alice, None, "ok.png", "image/png", SHA_B, 8)
+        .await
+        .expect("object");
+    assert!(
+        drive::attach_object(&pool, &alice, image.id, None, "", None, None)
+            .await
+            .expect("attach")
+            .is_some(),
+        "an allowlisted media type still attaches"
+    );
+}
+
 /// Detaching is not deleting: when the post goes, the file stays where the drive put it.
 #[sqlx::test(migrations = "./migrations")]
 async fn deleting_the_status_leaves_the_drive_object_intact(pool: PgPool) {

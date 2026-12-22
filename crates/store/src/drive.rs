@@ -708,6 +708,7 @@ pub(crate) async fn attach_object_tx(
                 object.id, now() \
            FROM drive_object object \
           WHERE object.account_id = $3 AND object.id = $4 \
+            AND lower(object.mime_type) = ANY($8) \
          RETURNING id",
     )
     .bind(nodus_server_core::Id::new().to_string())
@@ -717,6 +718,7 @@ pub(crate) async fn attach_object_tx(
     .bind(alt_text)
     .bind(blurhash)
     .bind(focus)
+    .bind(nodus_server_core::mime::ATTACHABLE_MEDIA_TYPES)
     .fetch_optional(&mut *connection)
     .await
 }

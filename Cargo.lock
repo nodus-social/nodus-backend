@@ -2912,6 +2912,7 @@ dependencies = [
  "axum 0.8.9",
  "blurhash",
  "image",
+ "nodus-server-core",
  "nodus-server-runtime",
  "nodus-server-store",
  "nodus-server-transport",
