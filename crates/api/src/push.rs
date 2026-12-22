@@ -129,6 +129,8 @@ pub async fn create(
         "subscription[keys][p256dh]",
     )?;
     let auth_key = required(&input.subscription.keys.auth, "subscription[keys][auth]")?;
+    crate::webpush::validate_keys(p256dh, auth_key)
+        .map_err(|error| ApiError::unprocessable(format!("subscription keys: {error}")))?;
     let alerts = resolve_alerts(&input.data.alerts, None)?;
     let user_agent = user_agent(&headers);
 
@@ -180,6 +182,10 @@ pub async fn update(
 
 /// `DELETE /api/v1/push/subscription` — `204` even when there was nothing to remove.
 ///
+/// A body naming `subscription[endpoint]` removes that device's row. Standard Mastodon
+/// clients send an empty body instead; that removes every subscription the account has,
+/// since the route names no device.
+///
 /// Deleting a subscription must succeed even when push is off: a client trying to undo a
 /// subscription on a server that stopped advertising the key should succeed, otherwise the
 /// row becomes undeletable.
@@ -192,8 +198,14 @@ pub async fn destroy(
     auth.require_scope("push")?;
     // No require_vapid: DELETE must work even when push is off.
     let input = parse_body(&headers, &body)?;
-    let endpoint = required(&input.subscription.endpoint, "subscription[endpoint]")?;
-    push::delete(state.store().pool(), &auth.0.account.id, endpoint).await?;
+    let endpoint = input.subscription.endpoint.trim();
+    if endpoint.is_empty() {
+        for row in push::list(state.store().pool(), &auth.0.account.id).await? {
+            push::delete(state.store().pool(), &row.account_id, &row.endpoint).await?;
+        }
+    } else {
+        push::delete(state.store().pool(), &auth.0.account.id, endpoint).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
