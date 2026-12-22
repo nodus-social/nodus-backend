@@ -77,6 +77,25 @@ fn authorize_collection(collection: &str, viewer_id: &str) -> ApiResult<()> {
     Err(ApiError::unprocessable("unknown collection"))
 }
 
+/// The scope one batch call reads with, named per verb rather than per batch: a `push`-only
+/// or `write`-only token asking for a status or a timeline reads the same rows the Mastodon
+/// routes guard with `read:statuses`, and an account lookup the ones behind `read:accounts`.
+fn scope_of(verb: &Verb) -> &'static str {
+    match verb {
+        Verb::Account { .. } => "read:accounts",
+        Verb::Status { .. } | Verb::Context { .. } | Verb::Timeline { .. } => "read:statuses",
+    }
+}
+
+/// Authorises every call before any of them runs: a batch is one request, so a single call
+/// the token cannot make refuses the batch rather than half-answering it.
+fn authorize_calls(auth: &Auth, calls: &[BatchCall]) -> ApiResult<()> {
+    for call in calls {
+        auth.require_scope(scope_of(&call.call))?;
+    }
+    Ok(())
+}
+
 /// `GET /api/v1/nodus/events` — retired, and answered rather than removed.
 ///
 /// It was the nodus-1 SSE tail of the same `events` table `/api/v1/streaming` now tails,
@@ -123,11 +142,12 @@ async fn batch(
     if calls.len() > 20 {
         return Err(ApiError::unprocessable("at most 20 calls per batch"));
     }
+    authorize_calls(&auth, &calls)?;
     let mut results = Vec::with_capacity(calls.len());
     for call in calls {
         let (value, error) = match call.call {
             Verb::Account { id } => match state.store().account(&id).await? {
-                Some(account) => {
+                Some(account) if account.deleted_at.is_none() => {
                     let pictures = state
                         .store()
                         .batch()
@@ -147,7 +167,7 @@ async fn batch(
                         None,
                     )
                 }
-                None => (None, Some("account not found".to_owned())),
+                _ => (None, Some("account not found".to_owned())),
             },
             Verb::Status { id } => match statuses::by_id(state.store().pool(), &id).await? {
                 Some(row) if crate::statuses::can_view(&state, Some(&auth), &row).await? => {
@@ -183,7 +203,15 @@ async fn batch(
                     );
                 }
                 let local = !name.contains("global") && !name.contains("federated");
-                let page = statuses::public_page(state.store().pool(), params, local, None).await?;
+                // The viewer is passed through so the hosts they blocked are hidden here
+                // exactly as they are on `/api/v1/timelines/public`.
+                let page = statuses::public_page(
+                    state.store().pool(),
+                    params,
+                    local,
+                    Some(&auth.0.account.id),
+                )
+                .await?;
                 let author_ids: Vec<String> = page
                     .items
                     .iter()
@@ -246,6 +274,7 @@ async fn root(
     auth: Auth,
     axum::extract::Query(query): axum::extract::Query<RootQuery>,
 ) -> ApiResult<Json<SyncRoot>> {
+    auth.require_scope("read:statuses")?;
     authorize_collection(&query.collection, &auth.0.account.id)?;
     let hash = events::root(state.store().pool(), &query.collection)
         .await?
@@ -274,6 +303,7 @@ async fn diff(
     if body.collection.trim().is_empty() || body.since.trim().is_empty() {
         return Err(ApiError::unprocessable("collection and since are required"));
     }
+    auth.require_scope("read:statuses")?;
     authorize_collection(&body.collection, &auth.0.account.id)?;
     let to = events::root(state.store().pool(), &body.collection)
         .await?

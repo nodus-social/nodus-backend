@@ -72,7 +72,11 @@ also compile the extension crate out; the capability document is then absent.
 ```
 
 - Every call runs with the batch request's bearer token and scopes; a call cannot
-  override `Authorization`.
+  override `Authorization`. The scopes are the Mastodon ones the same data is guarded
+  with: `read:accounts` for `account`, `read:statuses` for `status`, `context` and
+  `timeline`. A batch naming a verb the token cannot read is refused with `403` before
+  any of its calls runs, and so are `sync/root` and `sync/diff` without
+  `read:statuses`.
 - Independent calls run concurrently. `after` names earlier call ids and creates a
   dependency; a cycle is a `422` and no call runs.
 - At most 20 calls, 1 MiB of request bodies, and one 5 s deadline for the batch.

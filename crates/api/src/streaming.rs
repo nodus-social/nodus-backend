@@ -71,6 +71,18 @@ impl Kind {
         }
     }
 
+    /// The scope this stream is read with. Mastodon's `user` stream is the account's whole
+    /// read surface, and the two narrower streams answer to the granular grant that names
+    /// them, so a `read:notifications`-only token cannot open the home timeline or the
+    /// direct conversations that ride on it.
+    fn scope(self) -> &'static str {
+        match self {
+            Self::User => "read",
+            Self::Notification => "read:notifications",
+            Self::Home => "read:statuses",
+        }
+    }
+
     fn wants(self, event: &LiveEvent) -> bool {
         match self {
             Self::User => true,
@@ -105,21 +117,15 @@ async fn stream(
         .or_else(|| header_token(&headers))
         .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
     let auth = Auth(authenticate(&state, token, peer).await?);
-    // A stream is read-only, so any read grant is enough; requiring the bare `read` scope
-    // would reject the granular tokens this instance issues (`read:notifications`,
-    // `read:statuses`).
-    if !["read", "read:notifications", "read:statuses"]
-        .iter()
-        .any(|scope| auth.0.allows(scope))
-    {
-        return Err(ApiError::forbidden("This action requires the read scope"));
-    }
+    auth.require_scope(kind.scope())?;
+    let token_digest = crate::auth::token_digest(token);
 
     let subscription = live::subscribe_account(&auth.0.account.id);
     let live = Live {
         state,
         auth,
         kind,
+        token_digest,
         subscription,
         shutdown: live::shutdown(),
         ticker: time::interval_at(Instant::now() + keepalive_period(), keepalive_period()),
@@ -158,6 +164,9 @@ struct Live {
     state: AppState,
     auth: Auth,
     kind: Kind,
+    /// The digest of the token that opened the stream, so the open stream can keep asking
+    /// whether that token would still be accepted.
+    token_digest: String,
     subscription: Subscription,
     shutdown: Option<watch::Receiver<bool>>,
     ticker: time::Interval,
@@ -206,6 +215,14 @@ async fn next(mut live: Live) -> Option<(Result<Bytes, Infallible>, Live)> {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             },
             _ = live.ticker.tick() => {
+                // A stream outlives the request that opened it: the token can be revoked, or
+                // the account suspended, while the connection sits idle. The keepalive beat
+                // is where the question is asked again — a stream whose token would no
+                // longer be accepted closes instead of staying a way to read what it may no
+                // longer read.
+                if !still_accepted(&live.state, &live.token_digest).await {
+                    return None;
+                }
                 return Some((
                     Ok(Bytes::from_static(b":keepalive\n\n")),
                     live,
@@ -213,6 +230,18 @@ async fn next(mut live: Live) -> Option<(Result<Bytes, Infallible>, Live)> {
             }
         }
     }
+}
+
+/// Whether the token that opened a stream is still one the server would accept.
+///
+/// [`nodus_server_store::accounts::verify_token`] is the same predicate the request was
+/// admitted with, so a revoked token, a suspended or deleted account and a withdrawal of
+/// approval all answer `false` here exactly as they answer `401` on a fresh request.
+async fn still_accepted(state: &AppState, token_digest: &str) -> bool {
+    matches!(
+        nodus_server_store::accounts::verify_token(state.store().pool(), token_digest).await,
+        Ok(Some(_))
+    )
 }
 
 /// Resolves once the process is shutting down; pending forever when no signal is installed.

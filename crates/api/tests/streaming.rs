@@ -163,7 +163,9 @@ async fn a_notification_arrives_as_one_mastodon_event_and_the_stream_closes() {
         let pool = store.pool().clone();
         let reader = create_account(&pool, "reader").await;
         let sender = create_account(&pool, "sender").await;
-        let token = create_token(&pool, &reader, &["read:notifications"]).await;
+        // `stream=user` is the account's whole read surface, so it asks for `read`; the
+        // granular grants answer for the narrower streams instead (see `tests/issue_24.rs`).
+        let token = create_token(&pool, &reader, &["read"]).await;
         let baseline = nodus_server_store::live::live_streams();
 
         // The query-parameter token is the path an `EventSource` takes: no headers.

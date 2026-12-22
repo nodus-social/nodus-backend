@@ -16,7 +16,6 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use nodus_server_core::id::Id;
 use nodus_server_core::limits::STATUS_MAX_CHARS;
@@ -24,12 +23,12 @@ use nodus_server_core::pagination::{PageParams, PageSize};
 use nodus_server_core::Visibility;
 use nodus_server_sdk::misskey::api::{File, Meta, Note, NoteVisibility, User};
 use nodus_server_sdk::misskey::Reaction;
-use nodus_server_store::accounts::{self, AccountRow, Authenticated};
+use nodus_server_store::accounts::{self, AccountRow};
 use nodus_server_store::media::{self, MediaRow};
 use nodus_server_store::statuses::{self, StatusRow};
 use nodus_server_store::{events, external_ids, social};
 
-use crate::auth::{require_network_access, Peer};
+use crate::auth::{Auth, Peer};
 use crate::error::{ApiError, ApiResult};
 use crate::misskey_page::{page_dialect_id, page_reads, user_for, user_for_with, PageReads};
 use crate::state::AppState;
@@ -63,18 +62,12 @@ struct TokenBody {
     i: Option<String>,
 }
 
-async fn authenticate(
-    state: &AppState,
-    token: Option<&str>,
-    peer: Peer,
-) -> ApiResult<Authenticated> {
+/// Resolves the token a Misskey client put in the body (`i`) through the same path the
+/// Mastodon routes take, and hands back the [`Auth`] that carries its scopes — the scope
+/// checks below then read the same on both dialects.
+async fn authenticate(state: &AppState, token: Option<&str>, peer: Peer) -> ApiResult<Auth> {
     let token = token.ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
-    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let account = accounts::verify_token(state.store().pool(), &digest)
-        .await?
-        .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
-    require_network_access(state, peer.0).await?;
-    Ok(account)
+    Ok(Auth(crate::auth::authenticate(state, token, peer).await?))
 }
 
 /// A note's tags and custom emoji: the page's parked read when there is one, one note's
@@ -298,7 +291,8 @@ async fn me(
     Json(body): Json<TokenBody>,
 ) -> ApiResult<Json<User>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    Ok(Json(user_for(&state, &auth.account).await?))
+    auth.require_scope("read")?;
+    Ok(Json(user_for(&state, &auth.0.account).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,7 +386,16 @@ async fn user_notes(
     let reads = page_reads(&state, &ids, std::slice::from_ref(&account.id)).await?;
     let mut notes = Vec::with_capacity(page.items.len());
     for row in &page.items {
-        notes.push(note_for(&state, row, &account, Some(&auth.account.id), Some(&reads)).await?);
+        notes.push(
+            note_for(
+                &state,
+                row,
+                &account,
+                Some(&auth.0.account.id),
+                Some(&reads),
+            )
+            .await?,
+        );
     }
     Ok(Json(notes))
 }
@@ -411,10 +414,12 @@ async fn follow_user(
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<User>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("write:follows")?;
+    crate::auth::require_confirmed_email(&state, &auth.0.account.id).await?;
     let target = resolve_account(&state, &body.user_id).await?;
     let outcome = social::follow(
         state.store().pool(),
-        &auth.account.id,
+        &auth.0.account.id,
         &target.id,
         true,
         false,
@@ -425,7 +430,7 @@ async fn follow_user(
             state.store().pool(),
             &target.id,
             "follow",
-            &auth.account.id,
+            &auth.0.account.id,
             None,
         )
         .await?;
@@ -439,8 +444,9 @@ async fn unfollow_user(
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<User>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("write:follows")?;
     let target = resolve_account(&state, &body.user_id).await?;
-    social::unfollow(state.store().pool(), &auth.account.id, &target.id).await?;
+    social::unfollow(state.store().pool(), &auth.0.account.id, &target.id).await?;
     Ok(Json(user_for(&state, &target).await?))
 }
 
@@ -458,15 +464,16 @@ async fn favorite_note(
     Json(body): Json<FavoriteBody>,
 ) -> ApiResult<Json<Note>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
-    social::favourite(state.store().pool(), &auth.account.id, &row.id).await?;
+    auth.require_scope("write:favourites")?;
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    social::favourite(state.store().pool(), &auth.0.account.id, &row.id).await?;
     let account = state
         .store()
         .account(&row.account_id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such note"))?;
     Ok(Json(
-        note_for(&state, &row, &account, Some(&auth.account.id), None).await?,
+        note_for(&state, &row, &account, Some(&auth.0.account.id), None).await?,
     ))
 }
 
@@ -476,15 +483,16 @@ async fn unfavorite_note(
     Json(body): Json<FavoriteBody>,
 ) -> ApiResult<Json<Note>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
-    social::unfavourite(state.store().pool(), &auth.account.id, &row.id).await?;
+    auth.require_scope("write:favourites")?;
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    social::unfavourite(state.store().pool(), &auth.0.account.id, &row.id).await?;
     let account = state
         .store()
         .account(&row.account_id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such note"))?;
     Ok(Json(
-        note_for(&state, &row, &account, Some(&auth.account.id), None).await?,
+        note_for(&state, &row, &account, Some(&auth.0.account.id), None).await?,
     ))
 }
 
@@ -505,10 +513,11 @@ async fn notifications(
     Json(body): Json<NotificationsBody>,
 ) -> ApiResult<Json<Vec<Value>>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("read:notifications")?;
     let limit = PageSize::clamp(body.limit, nodus_server_core::limits::PAGE_MAX);
     let rows = social::notifications(
         state.store().pool(),
-        &auth.account.id,
+        &auth.0.account.id,
         body.until_id.as_deref(),
         i64::from(limit.get()),
         &[],
@@ -526,14 +535,14 @@ async fn notifications(
                 Some(status)
                     if crate::statuses::can_view_for_viewer(
                         &state,
-                        Some(&auth.account.id),
+                        Some(&auth.0.account.id),
                         &status,
                     )
                     .await? =>
                 {
                     match state.store().account(&status.account_id).await? {
                         Some(author) => Some(
-                            note_for(&state, &status, &author, Some(&auth.account.id), None)
+                            note_for(&state, &status, &author, Some(&auth.0.account.id), None)
                                 .await?,
                         ),
                         None => None,
@@ -628,8 +637,10 @@ async fn timeline(
         ),
         Timeline::Home => {
             let auth = authenticate(state, body.i.as_deref(), peer).await?;
-            let page = statuses::home_page(state.store().pool(), &auth.account.id, params).await?;
-            (page, Some(auth.account.id))
+            auth.require_scope("read")?;
+            let page =
+                statuses::home_page(state.store().pool(), &auth.0.account.id, params).await?;
+            (page, Some(auth.0.account.id))
         }
     };
     let ids: Vec<String> = page.items.iter().map(|row| row.id.clone()).collect();
@@ -680,14 +691,14 @@ async fn show_note(
     Json(body): Json<NoteBody>,
 ) -> ApiResult<Json<Note>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     let account = state
         .store()
         .account(&row.account_id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such note"))?;
     Ok(Json(
-        note_for(&state, &row, &account, Some(&auth.account.id), None).await?,
+        note_for(&state, &row, &account, Some(&auth.0.account.id), None).await?,
     ))
 }
 
@@ -718,10 +729,12 @@ async fn create_note(
     Json(body): Json<CreateNoteBody>,
 ) -> ApiResult<Json<Note>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("write:statuses")?;
+    crate::auth::require_confirmed_email(&state, &auth.0.account.id).await?;
     let attachments = media::by_ids(state.store().pool(), &body.file_ids).await?;
     if attachments.len() != body.file_ids.len()
         || attachments.iter().any(|attachment| {
-            attachment.account_id != auth.account.id || attachment.status_id.is_some()
+            attachment.account_id != auth.0.account.id || attachment.status_id.is_some()
         })
     {
         return Err(ApiError::unprocessable("Unknown file id"));
@@ -729,9 +742,13 @@ async fn create_note(
     let media_sensitive = attachments.iter().any(|attachment| attachment.sensitive);
     let renote_target = match body.renote_id.as_deref() {
         Some(external) => {
-            let target =
-                resolve_note_target(&state, &auth.account.id, external, "No such renote target")
-                    .await?;
+            let target = resolve_note_target(
+                &state,
+                &auth.0.account.id,
+                external,
+                "No such renote target",
+            )
+            .await?;
             if !Visibility::from_str(&target.visibility).is_ok_and(Visibility::boostable) {
                 return Err(ApiError::unprocessable("This note cannot be renoted"));
             }
@@ -749,7 +766,7 @@ async fn create_note(
     let reply_target = match body.reply_id.as_deref() {
         Some(external) => {
             let reply =
-                resolve_note_target(&state, &auth.account.id, external, "No such reply target")
+                resolve_note_target(&state, &auth.0.account.id, external, "No such reply target")
                     .await?;
             Some(reply)
         }
@@ -764,7 +781,7 @@ async fn create_note(
         state.store().pool(),
         &statuses::NewStatus {
             id: &id,
-            account_id: &auth.account.id,
+            account_id: &auth.0.account.id,
             content: &text,
             content_html: &html,
             content_source: Some(&text),
@@ -789,13 +806,13 @@ async fn create_note(
         state.store().pool(),
         "local",
         &row.id,
-        &auth.account.id,
+        &auth.0.account.id,
         &row.content,
     )
     .await;
     crate::statuses::notify_mentions(
         state.store().pool(),
-        &auth.account.id,
+        &auth.0.account.id,
         &row.id,
         reply_target.as_ref().map(|reply| reply.account_id.as_str()),
         &mention_ids,
@@ -806,7 +823,7 @@ async fn create_note(
             state.store().pool(),
             &target.account_id,
             "reblog",
-            &auth.account.id,
+            &auth.0.account.id,
             Some(&target.id),
         )
         .await?;
@@ -826,7 +843,7 @@ async fn create_note(
         .await?
         .ok_or_else(|| ApiError::not_found("No such note"))?;
     Ok(Json(
-        note_for(&state, &row, &account, Some(&auth.account.id), None).await?,
+        note_for(&state, &row, &account, Some(&auth.0.account.id), None).await?,
     ))
 }
 
@@ -844,13 +861,14 @@ async fn delete_note(
     Json(body): Json<DeleteBody>,
 ) -> ApiResult<Json<Value>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("write:statuses")?;
     let local = external_ids::resolve(state.store().pool(), "status", &body.note_id)
         .await?
         .unwrap_or_else(|| body.note_id.clone());
     let author = statuses::by_id(state.store().pool(), &local)
         .await?
         .map(|row| row.account_id);
-    if !statuses::delete_owned(state.store().pool(), &local, &auth.account.id).await? {
+    if !statuses::delete_owned(state.store().pool(), &local, &auth.0.account.id).await? {
         return Err(ApiError::not_found("No such note"));
     }
     if let Some(author) = author {
@@ -881,17 +899,15 @@ async fn streaming(
     let Some(token) = query.i else {
         return ApiError::unauthorized("token is required").into_response();
     };
-    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
-    if accounts::verify_token(state.store().pool(), &digest)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return ApiError::unauthorized("invalid token").into_response();
-    }
-    if let Err(error) = require_network_access(&state, peer.0).await {
-        return error.into_response();
+    // The socket tails the public local timeline, so the token has to be one that may read
+    // statuses; the WebSocket upgrade cannot go through `authenticate`'s `Json` body.
+    match crate::auth::authenticate(&state, &token, peer).await {
+        Ok(account) => {
+            if let Err(error) = Auth(account).require_scope("read:statuses") {
+                return error.into_response();
+            }
+        }
+        Err(error) => return error.into_response(),
     }
     upgrade.on_upgrade(move |socket| stream_events(state, socket))
 }
@@ -967,13 +983,14 @@ async fn create_reaction(
     Json(body): Json<ReactionBody>,
 ) -> ApiResult<Json<Value>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    auth.require_scope("write")?;
     let reaction = Reaction::parse(&body.reaction)
         .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-    let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     statuses::set_reaction(
         state.store().pool(),
         &row.id,
-        &auth.account.id,
+        &auth.0.account.id,
         reaction.as_str(),
     )
     .await?;
@@ -994,7 +1011,8 @@ async fn delete_reaction(
     Json(body): Json<DeleteReactionBody>,
 ) -> ApiResult<Json<Value>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
-    statuses::remove_reaction(state.store().pool(), &row.id, &auth.account.id).await?;
+    auth.require_scope("write")?;
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    statuses::remove_reaction(state.store().pool(), &row.id, &auth.0.account.id).await?;
     Ok(Json(json!({})))
 }
