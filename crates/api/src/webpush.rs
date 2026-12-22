@@ -16,7 +16,8 @@ use base64::Engine;
 use hkdf::Hkdf;
 use p256::ecdh::EphemeralSecret;
 use p256::elliptic_curve::rand_core::{OsRng, RngCore};
-use p256::{EncodedPoint, PublicKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::PublicKey;
 use sha2::Sha256;
 use sqlx::PgPool;
 
@@ -32,6 +33,12 @@ pub const MAX_FAILURES: i32 = 10;
 const TTL_SECONDS: u32 = 3600;
 /// The largest record this sender emits. One record holds the whole payload.
 const RECORD_SIZE: u32 = 4096;
+/// The largest plaintext payload, in bytes, that one record can carry.
+///
+/// RFC 8291 section 4 requires `rs` to be strictly greater than the payload plus the
+/// padding delimiter (1 byte) and the authentication tag (16 bytes), so a payload must
+/// stay below `RECORD_SIZE - 17` bytes.
+pub const MAX_PAYLOAD_BYTES: usize = RECORD_SIZE as usize - 18;
 /// How often the queue is read when it is empty.
 const POLL: Duration = Duration::from_secs(5);
 /// How many queue rows one pass takes.
@@ -51,33 +58,88 @@ pub struct DeliveryReport {
 ///
 /// # Errors
 ///
-/// Fails when either key is not base64url, when `p256dh` is not a P-256 point, or when the
-/// AES-GCM primitive refuses the inputs. A malformed stored row fails only its own send.
+/// Fails when either key is not base64url (padded or unpadded), when `p256dh` is not a
+/// P-256 point, when `auth` is not a 16-byte secret, when the payload exceeds
+/// [`MAX_PAYLOAD_BYTES`], or when the AES-GCM primitive refuses the inputs. A malformed
+/// stored row fails only its own send.
 pub fn encrypt(p256dh: &str, auth: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let ua_bytes = decode(p256dh).map_err(|error| format!("p256dh: {error}"))?;
-    let ua_public = PublicKey::from_sec1_bytes(&ua_bytes)
-        .map_err(|error| format!("p256dh is not a P-256 point: {error}"))?;
-    let auth_secret = decode(auth).map_err(|error| format!("auth: {error}"))?;
+    let ua_public = decode_public_key(p256dh)?;
+    let auth_secret = decode_auth(auth)?;
 
     let ephemeral = EphemeralSecret::random(&mut OsRng);
-    let as_public = EncodedPoint::from(ephemeral.public_key());
+    let as_public = ephemeral.public_key().to_encoded_point(false);
     let shared = ephemeral.diffie_hellman(&ua_public);
+    // RFC 8291 section 3.3: the receiver key in `key_info` is the uncompressed point,
+    // even when the client stored a compressed one.
+    let ua_public = ua_public.to_encoded_point(false);
 
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    seal(
+        ua_public.as_bytes(),
+        as_public.as_bytes(),
+        shared.raw_secret_bytes(),
+        &auth_secret,
+        &salt,
+        payload,
+    )
+}
+
+/// Checks the two browser-supplied keys before a subscription row is stored.
+///
+/// # Errors
+///
+/// Fails when `p256dh` does not decode to a P-256 point or when `auth` does not decode to
+/// a 16-byte secret.
+pub fn validate_keys(p256dh: &str, auth: &str) -> Result<(), String> {
+    let _ = decode_public_key(p256dh)?;
+    let _ = decode_auth(auth)?;
+    Ok(())
+}
+
+fn decode_public_key(p256dh: &str) -> Result<PublicKey, String> {
+    let bytes = decode(p256dh).map_err(|error| format!("p256dh: {error}"))?;
+    PublicKey::from_sec1_bytes(&bytes)
+        .map_err(|error| format!("p256dh is not a P-256 point: {error}"))
+}
+
+fn decode_auth(auth: &str) -> Result<Vec<u8>, String> {
+    let secret = decode(auth).map_err(|error| format!("auth: {error}"))?;
+    if secret.len() != 16 {
+        return Err(format!("auth must be 16 bytes, got {}", secret.len()));
+    }
+    Ok(secret)
+}
+
+/// Seals one payload with the derived keys, header and RFC 8188 record framing.
+fn seal(
+    ua_public: &[u8],
+    as_public: &[u8],
+    shared_secret: &[u8],
+    auth_secret: &[u8],
+    salt: &[u8; 16],
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "payload is {} bytes, one aes128gcm record carries at most {MAX_PAYLOAD_BYTES} bytes",
+            payload.len()
+        ));
+    }
     // RFC 8291 section 3.4: the auth secret salts the ECDH output, and the two public
-    // keys are the info that binds the result to this subscription and this sender.
-    let mut auth_info = Vec::with_capacity(14 + ua_bytes.len() + as_public.len());
+    // keys are the info that binds the result to this subscription and this sender. The
+    // receiver key is always the 65-byte uncompressed point, even when stored compressed.
+    let mut auth_info = Vec::with_capacity(14 + ua_public.len() + as_public.len());
     auth_info.extend_from_slice(b"WebPush: info\x00");
-    auth_info.extend_from_slice(&ua_bytes);
-    auth_info.extend_from_slice(as_public.as_bytes());
-    let ikm_hkdf = Hkdf::<Sha256>::new(Some(&auth_secret), shared.raw_secret_bytes());
+    auth_info.extend_from_slice(ua_public);
+    auth_info.extend_from_slice(as_public);
+    let ikm_hkdf = Hkdf::<Sha256>::new(Some(auth_secret), shared_secret);
     let mut ikm = [0u8; 32];
     ikm_hkdf
         .expand(&auth_info, &mut ikm)
         .map_err(|error| format!("key derivation failed: {error}"))?;
 
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    let hkdf = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), &ikm);
     let mut cek = [0u8; 16];
     hkdf.expand(b"Content-Encoding: aes128gcm\x00", &mut cek)
         .map_err(|error| format!("content key derivation failed: {error}"))?;
@@ -86,10 +148,10 @@ pub fn encrypt(p256dh: &str, auth: &str, payload: &[u8]) -> Result<Vec<u8>, Stri
         .map_err(|error| format!("nonce derivation failed: {error}"))?;
 
     let mut header = Vec::with_capacity(16 + 4 + 1 + as_public.len());
-    header.extend_from_slice(&salt);
+    header.extend_from_slice(salt);
     header.extend_from_slice(&RECORD_SIZE.to_be_bytes());
     header.push(u8::try_from(as_public.len()).map_err(|_| "sender key is too long")?);
-    header.extend_from_slice(as_public.as_bytes());
+    header.extend_from_slice(as_public);
 
     // 0x02 is the last-record delimiter: no padding follows this payload.
     let mut plaintext = payload.to_vec();
@@ -100,7 +162,9 @@ pub fn encrypt(p256dh: &str, auth: &str, payload: &[u8]) -> Result<Vec<u8>, Stri
             Nonce::from_slice(&nonce),
             Payload {
                 msg: &plaintext,
-                aad: &header,
+                // RFC 8188 section 2 authenticates the plaintext with empty AAD; the
+                // header is authenticated through the derived key, not as AAD.
+                aad: &[],
             },
         )
         .map_err(|error| format!("payload could not be encrypted: {error}"))?;
@@ -140,7 +204,7 @@ pub async fn deliver_due(
             continue;
         };
         let payload = payload_for(&job.kind, &notice);
-        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        let body = payload_bytes(payload);
 
         let subscriptions = push::list(pool, &job.account_id).await?;
         for subscription in subscriptions {
@@ -237,6 +301,29 @@ fn payload_for(kind: &str, notice: &push::NoticeRow) -> serde_json::Value {
         payload["renotify"] = serde_json::Value::Bool(true);
     }
     payload
+}
+
+/// Serializes one payload, shortening its `body` text when a long note would push the
+/// JSON past [`MAX_PAYLOAD_BYTES`] and overflow the single RFC 8188 record.
+fn payload_bytes(mut payload: serde_json::Value) -> Vec<u8> {
+    let mut body = payload
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    loop {
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        if bytes.len() <= MAX_PAYLOAD_BYTES || body.is_empty() {
+            return bytes;
+        }
+        let excess = bytes.len() - MAX_PAYLOAD_BYTES;
+        let mut keep = body.len().saturating_sub(excess);
+        while !body.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        body.truncate(keep);
+        payload["body"] = serde_json::Value::String(body.clone());
+    }
 }
 
 /// Whether a same-tag replacement should alert again.
@@ -362,7 +449,7 @@ async fn send_one(
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, String> {
-    let value = value.trim();
+    let value = value.trim().trim_end_matches('=');
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(value))
@@ -394,6 +481,176 @@ mod tests {
         assert_eq!(
             payload.get("renotify"),
             Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    fn test_secret(seed: u8) -> p256::SecretKey {
+        let mut scalar = [0u8; 32];
+        scalar[31] = seed;
+        p256::SecretKey::from_slice(&scalar).expect("test scalar")
+    }
+
+    fn test_keys(seed: u8) -> (String, String) {
+        let p256dh = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            test_secret(seed)
+                .public_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+        let auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([seed; 16]);
+        (p256dh, auth)
+    }
+
+    fn decrypt_body(secret: &p256::SecretKey, auth: &[u8], body: &[u8]) -> Vec<u8> {
+        let salt = &body[..16];
+        let key_len = body[20] as usize;
+        let sender_bytes = &body[21..21 + key_len];
+        let ciphertext = &body[21 + key_len..];
+        let ua_public = secret.public_key().to_encoded_point(false);
+        let sender = p256::PublicKey::from_sec1_bytes(sender_bytes).expect("sender key");
+        let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), sender.as_affine());
+        let mut info = b"WebPush: info\x00".to_vec();
+        info.extend_from_slice(ua_public.as_bytes());
+        info.extend_from_slice(sender_bytes);
+        let mut ikm = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(auth), shared.raw_secret_bytes())
+            .expand(&info, &mut ikm)
+            .expect("ikm");
+        let hkdf = Hkdf::<Sha256>::new(Some(salt), &ikm);
+        let mut cek = [0u8; 16];
+        hkdf.expand(b"Content-Encoding: aes128gcm\x00", &mut cek)
+            .expect("cek");
+        let mut nonce = [0u8; 12];
+        hkdf.expand(b"Content-Encoding: nonce\x00", &mut nonce)
+            .expect("nonce");
+        let cipher = Aes128Gcm::new_from_slice(&cek).expect("cipher");
+        let mut plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &[],
+                },
+            )
+            .expect("decrypt");
+        assert_eq!(plaintext.pop(), Some(0x02), "single last-record delimiter");
+        plaintext
+    }
+
+    #[test]
+    fn decode_accepts_padded_and_unpadded_base64_alphabets() {
+        let raw = [0xfb, 0xff, 0xef, 0x01, 0x80];
+        for encoded in [
+            base64::engine::general_purpose::STANDARD.encode(raw),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw),
+            base64::engine::general_purpose::URL_SAFE.encode(raw),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw),
+        ] {
+            assert_eq!(decode(&encoded).expect("decode"), raw, "{encoded}");
+        }
+    }
+
+    #[test]
+    fn validate_keys_checks_the_point_and_the_auth_length() {
+        let (p256dh, auth) = test_keys(3);
+        validate_keys(&p256dh, &auth).expect("valid keys");
+        assert!(validate_keys("not base64!", &auth).is_err());
+        let short_auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 15]);
+        assert!(validate_keys(&p256dh, &short_auth).is_err());
+    }
+
+    #[test]
+    fn rfc_8291_section_5_vector_seals_to_the_published_body() {
+        let payload =
+            decode("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24").expect("plaintext");
+        let ua_public = decode(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        )
+        .expect("ua_public");
+        let as_public = decode(
+            "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        )
+        .expect("as_public");
+        assert_eq!(ua_public.len(), 65, "uncompressed P-256 point");
+        assert_eq!(as_public.len(), 65, "uncompressed P-256 point");
+        let shared_secret =
+            decode("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs").expect("shared secret");
+        let auth_secret = decode("BTBZMqHH6r4Tts7J_aSIgg").expect("auth secret");
+        let salt: [u8; 16] = decode("DGv6ra1nlYgDCS1FRnbzlw")
+            .expect("salt")
+            .try_into()
+            .expect("salt is 16 bytes");
+        let body = seal(
+            &ua_public,
+            &as_public,
+            &shared_secret,
+            &auth_secret,
+            &salt,
+            &payload,
+        )
+        .expect("seal");
+        let mut expected = decode(
+            "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+        )
+        .expect("header");
+        expected.extend_from_slice(
+            &decode(
+                "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ",
+            )
+            .expect("ciphertext"),
+        );
+        assert_eq!(body, expected, "RFC 8291 section 5 push message body");
+    }
+
+    #[test]
+    fn padded_base64_and_a_compressed_key_decrypt_with_the_uncompressed_point() {
+        let secret = test_secret(7);
+        let uncompressed = secret.public_key().to_encoded_point(false);
+        let compressed = secret.public_key().to_encoded_point(true);
+        assert_eq!(compressed.as_bytes().len(), 33, "compressed point");
+        let auth_bytes = [0xfb_u8; 16];
+        let cases = [
+            (
+                base64::engine::general_purpose::STANDARD.encode(uncompressed.as_bytes()),
+                base64::engine::general_purpose::STANDARD.encode(auth_bytes),
+            ),
+            (
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(compressed.as_bytes()),
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(auth_bytes),
+            ),
+        ];
+        for (p256dh, auth) in cases {
+            let body = encrypt(&p256dh, &auth, b"hello").expect("encrypt");
+            assert_eq!(
+                decrypt_body(&secret, &auth_bytes, &body),
+                b"hello",
+                "the receiver key is the 65-byte uncompressed point"
+            );
+        }
+    }
+
+    #[test]
+    fn a_payload_over_the_record_capacity_is_refused() {
+        let (p256dh, auth) = test_keys(5);
+        let largest = vec![b'x'; MAX_PAYLOAD_BYTES];
+        assert!(encrypt(&p256dh, &auth, &largest).is_ok());
+        let oversized = vec![b'x'; MAX_PAYLOAD_BYTES + 1];
+        let error = encrypt(&p256dh, &auth, &oversized).expect_err("payload over the record cap");
+        assert!(error.contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn a_long_note_is_shortened_to_fit_one_record() {
+        let mut notice = bare_notice();
+        notice.note = Some("é".repeat(MAX_PAYLOAD_BYTES));
+        let bytes = payload_bytes(payload_for("mention", &notice));
+        assert!(bytes.len() <= MAX_PAYLOAD_BYTES, "{} bytes", bytes.len());
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("payload JSON");
+        assert!(
+            payload["body"]
+                .as_str()
+                .is_some_and(|body| !body.is_empty()),
+            "a shortened body still carries text: {payload}"
         );
     }
 }

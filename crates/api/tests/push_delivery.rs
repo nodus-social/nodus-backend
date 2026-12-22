@@ -123,9 +123,14 @@ fn jwt_claims(token: &str) -> Value {
 /// pass by sharing a mistake with the sender.
 fn decrypt(secret: &SecretKey, auth: &str, body: &[u8]) -> Vec<u8> {
     let salt = &body[..16];
+    let record_size = u32::from_be_bytes(body[16..20].try_into().expect("record size"));
+    assert_eq!(record_size, 4096, "the sender's rs covers one record");
     let id_length = body[20] as usize;
+    assert_eq!(
+        id_length, 65,
+        "the sender key is an uncompressed P-256 point"
+    );
     let sender_public = &body[21..21 + id_length];
-    let header = &body[..21 + id_length];
     let ciphertext = &body[21 + id_length..];
 
     let ua_public = EncodedPoint::from(secret.public_key()).as_bytes().to_vec();
@@ -154,16 +159,19 @@ fn decrypt(secret: &SecretKey, auth: &str, body: &[u8]) -> Vec<u8> {
     let mut plaintext = cipher
         .decrypt(
             Nonce::from_slice(&nonce),
+            // RFC 8188 section 2: the AEAD's additional authenticated data is empty.
             Payload {
                 msg: ciphertext,
-                aad: header,
+                aad: &[],
             },
         )
         .expect("decrypt");
     // The last-record delimiter ends the data; there is no padding after it.
-    if let Some(position) = plaintext.iter().rposition(|byte| *byte == 0x02) {
-        plaintext.truncate(position);
-    }
+    assert_eq!(
+        plaintext.pop(),
+        Some(0x02),
+        "a single last record ends with the 0x02 delimiter"
+    );
     plaintext
 }
 
@@ -618,6 +626,68 @@ async fn ten_failures_retire_the_subscription() {
                 .expect("list")
                 .is_empty(),
             "the tenth failure drops the row"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_note_longer_than_one_record_is_shortened_before_encryption() {
+    run_db_test(|store, _app| async move {
+        let recipient = create_account(store.pool(), "push-delivery-long-note").await;
+        let actor = create_account(store.pool(), "push-delivery-long-note-actor").await;
+        let long_note = "a".repeat(webpush::MAX_PAYLOAD_BYTES + 512);
+        social::notify_with_note(
+            store.pool(),
+            &recipient,
+            "mention",
+            &actor,
+            None,
+            Some(&long_note),
+        )
+        .await
+        .expect("notification");
+
+        let (secret, p256dh, auth) = browser_keys();
+        let (endpoint, bodies) = stub(StatusCode::CREATED).await;
+        push::upsert(
+            store.pool(),
+            &recipient,
+            &endpoint,
+            &p256dh,
+            &auth,
+            &alerts(true, false),
+            None,
+        )
+        .await
+        .expect("subscription");
+
+        let report = webpush::deliver_due(store.pool(), &test_vapid(), 100)
+            .await
+            .expect("deliver");
+        assert_eq!(report.sent, 1, "the oversized note is still delivered");
+        let requests = bodies.lock().expect("requests").clone();
+        assert_eq!(requests.len(), 1, "one delivered push");
+        let body = &requests[0].body;
+        assert!(
+            body.len() <= 86 + webpush::MAX_PAYLOAD_BYTES + 1 + 16,
+            "the encrypted body stays inside one record: {} bytes",
+            body.len()
+        );
+
+        let plaintext = decrypt(&secret, &auth, body);
+        assert!(
+            plaintext.len() <= webpush::MAX_PAYLOAD_BYTES,
+            "the encrypted payload stays below the record cap: {} bytes",
+            plaintext.len()
+        );
+        let payload: Value = serde_json::from_slice(&plaintext).expect("payload JSON");
+        let shortened = payload["body"].as_str().expect("body text");
+        assert!(!shortened.is_empty(), "a shortened body keeps some text");
+        assert!(
+            shortened.len() < long_note.len(),
+            "the body was shortened to fit: {} chars",
+            shortened.len()
         );
     })
     .await;
