@@ -287,7 +287,7 @@ pub async fn update(
            updated_at = now() \
          WHERE id = $1 AND account_id = $2 RETURNING {LIBRARY_COLUMNS}"
     );
-    let clear_cover = matches!(patch.cover_media_id, Some(None));
+    let changing_cover = patch.cover_media_id.is_some();
     let set_cover: Option<&str> = match patch.cover_media_id {
         Some(Some(cover)) => Some(cover),
         _ => None,
@@ -299,7 +299,7 @@ pub async fn update(
         .bind(patch.summary)
         .bind(patch.visibility)
         .bind(patch.format)
-        .bind(clear_cover)
+        .bind(changing_cover)
         .bind(set_cover)
         .fetch_optional(&mut *tx)
         .await
@@ -357,10 +357,10 @@ pub async fn append(
     items: &[NewItem<'_>],
 ) -> Result<Vec<LibraryItemRow>, ItemsError> {
     let mut tx = pool.begin().await?;
-    lock_library(&mut tx, account_id, library_id)
+    let library = lock_library(&mut tx, account_id, library_id)
         .await?
         .ok_or(ItemsError::NotOwned)?;
-    validate_items(&mut tx, account_id, items).await?;
+    validate_items(&mut tx, account_id, &library.visibility, items).await?;
 
     let existing: i64 =
         sqlx::query_scalar("SELECT count(*) FROM library_item WHERE library_id = $1")
@@ -392,10 +392,10 @@ pub async fn replace(
     items: &[NewItem<'_>],
 ) -> Result<Vec<LibraryItemRow>, ItemsError> {
     let mut tx = pool.begin().await?;
-    lock_library(&mut tx, account_id, library_id)
+    let library = lock_library(&mut tx, account_id, library_id)
         .await?
         .ok_or(ItemsError::NotOwned)?;
-    validate_items(&mut tx, account_id, items).await?;
+    validate_items(&mut tx, account_id, &library.visibility, items).await?;
     if i64::try_from(items.len()).unwrap_or(i64::MAX) > i64::from(LIBRARY_MAX_ITEMS) {
         return Err(ItemsError::TooMany);
     }
@@ -586,8 +586,10 @@ type ItemRow = (
 async fn validate_items(
     tx: &mut Transaction<'_, Postgres>,
     account_id: &str,
+    library_visibility: &str,
     items: &[NewItem<'_>],
 ) -> Result<(), ItemsError> {
+    let listed = matches!(library_visibility, "public" | "unlisted");
     let mut seen = HashSet::new();
     for item in items {
         if !seen.insert(item.status_id) {
@@ -621,7 +623,7 @@ async fn validate_items(
         if reblog_of_id.is_some() {
             return Err(ItemsError::StatusIsBoost(id));
         }
-        if visibility == "direct" {
+        if visibility == "direct" || (listed && visibility == "private") {
             return Err(ItemsError::StatusNotPublic(id));
         }
     }

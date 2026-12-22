@@ -789,11 +789,10 @@ fn validate_format(format: &str) -> ApiResult<()> {
     let bytes = format.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= 64
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        && bytes[0].is_ascii_lowercase();
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        });
     if valid {
         Ok(())
     } else {
@@ -834,9 +833,9 @@ fn items_error(error: ItemsError) -> ApiError {
         ItemsError::StatusNotOwned(id) => {
             ApiError::unprocessable(format!("status {id} belongs to another account"))
         }
-        ItemsError::StatusNotPublic(id) => {
-            ApiError::unprocessable(format!("status {id} is direct and cannot be listed"))
-        }
+        ItemsError::StatusNotPublic(id) => ApiError::unprocessable(format!(
+            "status {id} is private or direct and cannot be listed"
+        )),
         ItemsError::StatusIsBoost(id) => {
             ApiError::unprocessable(format!("status {id} is a boost, not a post"))
         }

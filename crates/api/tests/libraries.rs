@@ -435,3 +435,166 @@ async fn a_private_library_is_a_404_on_the_public_api_but_readable_to_its_owner(
     })
     .await;
 }
+
+async fn seed_cover(store: &nodus_server_store::Store, account_id: &str) -> String {
+    let id = nodus_server_core::Id::new().to_string();
+    sqlx::query(
+        "INSERT INTO media_attachment (id, account_id, digest, content_type, size) \
+         VALUES ($1, $2, $3, 'image/png', 1)",
+    )
+    .bind(&id)
+    .bind(account_id)
+    .bind(format!("cover-{id}"))
+    .execute(store.pool())
+    .await
+    .expect("insert cover media");
+    id
+}
+
+#[tokio::test]
+async fn patching_a_library_sets_and_replaces_its_cover() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libcover").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let library_id = create_library(&app, &token, "covered", "private").await;
+        let first = seed_cover(&store, &owner).await;
+        let second = seed_cover(&store, &owner).await;
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "PATCH",
+            &format!("/api/v1/libraries/{library_id}"),
+            Some(json!({ "cover_media_id": first })),
+        )
+        .await;
+        assert_eq!(status, 200, "set cover: {body}");
+        let document: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(document["cover"]["id"], first);
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "PATCH",
+            &format!("/api/v1/libraries/{library_id}"),
+            Some(json!({ "cover_media_id": second })),
+        )
+        .await;
+        assert_eq!(status, 200, "replace cover: {body}");
+        let document: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(document["cover"]["id"], second);
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/libraries/{library_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "read back cover: {body}");
+        let page: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["library"]["cover"]["id"], second);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_listed_library_refuses_a_private_status_through_the_api() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libprivate").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+        let public = create_status(store.pool(), &owner, "open", "public", &[], &[]).await;
+        let private = create_status(store.pool(), &owner, "closed", "private", &[], &[]).await;
+
+        for visibility in ["public", "unlisted"] {
+            let library_id = create_library(&app, &token, visibility, visibility).await;
+            let items_path = format!("/api/v1/libraries/{library_id}/items");
+
+            let (status, body) = send(
+                &app,
+                &token,
+                "POST",
+                &items_path,
+                Some(json!({ "status_ids": [private] })),
+            )
+            .await;
+            assert_eq!(status, 422, "{visibility} append private: {body}");
+
+            add_items(&app, &token, &library_id, std::slice::from_ref(&public)).await;
+            let (status, body) = send(
+                &app,
+                &token,
+                "PUT",
+                &items_path,
+                Some(json!({ "status_ids": [private] })),
+            )
+            .await;
+            assert_eq!(status, 422, "{visibility} replace with private: {body}");
+
+            let (status, body) = send(&app, &token, "GET", &items_path, None).await;
+            assert_eq!(status, 200, "{visibility} items: {body}");
+            let items: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                items.as_array().expect("items array").len(),
+                1,
+                "{visibility} replace must leave the public item"
+            );
+            assert_eq!(items[0]["status"]["id"], public);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn format_validation_matches_the_database_shape() {
+    run_db_test(|store, app| async move {
+        let owner = create_account(store.pool(), "libformat").await;
+        let token = create_token(store.pool(), &owner, &["read", "write"]).await;
+
+        for format in ["comicBook", "ComicBook", "bad format"] {
+            let (status, body) = send(
+                &app,
+                &token,
+                "POST",
+                "/api/v1/libraries",
+                Some(json!({
+                    "slug": "format-check",
+                    "name": "Reading",
+                    "format": format,
+                })),
+            )
+            .await;
+            assert_eq!(status, 422, "POST format {format:?}: {body}");
+        }
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/libraries",
+            Some(json!({
+                "slug": "digits",
+                "name": "Reading",
+                "format": "3d",
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "a leading digit is a valid format: {body}");
+        let library_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .expect("library id")
+            .to_owned();
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "PATCH",
+            &format!("/api/v1/libraries/{library_id}"),
+            Some(json!({ "format": "comicBook" })),
+        )
+        .await;
+        assert_eq!(status, 422, "PATCH uppercase format: {body}");
+    })
+    .await;
+}

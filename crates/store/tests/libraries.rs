@@ -376,3 +376,145 @@ async fn publishing_refuses_a_library_that_holds_a_private_item(pool: PgPool) {
         "expected VisibilityConflict at position 1, got {error:?}"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn updating_a_library_sets_and_replaces_its_cover(pool: PgPool) {
+    let alice = seed_account(&pool, "alice").await;
+    let library = create_library(&pool, &alice).await;
+    let first = seed_media(&pool, &alice, "image/png").await;
+    let second = seed_media(&pool, &alice, "image/jpeg").await;
+
+    let set = libraries::update(
+        &pool,
+        &alice,
+        &library.id,
+        &libraries::LibraryPatch {
+            cover_media_id: Some(Some(&first)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("setting a cover must persist it");
+    assert_eq!(set.cover_media_id.as_deref(), Some(first.as_str()));
+
+    let replaced = libraries::update(
+        &pool,
+        &alice,
+        &library.id,
+        &libraries::LibraryPatch {
+            cover_media_id: Some(Some(&second)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("replacing a cover must persist it");
+    assert_eq!(replaced.cover_media_id.as_deref(), Some(second.as_str()));
+
+    let untouched = libraries::update(
+        &pool,
+        &alice,
+        &library.id,
+        &libraries::LibraryPatch {
+            name: Some("Renamed"),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("renaming leaves the cover alone");
+    assert_eq!(untouched.cover_media_id.as_deref(), Some(second.as_str()));
+
+    let stored = libraries::library(&pool, &alice, &library.id)
+        .await
+        .unwrap()
+        .expect("library");
+    assert_eq!(stored.cover_media_id.as_deref(), Some(second.as_str()));
+
+    let cleared = libraries::update(
+        &pool,
+        &alice,
+        &library.id,
+        &libraries::LibraryPatch {
+            cover_media_id: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("clearing the cover");
+    assert_eq!(cleared.cover_media_id, None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_listed_library_refuses_a_private_status_on_append_and_replace(pool: PgPool) {
+    let alice = seed_account(&pool, "alice").await;
+    let (public_id, public_uri) = seed_status(&pool, &alice, "public").await;
+    let (private_id, private_uri) = seed_status(&pool, &alice, "private").await;
+
+    for visibility in ["public", "unlisted"] {
+        let library = libraries::create(
+            &pool,
+            &alice,
+            &NewLibrary {
+                slug: visibility,
+                name: "Reading",
+                summary: "",
+                visibility,
+                format: "epub",
+                cover_media_id: None,
+            },
+        )
+        .await
+        .expect("create library");
+
+        let error = libraries::append(
+            &pool,
+            &alice,
+            &library.id,
+            &[NewItem {
+                status_id: &private_id,
+                status_uri: &private_uri,
+            }],
+        )
+        .await
+        .expect_err("a private post must not enter a listed library by append");
+        assert!(
+            matches!(&error, ItemsError::StatusNotPublic(id) if *id == private_id),
+            "{visibility} append: expected StatusNotPublic({private_id}), got {error:?}"
+        );
+        assert_eq!(
+            libraries::item_count(&pool, &library.id).await.unwrap(),
+            0,
+            "{visibility} append must leave no row"
+        );
+
+        libraries::append(
+            &pool,
+            &alice,
+            &library.id,
+            &[NewItem {
+                status_id: &public_id,
+                status_uri: &public_uri,
+            }],
+        )
+        .await
+        .expect("append public post");
+
+        let error = libraries::replace(
+            &pool,
+            &alice,
+            &library.id,
+            &[NewItem {
+                status_id: &private_id,
+                status_uri: &private_uri,
+            }],
+        )
+        .await
+        .expect_err("a private post must not enter a listed library by replace");
+        assert!(
+            matches!(&error, ItemsError::StatusNotPublic(id) if *id == private_id),
+            "{visibility} replace: expected StatusNotPublic({private_id}), got {error:?}"
+        );
+        let rows = libraries::items(&pool, &library.id, -1, 40).await.unwrap();
+        assert_eq!(rows.len(), 1, "{visibility} replace must keep the old item");
+        assert_eq!(rows[0].status_id.as_deref(), Some(public_id.as_str()));
+    }
+}
