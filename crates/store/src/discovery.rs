@@ -72,9 +72,10 @@ pub async fn search_accounts(
 /// outrank the post named by the term.
 ///
 /// Moderation is not re-derived here: the rows go through
-/// [`crate::statuses::hidden_status_ids`], the same gate the page handlers use, so this
-/// cannot drift from `public_page`. That is a second statement for the same reason it is
-/// one there — the predicate is written once, not copied.
+/// [`crate::statuses::public_hidden_status_ids`], the public-listing gate that adds
+/// silenced accounts and domains to the strict gate, so this cannot drift from
+/// `public_page`. That is a second statement for the same reason it is one there — the
+/// predicate is written once, not copied.
 pub async fn search_statuses(
     pool: &PgPool,
     term: &str,
@@ -114,7 +115,7 @@ pub async fn search_statuses(
         .fetch_all(pool)
         .await?;
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let hidden = crate::statuses::hidden_status_ids(pool, &ids, viewer).await?;
+    let hidden = crate::statuses::public_hidden_status_ids(pool, &ids, viewer).await?;
     rows.retain(|row| !hidden.contains(&row.id));
     Ok(rows)
 }

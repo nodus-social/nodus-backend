@@ -552,7 +552,7 @@ pub async fn account_page(
            AND NOT EXISTS (SELECT 1 FROM account a JOIN remote_moderation m \
                             ON m.actor_uri = a.uri \
                            WHERE a.id = s.account_id \
-                             AND m.action IN ('silence', 'suspend') \
+                             AND m.action = 'suspend' \
                              AND (m.expires_at IS NULL OR m.expires_at > now())) \
            AND ($2::text IS NULL OR s.id < $2) \
            AND ($3::text IS NULL OR s.id > $3) \
@@ -579,13 +579,14 @@ pub struct ProfileFilters {
     pub only_media: bool,
 }
 
-/// A profile page: an account's own statuses under the public visibility rules.
+/// A profile page: an account's own statuses under the direct-reference rules.
 ///
 /// Deliberately not `account_page`: that one is the outbox predicate set, and an outbox
-/// does not know about a reader's personal domain blocks. This adds the `public_page`
-/// clauses (suspended/silenced authors, instance blocks, paused domains, remote
-/// moderation, the reader's own domain blocks) so a profile cannot show a row that the
-/// public timeline would hide.
+/// does not know about a reader's personal domain blocks. This applies the strict
+/// moderation gate (suspended/deleted authors, suspended instance blocks, paused
+/// domains, suspended remote actors, the reader's own domain blocks) so a direct
+/// profile stays reachable for a silenced author while still hiding what moderation
+/// removed outright.
 pub async fn profile_page(
     pool: &PgPool,
     account_id: &str,
@@ -601,8 +602,8 @@ pub async fn profile_page(
 /// account whose posts are painted, even if the handle is moving between two requests.
 ///
 /// The rows are [`profile_page`]'s, predicate and all: the handle form cannot disagree
-/// with the id form about what a suspended, silenced or paused author contributes. A
-/// handle that names nobody here is `None`, which the caller reports as a 404.
+/// with the id form about what a suspended or paused author contributes. A handle that
+/// names nobody here is `None`, which the caller reports as a 404.
 ///
 /// `domain == None` means a local account.
 ///
@@ -645,14 +646,14 @@ async fn profile_rows<'e>(
          WHERE s.account_id = $1 AND s.deleted_at IS NULL \
            AND s.visibility IN ('public', 'unlisted') \
            AND s.quarantined_at IS NULL \
-           AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
+           AND a.suspended_at IS NULL \
            AND a.deleted_at IS NULL \
            AND NOT EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
-                           AND b.severity IN ('suspend', 'silence')) \
+                           AND b.severity = 'suspend') \
            AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                            AND (p.expires_at IS NULL OR p.expires_at > now())) \
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
-                           AND m.action IN ('silence', 'suspend') \
+                           AND m.action = 'suspend' \
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
            AND ($5::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_block d \
                            WHERE d.account_id = $5 AND d.host = a.domain)) \
@@ -1591,15 +1592,40 @@ pub async fn context(
 
 /// The ids among `status_ids` that a page surface must not show this reader.
 ///
-/// One statement for the moderation gate that [`public_page`] writes as a predicate:
-/// a tombstoned or quarantined status, a suspended/silenced/deleted author, an instance
-/// block, a paused domain, remote moderation, or the reader's personal domain block.
+/// This is the strict moderation gate shared by direct references (profiles, threads,
+/// DMs, libraries and shelves): a tombstoned or quarantined status, a suspended or
+/// deleted author, a suspended instance block, a paused domain, a suspended remote
+/// actor, or the reader's personal domain block. Silence is only a public-listing
+/// restriction and is applied by [`public_hidden_status_ids`] instead.
 /// The page handlers call this once for the whole payload instead of asking
 /// `can_view_for_viewer` per row, which would pay its two reads for every post.
 pub async fn hidden_status_ids(
     pool: &PgPool,
     status_ids: &[String],
     viewer: Option<&str>,
+) -> Result<HashSet<String>, sqlx::Error> {
+    hidden_status_ids_with(pool, status_ids, viewer, false).await
+}
+
+/// The ids among `status_ids` that a public listing (search, trends) must not show.
+///
+/// It is [`hidden_status_ids`] plus every form of silence: a silenced account, an
+/// instance block whose severity is `silence`, or a remote-moderation `silence` row.
+/// Direct surfaces use [`hidden_status_ids`] so a silenced actor's posts stay reachable
+/// from their profile, DMs, libraries and links.
+pub async fn public_hidden_status_ids(
+    pool: &PgPool,
+    status_ids: &[String],
+    viewer: Option<&str>,
+) -> Result<HashSet<String>, sqlx::Error> {
+    hidden_status_ids_with(pool, status_ids, viewer, true).await
+}
+
+async fn hidden_status_ids_with(
+    pool: &PgPool,
+    status_ids: &[String],
+    viewer: Option<&str>,
+    include_silenced: bool,
 ) -> Result<HashSet<String>, sqlx::Error> {
     if status_ids.is_empty() {
         return Ok(HashSet::new());
@@ -1608,21 +1634,30 @@ pub async fn hidden_status_ids(
         "SELECT s.id FROM status s JOIN account a ON a.id = s.account_id \
           WHERE s.id = ANY($1) AND ( \
                 s.deleted_at IS NOT NULL OR s.quarantined_at IS NOT NULL \
-             OR a.suspended_at IS NOT NULL OR a.silenced_at IS NOT NULL \
+             OR a.suspended_at IS NOT NULL \
              OR a.deleted_at IS NOT NULL \
              OR EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
-                        AND b.severity IN ('suspend', 'silence')) \
+                        AND b.severity = 'suspend') \
              OR EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                         AND (p.expires_at IS NULL OR p.expires_at > now())) \
              OR EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
-                        AND m.action IN ('silence', 'suspend') \
+                        AND m.action = 'suspend' \
                         AND (m.expires_at IS NULL OR m.expires_at > now())) \
              OR ($2::text IS NOT NULL AND EXISTS (SELECT 1 FROM account_domain_block d \
                         WHERE d.account_id = $2 AND d.host = a.domain)) \
+             OR ($3::bool AND ( \
+                  a.silenced_at IS NOT NULL \
+               OR EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
+                          AND b.severity = 'silence') \
+               OR EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                          AND m.action = 'silence' \
+                          AND (m.expires_at IS NULL OR m.expires_at > now())) \
+             )) \
           )",
     )
     .bind(status_ids)
     .bind(viewer)
+    .bind(include_silenced)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())

@@ -249,17 +249,104 @@ pub async fn status(
     }))
 }
 
-/// Builds the DTOs for a page in one pass: one moderation read, then one snapshot for
-/// authors, attachments, decoration, polls and reactions, then one viewer-flag read.
+/// Which moderation gate a page hydration applies to its rows and boost originals.
+#[derive(Debug, Clone, Copy)]
+enum HydrationGate {
+    /// Profiles, threads, DMs, libraries and shelves: direct references, where silence is
+    /// not a reason to hide an actor's posts.
+    Direct,
+    /// Search and trends: public listings, where silenced accounts and domains stay out.
+    PublicListing,
+}
+
+/// Builds the DTOs for a direct page in one pass: one moderation read, then one snapshot
+/// for authors, attachments, decoration, polls and reactions, then one viewer-flag read.
 ///
 /// `rows` is filtered here rather than by the caller so the two page handlers cannot
-/// disagree about which row is safe to paint. The order of the input is preserved.
+/// disagree about which row is safe to paint. The order of the input is preserved. This
+/// uses the strict moderation gate; public discovery surfaces call
+/// [`hydrate_public_statuses`] instead so silence is applied there too.
 pub(crate) async fn hydrate_statuses(
     state: &AppState,
     rows: Vec<StatusRow>,
     viewer: Option<&str>,
     relationship_targets: &[String],
     profile_account: Option<&str>,
+) -> ApiResult<(
+    Vec<StatusDto>,
+    RowMap<nodus_server_store::social::Relationship>,
+    RowMap<ProfilePictures>,
+)> {
+    hydrate_statuses_with(
+        state,
+        rows,
+        viewer,
+        relationship_targets,
+        profile_account,
+        HydrationGate::Direct,
+    )
+    .await
+}
+
+/// Builds a public listing's statuses (search, trends) with the public-listing gate.
+///
+/// Same one-pass hydration as [`hydrate_statuses`], but silenced accounts and domains
+/// are hidden along with everything the strict gate removes.
+pub(crate) async fn hydrate_public_statuses(
+    state: &AppState,
+    rows: Vec<StatusRow>,
+    viewer: Option<&str>,
+    relationship_targets: &[String],
+    profile_account: Option<&str>,
+) -> ApiResult<(
+    Vec<StatusDto>,
+    RowMap<nodus_server_store::social::Relationship>,
+    RowMap<ProfilePictures>,
+)> {
+    hydrate_statuses_with(
+        state,
+        rows,
+        viewer,
+        relationship_targets,
+        profile_account,
+        HydrationGate::PublicListing,
+    )
+    .await
+}
+
+async fn hidden_status_ids_for_gate(
+    state: &AppState,
+    gate: HydrationGate,
+    status_ids: &[String],
+    viewer: Option<&str>,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    match gate {
+        HydrationGate::Direct => {
+            nodus_server_store::statuses::hidden_status_ids(
+                state.store().pool(),
+                status_ids,
+                viewer,
+            )
+            .await
+        }
+        HydrationGate::PublicListing => {
+            nodus_server_store::statuses::public_hidden_status_ids(
+                state.store().pool(),
+                status_ids,
+                viewer,
+            )
+            .await
+        }
+    }
+}
+
+async fn hydrate_statuses_with(
+    state: &AppState,
+    rows: Vec<StatusRow>,
+    viewer: Option<&str>,
+    relationship_targets: &[String],
+    profile_account: Option<&str>,
+    gate: HydrationGate,
 ) -> ApiResult<(
     Vec<StatusDto>,
     RowMap<nodus_server_store::social::Relationship>,
@@ -276,9 +363,7 @@ pub(crate) async fn hydrate_statuses(
     all_ids.sort_unstable();
     all_ids.dedup();
 
-    let hidden =
-        nodus_server_store::statuses::hidden_status_ids(state.store().pool(), &all_ids, viewer)
-            .await?;
+    let hidden = hidden_status_ids_for_gate(state, gate, &all_ids, viewer).await?;
     let rows: Vec<StatusRow> = rows
         .into_iter()
         .filter(|row| !hidden.contains(&row.id))
@@ -362,7 +447,12 @@ pub(crate) async fn hydrate_statuses(
             continue;
         };
         if let Some(original_id) = &row.reblog_of_id {
-            dto.reblog = built_originals.remove(original_id).map(Box::new);
+            let Some(original) = built_originals.get(original_id).cloned() else {
+                // The original was deleted, quarantined or otherwise hidden: a boost has
+                // nothing to paint, so skip the wrapper instead of emitting `reblog: null`.
+                continue;
+            };
+            dto.reblog = Some(Box::new(original));
         }
         statuses.push(dto);
     }

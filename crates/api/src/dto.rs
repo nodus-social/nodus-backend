@@ -371,7 +371,7 @@ pub fn own_account_with_pictures(
     AccountDto::from_own_row(row, instance).with_pictures(outcome.profile_pictures.get(&row.id))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusDto {
     pub id: String,
     pub created_at: DateTime<Utc>,
@@ -438,7 +438,7 @@ pub struct PollOptionDto {
     pub votes_count: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaAttachmentDto {
     pub id: String,
     #[serde(rename = "type")]
@@ -530,7 +530,7 @@ impl MediaAttachmentDto {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApplicationDto {
     pub name: String,
     pub website: Option<String>,

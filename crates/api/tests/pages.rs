@@ -460,11 +460,12 @@ async fn an_unknown_handle_is_a_404_that_names_it() {
 }
 
 #[tokio::test]
-async fn a_silenced_accounts_handle_is_refused_by_the_id_forms_predicate() {
+async fn a_silenced_accounts_profile_still_paints_its_posts_by_id_and_handle() {
     let _serial = serial().await;
     run_db_test(|store, app| async move {
         let author = create_account(store.pool(), "silencedhandle").await;
-        create_status(store.pool(), &author, "before silence", "public", &[], &[]).await;
+        let status =
+            create_status(store.pool(), &author, "before silence", "public", &[], &[]).await;
         sqlx::query("UPDATE account SET silenced_at = now() WHERE id = $1")
             .bind(&author)
             .execute(store.pool())
@@ -472,9 +473,16 @@ async fn a_silenced_accounts_handle_is_refused_by_the_id_forms_predicate() {
             .expect("silence account");
 
         let by_id = profile_by_id(&app, &author).await;
-        assert!(
-            by_id["statuses"].as_array().is_some_and(Vec::is_empty),
-            "the id form's predicate hides a silenced author's post: {by_id}"
+        let ids: Vec<&str> = by_id["statuses"]
+            .as_array()
+            .expect("statuses")
+            .iter()
+            .map(|item| item["id"].as_str().expect("status id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![status.as_str()],
+            "a direct profile still paints a silenced author's post: {by_id}"
         );
 
         let handle = handle_of(store.pool(), &author, "social.test").await;

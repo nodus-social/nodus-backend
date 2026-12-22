@@ -2,8 +2,9 @@
 //!
 //! Search and trends both answer with a list of statuses. They used to build each row
 //! through `statuses::dto_with_pictures`, so the statement count followed the number of
-//! hits. Both now call `pages::hydrate_statuses`; the pins below measure the same
-//! endpoint at one and twenty rows and fail if the second costs more.
+//! hits. Both now call `pages::hydrate_statuses` / `pages::hydrate_public_statuses`;
+//! the pins below measure the same endpoint at one and twenty rows and fail if the second
+//! costs more.
 
 mod support;
 

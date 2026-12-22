@@ -121,10 +121,10 @@ pub async fn search(
         .await?;
         // Search returns a page of statuses, so it pays one page hydration rather than
         // one row read per hit. The store query already applied the audience predicate;
-        // hydration keeps each row's own moderated-visibility check.
+        // hydration applies the public-listing moderation gate so silence stays out.
         let viewer = viewer.map(|auth| auth.0.account.id.as_str());
         let (statuses, _, _) =
-            crate::pages::hydrate_statuses(&state, rows, viewer, &[], None).await?;
+            crate::pages::hydrate_public_statuses(&state, rows, viewer, &[], None).await?;
         result.statuses = statuses;
     }
     if want == "all" || want == "hashtags" {
@@ -239,9 +239,10 @@ pub async fn trending_statuses(
     )
     .await?;
     // Trends are the same page shape as search: one hydration for the whole list. Only
-    // anonymous/public rows reach here, but the per-row moderation gate still runs.
+    // anonymous/public rows reach here, but the public-listing moderation gate still runs.
     let viewer = auth.0.as_ref().map(|auth| auth.0.account.id.as_str());
-    let (items, _, _) = crate::pages::hydrate_statuses(&state, rows, viewer, &[], None).await?;
+    let (items, _, _) =
+        crate::pages::hydrate_public_statuses(&state, rows, viewer, &[], None).await?;
     Ok(Json(items))
 }
 
