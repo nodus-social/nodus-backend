@@ -29,6 +29,7 @@ use nodus_server_store::media::{self, MediaRow};
 use nodus_server_store::statuses::{self, StatusRow};
 use nodus_server_store::{events, external_ids, social};
 
+use crate::auth::{require_network_access, Peer};
 use crate::error::{ApiError, ApiResult};
 use crate::misskey_page::{page_dialect_id, page_reads, user_for, user_for_with, PageReads};
 use crate::state::AppState;
@@ -62,12 +63,18 @@ struct TokenBody {
     i: Option<String>,
 }
 
-async fn authenticate(state: &AppState, token: Option<&str>) -> ApiResult<Authenticated> {
+async fn authenticate(
+    state: &AppState,
+    token: Option<&str>,
+    peer: Peer,
+) -> ApiResult<Authenticated> {
     let token = token.ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
     let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
-    accounts::verify_token(state.store().pool(), &digest)
+    let account = accounts::verify_token(state.store().pool(), &digest)
         .await?
-        .ok_or_else(|| ApiError::unauthorized("Authentication required"))
+        .ok_or_else(|| ApiError::unauthorized("Authentication required"))?;
+    require_network_access(state, peer.0).await?;
+    Ok(account)
 }
 
 /// A note's tags and custom emoji: the page's parked read when there is one, one note's
@@ -285,8 +292,12 @@ async fn meta(State(state): State<AppState>) -> Json<Meta> {
     })
 }
 
-async fn me(State(state): State<AppState>, Json(body): Json<TokenBody>) -> ApiResult<Json<User>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+async fn me(
+    State(state): State<AppState>,
+    peer: Peer,
+    Json(body): Json<TokenBody>,
+) -> ApiResult<Json<User>> {
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     Ok(Json(user_for(&state, &auth.account).await?))
 }
 
@@ -305,9 +316,10 @@ struct UserBody {
 
 async fn show_user(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<UserBody>,
 ) -> ApiResult<Json<User>> {
-    let _auth = authenticate(&state, body.i.as_deref()).await?;
+    let _auth = authenticate(&state, body.i.as_deref(), peer).await?;
     if let Some(host) = body.host.as_deref().filter(|host| !host.is_empty()) {
         if host != state.instance().domain {
             return Err(ApiError::not_found(
@@ -358,9 +370,10 @@ struct UserNoteBody {
 
 async fn user_notes(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<UserNoteBody>,
 ) -> ApiResult<Json<Vec<Note>>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let account = resolve_account(&state, &body.user_id).await?;
     let mut params = PageParams::new();
     params.limit = body.limit;
@@ -394,9 +407,10 @@ struct FollowBody {
 
 async fn follow_user(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<User>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let target = resolve_account(&state, &body.user_id).await?;
     let outcome = social::follow(
         state.store().pool(),
@@ -421,9 +435,10 @@ async fn follow_user(
 
 async fn unfollow_user(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<User>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let target = resolve_account(&state, &body.user_id).await?;
     social::unfollow(state.store().pool(), &auth.account.id, &target.id).await?;
     Ok(Json(user_for(&state, &target).await?))
@@ -439,9 +454,10 @@ struct FavoriteBody {
 
 async fn favorite_note(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<FavoriteBody>,
 ) -> ApiResult<Json<Note>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
     social::favourite(state.store().pool(), &auth.account.id, &row.id).await?;
     let account = state
@@ -456,9 +472,10 @@ async fn favorite_note(
 
 async fn unfavorite_note(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<FavoriteBody>,
 ) -> ApiResult<Json<Note>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
     social::unfavourite(state.store().pool(), &auth.account.id, &row.id).await?;
     let account = state
@@ -484,9 +501,10 @@ struct NotificationsBody {
 
 async fn notifications(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<NotificationsBody>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let limit = PageSize::clamp(body.limit, nodus_server_core::limits::PAGE_MAX);
     let rows = social::notifications(
         state.store().pool(),
@@ -540,23 +558,26 @@ async fn notifications(
 
 async fn local_timeline(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<TimelineBody>,
 ) -> ApiResult<Json<Vec<Note>>> {
-    timeline(&state, &body, Timeline::Local).await
+    timeline(&state, &body, Timeline::Local, peer).await
 }
 
 async fn global_timeline(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<TimelineBody>,
 ) -> ApiResult<Json<Vec<Note>>> {
-    timeline(&state, &body, Timeline::Global).await
+    timeline(&state, &body, Timeline::Global, peer).await
 }
 
 async fn home_timeline(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<TimelineBody>,
 ) -> ApiResult<Json<Vec<Note>>> {
-    timeline(&state, &body, Timeline::Home).await
+    timeline(&state, &body, Timeline::Home, peer).await
 }
 
 #[derive(Clone, Copy)]
@@ -570,6 +591,7 @@ async fn timeline(
     state: &AppState,
     body: &TimelineBody,
     timeline: Timeline,
+    peer: Peer,
 ) -> ApiResult<Json<Vec<Note>>> {
     let mut params = nodus_server_core::pagination::PageParams::new();
     if let Some(limit) = body.limit {
@@ -605,7 +627,7 @@ async fn timeline(
             None,
         ),
         Timeline::Home => {
-            let auth = authenticate(state, body.i.as_deref()).await?;
+            let auth = authenticate(state, body.i.as_deref(), peer).await?;
             let page = statuses::home_page(state.store().pool(), &auth.account.id, params).await?;
             (page, Some(auth.account.id))
         }
@@ -654,9 +676,10 @@ struct NoteBody {
 
 async fn show_note(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<NoteBody>,
 ) -> ApiResult<Json<Note>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
     let account = state
         .store()
@@ -691,9 +714,10 @@ struct CreateNoteBody {
 
 async fn create_note(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<CreateNoteBody>,
 ) -> ApiResult<Json<Note>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let attachments = media::by_ids(state.store().pool(), &body.file_ids).await?;
     if attachments.len() != body.file_ids.len()
         || attachments.iter().any(|attachment| {
@@ -816,9 +840,10 @@ struct DeleteBody {
 
 async fn delete_note(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<DeleteBody>,
 ) -> ApiResult<Json<Value>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let local = external_ids::resolve(state.store().pool(), "status", &body.note_id)
         .await?
         .unwrap_or_else(|| body.note_id.clone());
@@ -850,6 +875,7 @@ struct StreamingQuery {
 async fn streaming(
     State(state): State<AppState>,
     Query(query): Query<StreamingQuery>,
+    peer: Peer,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let Some(token) = query.i else {
@@ -863,6 +889,9 @@ async fn streaming(
         .is_none()
     {
         return ApiError::unauthorized("invalid token").into_response();
+    }
+    if let Err(error) = require_network_access(&state, peer.0).await {
+        return error.into_response();
     }
     upgrade.on_upgrade(move |socket| stream_events(state, socket))
 }
@@ -934,9 +963,10 @@ struct ReactionBody {
 
 async fn create_reaction(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<ReactionBody>,
 ) -> ApiResult<Json<Value>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let reaction = Reaction::parse(&body.reaction)
         .map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
@@ -960,9 +990,10 @@ struct DeleteReactionBody {
 
 async fn delete_reaction(
     State(state): State<AppState>,
+    peer: Peer,
     Json(body): Json<DeleteReactionBody>,
 ) -> ApiResult<Json<Value>> {
-    let auth = authenticate(&state, body.i.as_deref()).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let row = resolve_visible_note(&state, &auth.account.id, &body.note_id).await?;
     statuses::remove_reaction(state.store().pool(), &row.id, &auth.account.id).await?;
     Ok(Json(json!({})))
