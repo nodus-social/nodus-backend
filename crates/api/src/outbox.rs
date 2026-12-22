@@ -644,7 +644,11 @@ async fn post(
         .ok_or_else(|| "this account no longer exists".to_owned())?;
     crate::activitypub::ensure_identity(state, account)
         .await
-        .map_err(|error| error.message().to_owned())?;
+        .map_err(|error| DeliveryFailure {
+            // A deleted sender is not coming back: stop retrying instead of failing forever.
+            status: Some(410),
+            message: error.message().to_owned(),
+        })?;
     let (uri, pem) =
         nodus_server_store::delivery::signing_key(state.store().pool(), &row.account_id)
             .await

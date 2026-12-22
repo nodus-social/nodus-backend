@@ -2104,6 +2104,11 @@ pub(crate) async fn ensure_identity(
     state: &AppState,
     account: AccountRow,
 ) -> ApiResult<AccountRow> {
+    // A deleted tombstone that `purge_due` already erased has no keys by design; minting a
+    // new pair here would write identity material back onto the erased row.
+    if account.deleted_at.is_some() {
+        return Err(ApiError::not_found("No such account"));
+    }
     if account.uri.is_some()
         && account.public_key_pem.is_some()
         && account.private_key_pem.is_some()

@@ -128,9 +128,15 @@ async fn unsubscribe(
     // The relay only accepts an `Undo` from the actor whose `Follow` it stored, so withdraw
     // with the subscribing account even when a different admin is at the console. Legacy
     // rows and rows whose account was purged have no id to reuse and fall back to the
-    // current admin, which is what the console always did before.
+    // current admin, which is what the console always did before. A purged tombstone keeps
+    // its id but its key material was erased; treat it like a deleted subscriber so
+    // `ensure_identity` cannot mint keys back onto the tombstone.
     let account = match row.account_id.as_deref() {
-        Some(subscriber_id) => state.store().account(subscriber_id).await?,
+        Some(subscriber_id) => state
+            .store()
+            .account(subscriber_id)
+            .await?
+            .filter(|account| account.deleted_at.is_none()),
         None => None,
     };
     let account = match account {
