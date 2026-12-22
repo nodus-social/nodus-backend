@@ -398,8 +398,9 @@ pub async fn show(
 ///
 /// This is a request, not a wipe. The tombstone appears and every credential stops working
 /// now; the profile itself is erased by the prune worker once `purge_at` has passed, so a
-/// mistaken deletion can still be undone inside the window. A staff token may delete
-/// another local account, and that deletion is written to the audit log.
+/// mistaken deletion can still be undone inside the window. An administrator may delete
+/// another local account, and that deletion is written to the audit log; another
+/// administrator is demoted first, the same refusal the moderation console gives.
 pub async fn delete(
     State(state): State<AppState>,
     auth: Auth,
@@ -409,7 +410,10 @@ pub async fn delete(
     if own {
         auth.require_scope("write:accounts")?;
     } else {
-        auth.require_admin("admin:write")?;
+        // Deleting somebody else is an administrator's act, not moderation work: a
+        // moderator token carries `admin:write` too, and could otherwise take an
+        // administrator's account — and every session on it — down with it.
+        auth.require_administrator("admin:write")?;
     }
     let account = state
         .store()
@@ -418,6 +422,11 @@ pub async fn delete(
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     if !account.local {
         return Err(ApiError::not_found("Record not found"));
+    }
+    if !own && account.staff_role == "admin" {
+        return Err(ApiError::unprocessable(
+            "demote an administrator before deleting them",
+        ));
     }
     if account.deleted_at.is_some() {
         return Ok((

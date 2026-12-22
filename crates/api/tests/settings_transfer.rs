@@ -3,7 +3,8 @@
 //! An operator standing up a second instance would otherwise rebuild the same rules, presets,
 //! ladder and block list from memory. These tests pin the document's shape, the two-phase
 //! import, the all-or-nothing transaction, the narrowing query, the refusal to lower a block's
-//! severity, and the absence of anything credential-shaped in the raw bytes.
+//! severity, the administrator-only door, and the absence of anything credential-shaped in the
+//! raw bytes.
 
 use axum::http::StatusCode;
 use axum::Router;
@@ -22,6 +23,15 @@ const IMPORT: &str = "/api/v1/admin/settings/import";
 async fn staff(pool: &PgPool, label: &str) -> String {
     let id = create_account(pool, label).await;
     accounts::set_staff_role(pool, &id, "admin")
+        .await
+        .expect("grant role");
+    create_token(pool, &id, &["admin:read", "admin:write"]).await
+}
+
+/// A moderator carries the same scopes as an administrator; only the role differs.
+async fn moderator(pool: &PgPool, label: &str) -> String {
+    let id = create_account(pool, label).await;
+    accounts::set_staff_role(pool, &id, "moderator")
         .await
         .expect("grant role");
     create_token(pool, &id, &["admin:read", "admin:write"]).await
@@ -390,6 +400,48 @@ async fn a_severity_downgrade_is_a_conflict_not_an_overwrite() {
                 .await
                 .expect("read block");
         assert_eq!(severity, "suspend", "the downgrade was written anyway");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_endpoint_is_an_administrator_door() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool().clone();
+        let admin = staff(&pool, "settings-admin").await;
+        seed(&app, &pool, &admin).await;
+        let document = export(&app, &admin, "").await;
+        let moderator = moderator(&pool, "settings-moderator").await;
+
+        // A moderator token carries `admin:read`/`admin:write`, so the refusal has to come
+        // from the role: the document carries settings no moderator may write one by one.
+        let (status, body) = send(&app, &moderator, "GET", EXPORT, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "export: {body}");
+        assert!(
+            body.contains("Administrator"),
+            "the refusal says whose door this is: {body}"
+        );
+
+        let (status, body) = import(&app, &moderator, "", &document).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "import: {body}");
+        let mut injected = document.clone();
+        injected["sections"]["warning_presets"] = json!([{
+            "title": "Injected by a moderator",
+            "text": "no administrator agreed to this",
+        }]);
+        let (status, body) = import(&app, &moderator, "", &injected).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "injected import: {body}");
+        let written: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM warning_preset WHERE title = $1")
+                .bind("Injected by a moderator")
+                .fetch_one(&pool)
+                .await
+                .expect("count presets");
+        assert_eq!(written, 0, "a refused import wrote a preset anyway");
+
+        // The administrator still exports and imports the same document.
+        let (status, body) = import(&app, &admin, "?dry_run=true", &document).await;
+        assert_eq!(status, StatusCode::OK, "admin import: {body}");
     })
     .await;
 }

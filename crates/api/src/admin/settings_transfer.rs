@@ -18,6 +18,10 @@
 //! running instance is a decision an administrator makes on purpose, not one a stale document
 //! makes by arriving. A row that cannot be applied is counted as skipped or reported as a
 //! conflict, so the operator sees it instead of finding out later.
+//!
+//! Both ends of the transfer are administrator-only: the document carries sections (email
+//! domain blocks, scanner rules, warning presets) that no moderator may write one row at a
+//! time, and a moderator holding `admin:write` would otherwise write them all at once.
 
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
@@ -159,7 +163,7 @@ pub async fn export(
     auth: Auth,
     Query(query): Query<SectionQuery>,
 ) -> ApiResult<Json<Value>> {
-    auth.require_admin("admin:read")?;
+    auth.require_administrator("admin:read")?;
     let sections = selected(query.sections.as_deref())?;
     let pool = state.store().pool();
 
@@ -200,7 +204,7 @@ pub async fn import(
     Query(query): Query<ImportQuery>,
     Json(document): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    auth.require_admin("admin:write")?;
+    auth.require_administrator("admin:write")?;
     let sections = selected(query.sections.as_deref())?;
 
     let format = document.get("format").and_then(Value::as_str).unwrap_or("");

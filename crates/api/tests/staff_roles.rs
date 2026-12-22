@@ -244,6 +244,125 @@ async fn a_moderator_is_refused_the_administrator_doors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_moderator_cannot_delete_an_administrator() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let (_, moderator_token) = staff(pool, "mod", "moderator").await;
+        let (admin_id, admin_token) = staff(pool, "admin", "admin").await;
+
+        let (status, body) = call(
+            &app,
+            "DELETE",
+            &format!("/api/v1/accounts/{admin_id}"),
+            &moderator_token,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a moderator cannot delete an administrator: {body}"
+        );
+
+        // Neither the tombstone nor the token revocation happened: the administrator still
+        // reaches an administrator door and the row is untouched. The refusal above is the
+        // 403 that a moderator token's `admin:write` scope would otherwise have let through.
+        let tombstoned: bool =
+            sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM account WHERE id = $1")
+                .bind(&admin_id)
+                .fetch_one(pool)
+                .await
+                .expect("read account");
+        assert!(!tombstoned, "the administrator was tombstoned anyway");
+        let (status, body) = call(&app, "GET", "/api/v1/admin/scanners", &admin_token, None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the admin token still works: {body}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrator_deletes_another_account_but_not_another_administrator() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let (_, admin_token) = staff(pool, "admin", "admin").await;
+        let target = create_account(pool, "target").await;
+        let (second_admin, _) = staff(pool, "admin-second", "admin").await;
+
+        // Deleting an ordinary account is administrator work and succeeds.
+        let (status, body) = call(
+            &app,
+            "DELETE",
+            &format!("/api/v1/accounts/{target}"),
+            &admin_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "admin delete: {body}");
+        let tombstoned: bool =
+            sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM account WHERE id = $1")
+                .bind(&target)
+                .fetch_one(pool)
+                .await
+                .expect("read account");
+        assert!(tombstoned, "the deletion was not recorded: {body}");
+
+        // A second administrator is demoted first, the same refusal the moderation console
+        // gives before suspending or purging one.
+        let (status, body) = call(
+            &app,
+            "DELETE",
+            &format!("/api/v1/accounts/{second_admin}"),
+            &admin_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("demote")),
+            "the refusal says what to do first: {body}"
+        );
+        let tombstoned: bool =
+            sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM account WHERE id = $1")
+                .bind(&second_admin)
+                .fetch_one(pool)
+                .await
+                .expect("read account");
+        assert!(!tombstoned, "the other administrator was tombstoned anyway");
+
+        let (status, body) = call(
+            &app,
+            "PUT",
+            &format!("/api/v1/admin/accounts/{second_admin}/role"),
+            &admin_token,
+            Some(json!({"role": "moderator"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "demote first: {body}");
+
+        let (status, body) = call(
+            &app,
+            "DELETE",
+            &format!("/api/v1/accounts/{second_admin}"),
+            &admin_token,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a demoted account can be deleted: {body}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_administrator_reaches_the_same_doors() {
     run_db_test(|store, app| async move {
         let pool = store.pool();
