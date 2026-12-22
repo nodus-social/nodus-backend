@@ -75,14 +75,10 @@ impl FromRequestParts<AppState> for Auth {
         let Some(account) = account else {
             return Err(ApiError::unauthorized("The access token is invalid"));
         };
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(address)| *address);
         // A `no_access` block follows the address, not the token: the address is what the
         // block was written for, and a token issued before the block must stop working the
         // same moment a fresh login would be refused.
-        require_network_access(state, peer).await?;
+        require_network_access(state, socket_peer(parts)).await?;
         Ok(Self(account))
     }
 }
@@ -98,13 +94,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Peer {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(address)| *address),
-        ))
+        Ok(Self(socket_peer(parts)))
     }
+}
+
+fn socket_peer(parts: &Parts) -> Option<SocketAddr> {
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| *address)
 }
 
 /// Refuses a request whose network is under a live `no_access` block.
@@ -246,10 +244,11 @@ impl FromRequestParts<AppState> for AppealAuth {
     ) -> Result<Self, Self::Rejection> {
         let token = bearer(parts)?;
         let digest = hex_lower(&Sha256::digest(token.as_bytes()));
-        verify_token_any_state(state.store().pool(), &digest)
+        let authenticated = verify_token_any_state(state.store().pool(), &digest)
             .await?
-            .map(|authenticated| Self(Auth(authenticated)))
-            .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))
+            .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
+        require_network_access(state, socket_peer(parts)).await?;
+        Ok(Self(Auth(authenticated)))
     }
 }
 
@@ -271,10 +270,11 @@ impl FromRequestParts<AppState> for RecoveryAuth {
     ) -> Result<Self, Self::Rejection> {
         let token = bearer(parts)?;
         let digest = hex_lower(&Sha256::digest(token.as_bytes()));
-        verify_token_any_state(state.store().pool(), &digest)
+        let authenticated = verify_token_any_state(state.store().pool(), &digest)
             .await?
-            .map(|authenticated| Self(Auth(authenticated)))
-            .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))
+            .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
+        require_network_access(state, socket_peer(parts)).await?;
+        Ok(Self(Auth(authenticated)))
     }
 }
 

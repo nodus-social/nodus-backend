@@ -18,7 +18,7 @@ every `ExecStart=` still names `nodus-api` and friends.
 
 | Role | Calls | Listens on | Reads |
 | --- | --- | --- | --- |
-| `api` | `nodus_server_api::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | the API's environment: `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_AUTH_SECURE_COOKIES`, `NODUS_REGISTRATIONS_OPEN`, `NODUS_AUTHORIZED_FETCH`, `NODUS_SMTP_HOST`, `NODUS_SMTP_PORT`, `NODUS_SMTP_USERNAME`, `NODUS_SMTP_PASSWORD`, `NODUS_SMTP_FROM`, `NODUS_SMTP_TLS`, `NODUS_REQUIRE_EMAIL_CONFIRMATION`, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`, bootstrap and instance settings |
+| `api` | `nodus_server_api::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | the API's environment: `NODUS_BIND`, `NODUS_TRUSTED_PROXIES`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_AUTH_SECURE_COOKIES`, `NODUS_REGISTRATIONS_OPEN`, `NODUS_AUTHORIZED_FETCH`, `NODUS_SMTP_HOST`, `NODUS_SMTP_PORT`, `NODUS_SMTP_USERNAME`, `NODUS_SMTP_PASSWORD`, `NODUS_SMTP_FROM`, `NODUS_SMTP_TLS`, `NODUS_REQUIRE_EMAIL_CONFIRMATION`, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`, bootstrap and instance settings |
 | `media-worker` | `nodus_server_media::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_MEDIA_DIR`, `NODUS_MEDIA_VARIANTS_DIR`, `NODUS_MEDIA_NODE`, `NODUS_MEDIA_ENDPOINT`, `NODUS_MEDIA_CLUSTER_TOKEN`, `NODUS_MEDIA_REPAIR`, `NODUS_MEDIA_REPAIR_SECS`, `NODUS_MEDIA_VIDEO_CODEC` (`vp8` default / `vp9`), `NODUS_TELEMETRY_SOCKET` |
 | `feed` | `nodus_server_feed::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `TOKEN_ENC_KEY`, the recommendation store and cache, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` |
 | `scan` | `nodus_server_scan::run()` | nothing, unless telemetry is configured: then `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` | `NODUS_DATABASE_URL`, the scanner endpoints, the sweep interval, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` |
@@ -42,6 +42,17 @@ to install a feed role on a host whose env file has no valid key.
 **Never rotate this key without a re-seal plan.** It encrypts every token in the
 database; a new key makes all existing sealed values undecryptable, and nothing
 re-seals them automatically. Generate it once per host, persist it, and reuse it.
+
+## `NODUS_TRUSTED_PROXIES`
+
+Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` header a TCP listener may
+read. Unset or empty by default: a TCP listener publishes the accepted socket peer and
+ignores the header, so a directly exposed service has no spoofing surface. Set it to the
+ingress that fronts the service — the API units set `10.0.1.2/32`, CT 100's Caddy. A peer
+inside the list can choose the address the service records and checks against `ip_block`,
+so never include a client network or an untrusted subnet; a Unix-socket listener already
+trusts its local ingress and needs no entry here. A malformed value stops the service at
+startup naming the value. The transport reads the variable once per HTTP listener.
 
 `nodus` with no arguments, `nodus --help` and `nodus -h` print the seven roles
 and exit 0. Any other first argument exits 2 and names the accepted set.
