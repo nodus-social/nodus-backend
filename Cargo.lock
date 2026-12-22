@@ -2529,6 +2529,7 @@ dependencies = [
  "nodus-federation",
  "reqwest",
  "serde_json",
+ "tokio",
  "url",
  "urlencoding",
 ]
@@ -2617,8 +2618,10 @@ dependencies = [
  "nodus-core",
  "nodus-mastodon",
  "nodus-misskey",
+ "nodus-net",
  "nodus-shared",
  "nodus-store",
+ "reqwest",
  "serde",
  "sqlx",
  "thiserror 2.0.21",
@@ -2673,6 +2676,7 @@ dependencies = [
  "base64 0.22.1",
  "nodus-cache",
  "nodus-core",
+ "nodus-net",
  "nodus-shared",
  "nodus-store",
  "reqwest",
@@ -2741,6 +2745,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nodus-net"
+version = "0.1.0"
+dependencies = [
+ "nodus-core",
+ "reqwest",
+ "tokio",
 ]
 
 [[package]]
