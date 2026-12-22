@@ -81,10 +81,11 @@ const USER_AGENT_MAX: usize = 512;
 
 /// The peer address the transport observed, when it observed one.
 ///
-/// A TCP listener's peer is the accepted socket. Behind a socket path only the local
-/// ingress can dial it, so its rightmost `X-Forwarded-For` hop is the caller it observed;
-/// client-supplied entries to the left are never read. On a TCP connection a forwarded
-/// header would be a claim rather than an observation, and the transport ignores it.
+/// A TCP listener's peer is the accepted socket, unless that socket is a configured
+/// trusted proxy: then the transport takes the rightmost `X-Forwarded-For` hop the proxy
+/// appended. Behind a socket path only the local ingress can dial it, so its rightmost
+/// forwarded hop is the caller it observed; client-supplied entries to the left are never
+/// read.
 struct Peer(Option<SocketAddr>);
 
 // The trait's method is async; reading an extension is not. There is nothing to wait
@@ -246,6 +247,35 @@ impl<S: AuthStore> AppState<S> {
     }
 }
 
+/// Refuses any request from a network under a live `no_access` block.
+///
+/// One check on the auth router covers every page and every session-minting completion
+/// (login, registration, 2FA, password reset and OAuth), so a challenge or reset link
+/// opened after the block was written cannot mint a session either.
+async fn refuse_no_access<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| *address);
+    if let Some(prefix) = peer.map(|address| network_prefix(address.ip())) {
+        if matches!(
+            state.store.ip_block_verdict(&prefix).await.ok().flatten(),
+            Some(IpBlockVerdict::NoAccess)
+        ) {
+            return (
+                StatusCode::FORBIDDEN,
+                "This network is not permitted to use this instance.",
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
+}
+
 pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
     Router::new()
         .route("/", get(|| async { Redirect::to("/auth/login") }))
@@ -283,6 +313,10 @@ pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
         .route("/oauth/authorize", get(authorize::<S>).post(consent::<S>))
         .route("/oauth/token", post(token::<S>))
         .route("/oauth/revoke", post(revoke::<S>))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            refuse_no_access::<S>,
+        ))
         .with_state(state)
 }
 
@@ -342,18 +376,6 @@ async fn login_submit<S: AuthStore>(
 ) -> Response {
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
-    }
-    if let Some(prefix) = peer.0.map(|address| network_prefix(address.ip())) {
-        if matches!(
-            state.store.ip_block_verdict(&prefix).await.ok().flatten(),
-            Some(IpBlockVerdict::NoAccess)
-        ) {
-            return (
-                StatusCode::FORBIDDEN,
-                "This network is not permitted to sign in.",
-            )
-                .into_response();
-        }
     }
     let credential = state
         .store

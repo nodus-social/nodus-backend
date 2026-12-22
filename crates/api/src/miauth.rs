@@ -20,6 +20,7 @@ use nodus_auth::{ensure_csrf, has_valid_csrf, SESSION_COOKIE};
 use nodus_server_store::miauth;
 use nodus_server_store::miauth::{ApproveStatus, SessionCheck};
 
+use crate::auth::{require_network_access, Peer};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -43,7 +44,11 @@ async fn start(
     Path(session): Path<String>,
     Query(query): Query<StartQuery>,
     headers: HeaderMap,
+    peer: Peer,
 ) -> Response {
+    if let Err(error) = require_network_access(&state, peer.0).await {
+        return error.into_response();
+    }
     let Some(account) = session_account(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Html("<p>Sign in first.</p>")).into_response();
     };
@@ -151,8 +156,12 @@ async fn approve(
     State(state): State<AppState>,
     Path(session): Path<String>,
     headers: HeaderMap,
+    peer: Peer,
     axum::Form(form): axum::Form<ApproveForm>,
 ) -> Response {
+    if let Err(error) = require_network_access(&state, peer.0).await {
+        return error.into_response();
+    }
     let Some(account) = session_account(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Html("<p>Sign in first.</p>")).into_response();
     };
@@ -198,7 +207,10 @@ async fn approve(
     Html(html).into_response()
 }
 
-async fn check(State(state): State<AppState>, Path(session): Path<String>) -> Response {
+async fn check(State(state): State<AppState>, Path(session): Path<String>, peer: Peer) -> Response {
+    if let Err(error) = require_network_access(&state, peer.0).await {
+        return error.into_response();
+    }
     let check_result = match miauth::consume_session(state.store().pool(), &session).await {
         Ok(result) => result,
         Err(error) => return ApiError::from(error).into_response(),
