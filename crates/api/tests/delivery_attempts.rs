@@ -5,7 +5,7 @@
 //! stores about an answer, not that a real peer answers.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -70,6 +70,16 @@ struct Stub {
 async fn answer(State(stub): State<Stub>) -> StatusCode {
     stub.hits.fetch_add(1, Ordering::SeqCst);
     stub.status
+}
+
+/// The local stub listens on loopback, which the outbound guard refuses unless the host is
+/// named. These tests play the operator naming it, once for the whole binary.
+fn allow_loopback_stub() {
+    static ALLOW: Once = Once::new();
+    ALLOW.call_once(|| {
+        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", "127.0.0.1");
+        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", "127.0.0.1");
+    });
 }
 
 /// A local inbox that answers `status` to every POST, and counts how many it got.
@@ -199,6 +209,7 @@ async fn seed(
 
 #[tokio::test]
 async fn a_server_error_is_retried_and_the_attempt_count_climbs() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let pool = store.pool().clone();
         let author = signing_account(&pool, "author").await;
@@ -225,6 +236,7 @@ async fn a_server_error_is_retried_and_the_attempt_count_climbs() {
 
 #[tokio::test]
 async fn a_refused_signature_gives_up_at_once_and_keeps_the_error() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let pool = store.pool().clone();
         let author = signing_account(&pool, "author").await;
@@ -256,6 +268,7 @@ async fn a_refused_signature_gives_up_at_once_and_keeps_the_error() {
 
 #[tokio::test]
 async fn retrying_one_delivery_resets_its_attempts_and_leaves_an_audit_row() {
+    allow_loopback_stub();
     run_db_test(|store, app| async move {
         let pool = store.pool().clone();
         let author = signing_account(&pool, "author").await;

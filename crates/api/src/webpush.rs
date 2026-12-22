@@ -6,7 +6,8 @@
 //!
 //! The sender is a loop in this process, like the mail outbox. One dead endpoint is never
 //! allowed to hold back the batch: each subscription is tried, its failure counted, and
-//! the next one starts.
+//! the next one starts. Every endpoint is dialled through [`crate::remote::outbound_client`],
+//! which refuses non-public addresses and never follows redirects.
 
 use std::time::Duration;
 
@@ -190,10 +191,6 @@ pub async fn deliver_due(
     limit: i64,
 ) -> Result<DeliveryReport, sqlx::Error> {
     let rows = push::due(pool, limit).await?;
-    let client = reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|error| sqlx::Error::Protocol(format!("push client: {error}")))?;
     let mut report = DeliveryReport::default();
 
     for job in rows {
@@ -211,7 +208,7 @@ pub async fn deliver_due(
             if !alert_enabled(&subscription.alerts, &job.kind) {
                 continue;
             }
-            match send_one(&client, vapid, &subscription, &body).await {
+            match send_one(vapid, &subscription, &body).await {
                 Ok(()) => {
                     push::record_success(pool, &subscription.account_id, &subscription.endpoint)
                         .await?;
@@ -416,11 +413,13 @@ enum SendFailure {
 }
 
 async fn send_one(
-    client: &reqwest::Client,
     vapid: &Vapid,
     subscription: &push::SubscriptionRow,
     body: &[u8],
 ) -> Result<(), SendFailure> {
+    let client = crate::remote::outbound_client(&subscription.endpoint, TIMEOUT)
+        .await
+        .map_err(|error| SendFailure::Failed(error.message().to_owned()))?;
     let authorization = vapid
         .authorization(&subscription.endpoint)
         .map_err(SendFailure::Failed)?;
@@ -652,5 +651,49 @@ mod tests {
                 .is_some_and(|body| !body.is_empty()),
             "a shortened body still carries text: {payload}"
         );
+    }
+
+    /// Every non-public address family is refused by the outbound guard before a request is
+    /// sent, and a plain-http endpoint is refused before any DNS lookup.
+    #[tokio::test]
+    async fn non_public_endpoints_are_refused_before_any_request_is_sent() {
+        let vapid = Vapid::parse(
+            "BEQ_vQvXWheO53GFQiNgkzAPA5_PbzspTHLPG1b2uHLYT_DzvrHtcf1oJS5Sml9X1-STaOZWADZPdPxc7n0ma8c",
+            "Dn6X2fr0gIb2-WHOc8sJ5JGcPXBCVLWd2wpeeW0mWtI",
+            "mailto:admin@social.test",
+        )
+        .expect("test VAPID key pair");
+        for (endpoint, expected) in [
+            ("http://push.example/push", "only https URLs can be fetched"),
+            ("http://127.0.0.1/push", "only https URLs can be fetched"),
+            ("https://127.0.0.1/push", "not reachable from here"),
+            ("https://10.0.0.1/push", "not reachable from here"),
+            ("https://169.254.169.254/push", "not reachable from here"),
+            ("https://[fe80::1]/push", "not reachable from here"),
+            ("https://localhost/push", "not reachable from here"),
+        ] {
+            let subscription = push::SubscriptionRow {
+                id: "subscription:1".to_owned(),
+                account_id: "account:1".to_owned(),
+                endpoint: endpoint.to_owned(),
+                p256dh: String::new(),
+                auth: String::new(),
+                alerts: serde_json::json!({}),
+                user_agent: None,
+                created_at: chrono::Utc::now(),
+                last_success_at: None,
+                failure_count: 0,
+            };
+            let error = send_one(&vapid, &subscription, b"{}")
+                .await
+                .expect_err(endpoint);
+            let SendFailure::Failed(message) = error else {
+                panic!("{endpoint} must be a counted failure, not a removal");
+            };
+            assert!(
+                message.contains(expected),
+                "{endpoint} was refused with {message:?}, expected {expected:?}"
+            );
+        }
     }
 }
