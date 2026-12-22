@@ -2175,6 +2175,7 @@ fn actor_document(state: &AppState, account: &AccountRow) -> Actor {
         shared_inbox: Some(state.instance().url("/inbox")),
         public_key_id: Some(format!("{actor}#main-key")),
         public_key_pem: account.public_key_pem.clone(),
+        public_key_owner: None,
         published: Some(
             account
                 .created_at
@@ -2495,6 +2496,7 @@ mod tests {
                 shared_inbox: None,
                 public_key_pem: None,
                 public_key_id: None,
+                public_key_owner: None,
                 published: None,
                 discoverable: true,
                 indexable: true,
@@ -2561,6 +2563,7 @@ mod tests {
                     shared_inbox: Some(shared_inbox.to_owned()),
                     public_key_pem: None,
                     public_key_id: None,
+                    public_key_owner: None,
                     published: None,
                     discoverable: true,
                     indexable: true,

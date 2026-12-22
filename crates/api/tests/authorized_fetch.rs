@@ -88,6 +88,8 @@ fn signed_get_as(
         key_id: key_id.to_owned(),
         algorithm: "rsa-sha256".to_owned(),
         headers: headers.iter().map(|name| (*name).to_owned()).collect(),
+        created: None,
+        expires: None,
         signature: String::new(),
     };
     let signing = signature
