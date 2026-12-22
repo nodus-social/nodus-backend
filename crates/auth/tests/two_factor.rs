@@ -331,7 +331,9 @@ async fn regenerating_recovery_codes_invalidates_the_old_set() {
         let app = nodus_auth::router(AppState::new(PgAuthStore::new(pool.clone()), config()));
         let account_id = create_account(&pool).await;
         let old = "abcd-efgh-ijkl-mnop";
-        activate(&pool, &account_id, &totp::generate_secret(), &[old]).await;
+        let stale = "qrst-uvwx-yz01-2345";
+        let secret = totp::generate_secret();
+        activate(&pool, &account_id, &secret, &[old, stale]).await;
 
         // Sign in with the old code to obtain a session that may regenerate.
         let (_, challenge) = login(&app).await;
@@ -340,12 +342,26 @@ async fn regenerating_recovery_codes_invalidates_the_old_set() {
 
         let (csrf_cookie, csrf_token) = csrf();
         let cookies = format!("nodus_auth={session}; {csrf_cookie}");
+        let (status, _, form_page) = send(&app, get("/auth/2fa/enroll", &cookies)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            form_page.contains("action=\"/auth/2fa/recovery\""),
+            "the enrolled page renders the regeneration form"
+        );
+        assert!(
+            form_page.contains("name=\"code\""),
+            "the regeneration form needs a code input"
+        );
+
         let response = send(
             &app,
             post(
                 "/auth/2fa/recovery",
                 &cookies,
-                &[("csrf_token", &csrf_token), ("code", "")],
+                &[
+                    ("csrf_token", &csrf_token),
+                    ("code", &current_code(&secret, 1)),
+                ],
             ),
         )
         .await;
@@ -356,11 +372,88 @@ async fn regenerating_recovery_codes_invalidates_the_old_set() {
         );
 
         let (_, challenge) = login(&app).await;
-        let (status, headers) = answer_challenge(&app, &challenge.expect("challenge"), old).await;
+        let (status, headers) = answer_challenge(&app, &challenge.expect("challenge"), stale).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             cookie(&headers, "nodus_auth").is_none(),
-            "the replaced code must not work"
+            "an unused code from the old set must not work"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn regenerating_recovery_codes_rejects_missing_and_wrong_codes() {
+    run_db_test(|pool| async move {
+        let app = nodus_auth::router(AppState::new(PgAuthStore::new(pool.clone()), config()));
+        let account_id = create_account(&pool).await;
+        let old = "abcd-efgh-ijkl-mnop";
+        let keep = "qrst-uvwx-yz01-2345";
+        activate(&pool, &account_id, &totp::generate_secret(), &[old, keep]).await;
+        let store = PgAuthStore::new(pool.clone());
+
+        let (_, challenge) = login(&app).await;
+        let (_, headers) = answer_challenge(&app, &challenge.expect("challenge"), old).await;
+        let session = cookie(&headers, "nodus_auth").expect("session cookie");
+        let (csrf_cookie, csrf_token) = csrf();
+        let cookies = format!("nodus_auth={session}; {csrf_cookie}");
+
+        let (status, _, _) = send(
+            &app,
+            post(
+                "/auth/2fa/recovery",
+                &cookies,
+                &[("csrf_token", &csrf_token)],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (status, _, body) = send(
+            &app,
+            post(
+                "/auth/2fa/recovery",
+                &cookies,
+                &[("csrf_token", &csrf_token), ("code", "")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Enter the code from your authenticator app."));
+
+        let (status, _, body) = send(
+            &app,
+            post(
+                "/auth/2fa/recovery",
+                &cookies,
+                &[("csrf_token", &csrf_token), ("code", "000000")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("That code did not match."));
+        assert!(
+            !body.contains("Save your recovery codes"),
+            "a wrong code must not reveal a new set"
+        );
+        assert_eq!(
+            store
+                .unspent_recovery_codes(&account_id)
+                .await
+                .expect("count recovery codes"),
+            1,
+            "the unused recovery code must survive the refusals"
+        );
+        let attempts: i32 = sqlx::query_scalar(
+            "SELECT failed_attempts FROM account_2fa_disable_attempt WHERE account_id = $1",
+        )
+        .bind(&account_id)
+        .fetch_one(&pool)
+        .await
+        .expect("attempt row");
+        assert_eq!(
+            attempts, 1,
+            "regeneration draws on the shared attempt budget"
         );
     })
     .await;
