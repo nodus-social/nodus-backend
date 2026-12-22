@@ -26,7 +26,7 @@ use tracing::warn;
 
 use nodus_server_store::live::{self, LiveEvent, Subscription};
 
-use crate::auth::{authenticate, Auth};
+use crate::auth::{authenticate, Auth, Peer};
 use crate::conversations::ConversationDto;
 use crate::dto::accounts_with_pictures;
 use crate::error::{ApiError, ApiResult};
@@ -90,10 +90,11 @@ pub struct StreamQuery {
 }
 
 /// `GET /api/v1/streaming?stream=user`
-pub async fn stream(
+async fn stream(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
     headers: HeaderMap,
+    peer: Peer,
 ) -> ApiResult<Response> {
     let kind = Kind::parse(query.stream.as_deref())?;
     // Authentication happens here, before the response exists: a caller without a token
@@ -103,7 +104,7 @@ pub async fn stream(
         .as_deref()
         .or_else(|| header_token(&headers))
         .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
-    let auth = Auth(authenticate(&state, token).await?);
+    let auth = Auth(authenticate(&state, token, peer).await?);
     // A stream is read-only, so any read grant is enough; requiring the bare `read` scope
     // would reject the granular tokens this instance issues (`read:notifications`,
     // `read:statuses`).

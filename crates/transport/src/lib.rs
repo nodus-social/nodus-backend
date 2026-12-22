@@ -17,10 +17,11 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
+use axum::extract::connect_info::Connected;
 use axum::extract::ConnectInfo;
 use axum::Router;
 use futures_util::stream::unfold;
-use tokio_listener::{Listener, SystemOptions, UserOptions};
+use tokio_listener::{Listener, SomeSocketAddr, SystemOptions, UserOptions};
 use tonic::transport::server::Router as GrpcRouter;
 
 pub use tokio_listener::ListenerAddress as Address;
@@ -86,10 +87,11 @@ async fn remove_socket(path: &Path) {
 
 /// Serve an axum router on either transport until `shutdown` resolves.
 ///
-/// Behind a socket path the peer is read from `x-forwarded-for`, because only the
-/// ingress on this machine can dial it and it is the ingress that knows the caller.
-/// On a TCP address the caller *is* the peer, and a forwarded header would be a claim
-/// rather than an observation, so it is ignored.
+/// On a TCP address the accepted socket names the caller, and is published as
+/// `ConnectInfo<SocketAddr>`; a forwarded header would be a claim rather than an
+/// observation, so it is ignored. Behind a socket path only the local ingress can dial it
+/// and it knows the caller: the peer is the rightmost hop that ingress appended to
+/// `x-forwarded-for`, because client-supplied entries sit to its left.
 ///
 /// # Errors
 ///
@@ -101,13 +103,18 @@ where
 {
     let listener = bind(address).await?;
     let router = match address {
-        Address::Path(_) => router.layer(axum::middleware::from_fn(peer_from_ingress)),
-        _ => router,
+        Address::Path(_) | Address::Abstract(_) => {
+            router.layer(axum::middleware::from_fn(peer_from_ingress))
+        }
+        _ => router.layer(axum::middleware::from_fn(transport_peer)),
     };
     tracing::info!(listen = %address, "http listening");
-    let served = axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<TransportPeer>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await;
     release(address).await;
     served
 }
@@ -140,7 +147,43 @@ where
     served
 }
 
+/// The peer the listener observed before it is published as `ConnectInfo<SocketAddr>`.
+///
+/// A TCP connection has a socket peer; a Unix socket has none, and its caller is read from
+/// the ingress headers instead.
+#[derive(Clone, Copy, Debug)]
+struct TransportPeer(Option<SocketAddr>);
+
+impl Connected<axum::serve::IncomingStream<'_, Listener>> for TransportPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Listener>) -> Self {
+        match stream.remote_addr() {
+            SomeSocketAddr::Tcp(address) => Self(Some(*address)),
+            _ => Self(None),
+        }
+    }
+}
+
+/// Publish the socket peer as the `ConnectInfo<SocketAddr>` handlers read.
+async fn transport_peer(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<TransportPeer>>()
+        .and_then(|ConnectInfo(TransportPeer(peer))| *peer);
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(ConnectInfo(peer));
+    }
+    next.run(request).await
+}
+
 /// Take the caller's address from the ingress that dialled this socket.
+///
+/// Trust model: only a local reverse proxy can dial a socket path, and it appends the
+/// peer it observed to the right of `x-forwarded-for`. A client-supplied entry arrives to
+/// the left of that hop, so the rightmost entry is the observed caller and the leftmost
+/// ones are claims that must not be read.
 async fn peer_from_ingress(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -153,8 +196,8 @@ async fn peer_from_ingress(
 
 fn forwarded_peer(request: &axum::extract::Request) -> Option<SocketAddr> {
     let value = request.headers().get("x-forwarded-for")?.to_str().ok()?;
-    let first = value.split(',').next()?.trim();
-    let ip: IpAddr = first.parse().ok()?;
+    let rightmost = value.rsplit(',').next()?.trim();
+    let ip: IpAddr = rightmost.parse().ok()?;
     Some(SocketAddr::new(ip, 0))
 }
 
@@ -197,9 +240,21 @@ mod tests {
     }
 
     #[test]
-    fn the_first_forwarded_hop_is_the_caller() {
+    fn the_rightmost_forwarded_hop_is_the_caller() {
         let request = axum::extract::Request::builder()
-            .header("x-forwarded-for", "203.0.113.7, 10.0.1.1")
+            .header("x-forwarded-for", "spoofed, 203.0.113.7")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        assert_eq!(
+            forwarded_peer(&request),
+            Some(SocketAddr::new("203.0.113.7".parse().expect("ip"), 0))
+        );
+    }
+
+    #[test]
+    fn an_earlier_forwarded_hop_cannot_choose_the_caller() {
+        let request = axum::extract::Request::builder()
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.7")
             .body(axum::body::Body::empty())
             .expect("request");
         assert_eq!(
@@ -214,5 +269,49 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("request");
         assert_eq!(forwarded_peer(&request), None);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_listener_publishes_the_socket_peer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve");
+        let address = reservation.local_addr().expect("reserved address");
+        drop(reservation);
+        let listen = parse(&address.to_string()).expect("address");
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                peer.ip().to_string()
+            }),
+        );
+        let server = tokio::spawn(async move {
+            serve_http(&listen, router, std::future::pending())
+                .await
+                .expect("serve");
+        });
+
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(address).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        };
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+        assert!(
+            response.ends_with("127.0.0.1"),
+            "handler must see the socket peer: {response}"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }
