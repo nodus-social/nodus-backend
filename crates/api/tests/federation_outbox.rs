@@ -4,7 +4,8 @@
 //! writes the activity down for the right inboxes; the other points a queued delivery at a
 //! stub server and checks that what arrives is signed, addressed and then marked done.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -22,6 +23,16 @@ use nodus_server_store::accounts::{self, RemoteAccount};
 mod support;
 
 use support::{create_account, create_token, instance_config, run_db_test, send};
+
+/// The local stub listens on loopback, which the outbound guard refuses unless the host is
+/// named. These tests play the operator naming it, once for the whole binary.
+fn allow_loopback_stub() {
+    static ALLOW: Once = Once::new();
+    ALLOW.call_once(|| {
+        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", "127.0.0.1");
+        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", "127.0.0.1");
+    });
+}
 
 /// A throwaway keypair for the delivery test: signing only needs a real key, and a test
 /// that shipped its own would still be signing with something no peer ever trusted.
@@ -216,6 +227,7 @@ async fn record(State(stub): State<Stub>, headers: HeaderMap, body: String) -> i
 
 #[tokio::test]
 async fn a_queued_activity_arrives_signed_and_is_marked_delivered() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let pool = store.pool().clone();
         let author = signing_account(&pool, "author").await;
@@ -315,6 +327,7 @@ async fn a_queued_activity_arrives_signed_and_is_marked_delivered() {
 
 #[tokio::test]
 async fn a_failed_delivery_keeps_its_error_and_waits() {
+    allow_loopback_stub();
     run_db_test(|store, _app| async move {
         let pool = store.pool().clone();
         let author = signing_account(&pool, "author").await;
@@ -345,6 +358,105 @@ async fn a_failed_delivery_keeps_its_error_and_waits() {
             pending[0].last_error.is_some(),
             "the reason has to be readable later"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_loopback_is_not_followed() {
+    allow_loopback_stub();
+    run_db_test(|store, _app| async move {
+        let pool = store.pool().clone();
+        let author = signing_account(&pool, "author").await;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect target");
+        let target_address = target_listener
+            .local_addr()
+            .expect("redirect target address");
+        let accepted = Arc::clone(&target_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = target_listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let target = format!("http://{target_address}/inbox");
+
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&redirect_hits);
+        let redirect_app = Router::new().route(
+            "/inbox",
+            post(move || {
+                let counted = Arc::clone(&counted);
+                let target = target.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    axum::response::Redirect::temporary(&target)
+                }
+            }),
+        );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect stub");
+        let redirect_address = redirect_listener
+            .local_addr()
+            .expect("redirect stub address");
+        tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+        let inbox = format!("http://{redirect_address}/inbox");
+
+        let activity = json!({
+            "id": "https://social.test/users/x#follows/3",
+            "type": "Follow",
+            "actor": "https://social.test/users/x",
+            "object": "https://remote.test/users/first",
+        });
+        nodus_server_store::delivery::enqueue(
+            &pool,
+            &author,
+            &activity,
+            std::slice::from_ref(&inbox),
+        )
+        .await
+        .expect("enqueue");
+        let state = AppState::new(store.clone(), instance_config());
+        assert!(nodus_server_api::outbox::deliver_once(&state)
+            .await
+            .expect("delivery"));
+
+        assert_eq!(
+            redirect_hits.load(Ordering::SeqCst),
+            1,
+            "the first hop must have been reached"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "a redirect to loopback must not be followed"
+        );
+        let (delivery_state, attempts, status, error, delivered_at): (
+            String,
+            i32,
+            Option<i32>,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT state, attempts, last_status_code, last_error, delivered_at \
+               FROM federation_delivery WHERE inbox_url = $1",
+        )
+        .bind(&inbox)
+        .fetch_one(&pool)
+        .await
+        .expect("delivery row");
+        assert_eq!(delivery_state, "gave_up", "a redirect is not retried");
+        assert_eq!(attempts, 1);
+        assert_eq!(status, Some(307));
+        assert!(error.expect("kept error").contains("307"));
+        assert!(delivered_at.is_none(), "a redirect is not a delivery");
     })
     .await;
 }
