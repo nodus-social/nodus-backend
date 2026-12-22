@@ -75,19 +75,56 @@ impl FromRequestParts<AppState> for Auth {
         let Some(account) = account else {
             return Err(ApiError::unauthorized("The access token is invalid"));
         };
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(address)| *address);
         // A `no_access` block follows the address, not the token: the address is what the
         // block was written for, and a token issued before the block must stop working the
         // same moment a fresh login would be refused.
-        if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            let prefix = nodus_auth::network_prefix(peer.ip());
-            if ip_block::no_access(state.store().pool(), &prefix).await? {
-                return Err(ApiError::forbidden(
-                    "This network is not permitted to use this instance",
-                ));
-            }
-        }
+        require_network_access(state, peer).await?;
         Ok(Self(account))
     }
+}
+
+/// The peer address the transport observed, when it observed one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Peer(pub Option<SocketAddr>);
+
+// The trait's method is async; reading an extension is not. There is nothing to wait
+// for, and a second await point would only be noise.
+#[allow(clippy::unused_async_trait_impl)]
+impl<S: Send + Sync> FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(address)| *address),
+        ))
+    }
+}
+
+/// Refuses a request whose network is under a live `no_access` block.
+///
+/// Shared by the extractor and the authentication paths outside it (`/api/v1/streaming`
+/// and the Misskey handlers) so a block applies to every authenticated request alike.
+pub(crate) async fn require_network_access(
+    state: &AppState,
+    peer: Option<SocketAddr>,
+) -> Result<(), ApiError> {
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+    let prefix = nodus_auth::network_prefix(peer.ip());
+    if ip_block::no_access(state.store().pool(), &prefix).await? {
+        return Err(ApiError::forbidden(
+            "This network is not permitted to use this instance",
+        ));
+    }
+    Ok(())
 }
 
 /// Lowercase hex, without pulling a crate in for sixteen lines.
@@ -113,16 +150,22 @@ pub(crate) fn token_digest(token: &str) -> String {
 /// extractor: `GET /api/v1/streaming` reads `access_token` from the query string because
 /// `EventSource` cannot set an `Authorization` header.
 ///
-/// The rules are exactly the extractor's, including refusing a restricted account and
-/// answering `401` for anything that does not resolve.
-pub(crate) async fn authenticate(state: &AppState, token: &str) -> Result<Authenticated, ApiError> {
+/// The rules are exactly the extractor's, including refusing a blocked network and a
+/// restricted account and answering `401` for anything that does not resolve.
+pub(crate) async fn authenticate(
+    state: &AppState,
+    token: &str,
+    peer: Peer,
+) -> Result<Authenticated, ApiError> {
     if token.is_empty() {
         return Err(ApiError::unauthorized("The access token is invalid"));
     }
     let digest = token_digest(token);
-    verify_token(state.store().pool(), &digest)
+    let account = verify_token(state.store().pool(), &digest)
         .await?
-        .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))
+        .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
+    require_network_access(state, peer.0).await?;
+    Ok(account)
 }
 
 /// Refuses posting and following until the account's address is confirmed.

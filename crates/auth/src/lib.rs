@@ -81,9 +81,10 @@ const USER_AGENT_MAX: usize = 512;
 
 /// The peer address the transport observed, when it observed one.
 ///
-/// The socket transport inserts [`ConnectInfo`] only for the ingress path, where the
-/// ingress is the only process that can dial it. A TCP listener's peer is already the
-/// caller, so a forwarded header there would be a claim rather than an observation.
+/// A TCP listener's peer is the accepted socket. Behind a socket path only the local
+/// ingress can dial it, so its rightmost `X-Forwarded-For` hop is the caller it observed;
+/// client-supplied entries to the left are never read. On a TCP connection a forwarded
+/// header would be a claim rather than an observation, and the transport ignores it.
 struct Peer(Option<SocketAddr>);
 
 // The trait's method is async; reading an extension is not. There is nothing to wait
@@ -2612,7 +2613,11 @@ pub async fn run(
     listener: tokio::net::TcpListener,
 ) -> std::io::Result<()> {
     let state = AppState::new(PgAuthStore::new(pool), config);
-    axum::serve(listener, router(state)).await
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]
