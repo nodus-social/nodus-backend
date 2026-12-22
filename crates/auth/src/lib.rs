@@ -1336,7 +1336,7 @@ async fn enrol_page<S: AuthStore>(State(state): State<AppState<S>>, jar: CookieJ
         .ok()
         .flatten();
     if totp_state.as_ref().is_some_and(|state| state.confirmed) {
-        return (jar, Html(render_enrolled(&csrf_token))).into_response();
+        return (jar, Html(render_enrolled(&csrf_token, None))).into_response();
     }
     // Reuse an unfinished secret: reloading the page must not silently invalidate the
     // QR the user already scanned.
@@ -1571,48 +1571,19 @@ async fn disable_json<S: AuthStore>(
     else {
         return json_error(StatusCode::BAD_REQUEST, "missing_code");
     };
-    // The attempt is reserved before the code is looked at, and under a row lock. A
-    // request that finds the budget spent is refused here, so a correct code cannot
-    // end a lock early; and two concurrent wrong codes take different numbers instead
-    // of both reading the same count.
-    let Ok(locked_until) = state
-        .store
-        .begin_2fa_disable_attempt(&account.account_id, DISABLE_ATTEMPTS, DISABLE_LOCK_MINUTES)
-        .await
-    else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "attempt_budget_unavailable",
-        );
-    };
-    if let Some(locked_until) = locked_until {
-        return too_many_codes(locked_until);
-    }
-    let step = totp::step_at(Utc::now().timestamp());
-    let accepted = match totp::verify(&totp_state.secret, code, step, totp_state.last_used_step) {
-        Some(step) => state
-            .store
-            .advance_totp_step(&account.account_id, step)
-            .await
-            .unwrap_or(false),
-        None => state
-            .store
-            .consume_recovery_code(&account.account_id, &totp::recovery_code_hash(code))
-            .await
-            .unwrap_or(false),
-    };
-    if !accepted {
-        // A miss ends the run. The fifth miss starts the lock and answers 429; earlier
-        // misses are a plain 400. The reservation above already counted this attempt.
-        let locked_until = state
-            .store
-            .record_failed_2fa_disable(&account.account_id, DISABLE_ATTEMPTS, DISABLE_LOCK_MINUTES)
-            .await
-            .unwrap_or(None);
-        if let Some(locked_until) = locked_until {
-            return too_many_codes(locked_until);
+    // The attempt is reserved before the code is looked at, under a row lock, so a
+    // correct code cannot end a lock early and concurrent wrong codes take different
+    // numbers.
+    match spend_factor_attempt(&state, &account.account_id, &totp_state, code, true).await {
+        FactorCodeAttempt::Accepted => {}
+        FactorCodeAttempt::Wrong => return json_error(StatusCode::BAD_REQUEST, "invalid_code"),
+        FactorCodeAttempt::Locked(locked_until) => return too_many_codes(locked_until),
+        FactorCodeAttempt::Unavailable => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attempt_budget_unavailable",
+            );
         }
-        return json_error(StatusCode::BAD_REQUEST, "invalid_code");
     }
     if state.store.disable_totp(&account.account_id).await.is_err() {
         return json_error(
@@ -1629,6 +1600,66 @@ async fn disable_json<S: AuthStore>(
         }),
     )
         .into_response()
+}
+
+/// The outcome of spending one account-scoped attempt at proving the second factor.
+enum FactorCodeAttempt {
+    Accepted,
+    Wrong,
+    Locked(DateTime<Utc>),
+    Unavailable,
+}
+
+/// Reserves one attempt from the account-scoped budget, then checks `code`.
+///
+/// The attempt is counted before the code is looked at, under a row lock, so a request
+/// that finds the budget spent cannot keep guessing and concurrent guesses take
+/// different numbers. `allow_recovery` lets disabling accept an unused recovery code;
+/// regenerating only accepts an authenticator code because it is replacing that set.
+async fn spend_factor_attempt<S: AuthStore>(
+    state: &AppState<S>,
+    account_id: &str,
+    totp_state: &TotpState,
+    code: &str,
+    allow_recovery: bool,
+) -> FactorCodeAttempt {
+    let Ok(locked_until) = state
+        .store
+        .begin_2fa_disable_attempt(account_id, DISABLE_ATTEMPTS, DISABLE_LOCK_MINUTES)
+        .await
+    else {
+        return FactorCodeAttempt::Unavailable;
+    };
+    if let Some(locked_until) = locked_until {
+        return FactorCodeAttempt::Locked(locked_until);
+    }
+    let step = totp::step_at(Utc::now().timestamp());
+    let accepted = match totp::verify(&totp_state.secret, code, step, totp_state.last_used_step) {
+        Some(step) => state
+            .store
+            .advance_totp_step(account_id, step)
+            .await
+            .unwrap_or(false),
+        None if allow_recovery => state
+            .store
+            .consume_recovery_code(account_id, &totp::recovery_code_hash(code))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    if accepted {
+        return FactorCodeAttempt::Accepted;
+    }
+    // A miss ends the run. The fifth miss starts the lock and answers 429; earlier
+    // misses are a plain refusal.
+    match state
+        .store
+        .record_failed_2fa_disable(account_id, DISABLE_ATTEMPTS, DISABLE_LOCK_MINUTES)
+        .await
+    {
+        Ok(Some(locked_until)) => FactorCodeAttempt::Locked(locked_until),
+        Ok(None) | Err(_) => FactorCodeAttempt::Wrong,
+    }
 }
 
 /// A refusal that says the window, not the counter: the exact count is a progress meter
@@ -1670,7 +1701,7 @@ async fn enrol_submit_form<S: AuthStore>(
         return Redirect::to("/auth/2fa/enroll").into_response();
     };
     if totp_state.confirmed {
-        return (jar, Html(render_enrolled(&csrf_token))).into_response();
+        return (jar, Html(render_enrolled(&csrf_token, None))).into_response();
     }
     let step = totp::step_at(Utc::now().timestamp());
     let Some(step) = totp::verify(&totp_state.secret, &form.code, step, None) else {
@@ -1718,11 +1749,11 @@ async fn regenerate_recovery<S: AuthStore>(
     let Some(account) = current_account(&state, &jar).await else {
         return Redirect::to("/auth/login").into_response();
     };
-    let (jar, _csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+    let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    let Some(_totp_state) = state
+    let Some(totp_state) = state
         .store
         .totp_state(&account.account_id)
         .await
@@ -1732,6 +1763,47 @@ async fn regenerate_recovery<S: AuthStore>(
     else {
         return Redirect::to("/auth/2fa/enroll").into_response();
     };
+    // Regenerating needs a fresh proof from the caller for the same reason disabling
+    // does: a stolen session must not mint a new recovery set. The two routes share the
+    // account's attempt budget so guesses on one count against the other.
+    let code = form.code.trim();
+    if code.is_empty() {
+        return (
+            jar,
+            (
+                StatusCode::BAD_REQUEST,
+                Html(render_enrolled(
+                    &csrf_token,
+                    Some("Enter the code from your authenticator app."),
+                )),
+            ),
+        )
+            .into_response();
+    }
+    match spend_factor_attempt(&state, &account.account_id, &totp_state, code, false).await {
+        FactorCodeAttempt::Accepted => {}
+        FactorCodeAttempt::Wrong => {
+            return (
+                jar,
+                (
+                    StatusCode::BAD_REQUEST,
+                    Html(render_enrolled(
+                        &csrf_token,
+                        Some("That code did not match. Check the app's clock and try again."),
+                    )),
+                ),
+            )
+                .into_response();
+        }
+        FactorCodeAttempt::Locked(locked_until) => return too_many_codes(locked_until),
+        FactorCodeAttempt::Unavailable => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attempt budget unavailable",
+            )
+                .into_response();
+        }
+    }
     let codes: Vec<String> = (0..totp::RECOVERY_CODES)
         .map(|_| totp::generate_recovery_code())
         .collect();
@@ -1822,8 +1894,9 @@ fn render_enrolment(
     )
 }
 
-fn render_enrolled(csrf_token: &str) -> String {
+fn render_enrolled(csrf_token: &str, error: Option<&str>) -> String {
     let csrf_token = csrf_token.to_owned();
+    let error = error.map(str::to_owned);
     shell(
         "Two-factor · Nodus",
         None,
@@ -1833,8 +1906,12 @@ fn render_enrolled(csrf_token: &str) -> String {
                 "Signing in now asks for a code after your password. Keep the recovery codes "
                 "somewhere you can reach without your phone."
             </p>
+            {error.map(|message| view! { <p class="error">{message}</p> })}
             <form method="post" action="/auth/2fa/recovery">
                 <input type="hidden" name="csrf_token" value=csrf_token/>
+                <label for="code">"Code from the app"</label>
+                <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code"
+                    autofocus required/>
                 <button type="submit" class="secondary">"Replace recovery codes"</button>
             </form>
             <p class="muted">"Replacing them invalidates every code shown before."</p>
