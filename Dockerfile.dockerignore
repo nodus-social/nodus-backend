@@ -1,0 +1,28 @@
+# BuildKit's Dockerfile-specific ignore file for nodus-backend/Dockerfile.
+# Patterns are relative to the build context root documented in the Dockerfile
+# header (the superproject-style directory holding nodus-backend/, sdk/,
+# server-sdk/ and recommender/):
+#
+#     docker build -f nodus-backend/Dockerfile .
+#
+# Only those four trees belong in the context: they are the whole Cargo
+# dependency graph. Everything else is excluded first, then build outputs, VCS
+# metadata and local-only files are kept out of the trees that remain.
+**
+!nodus-backend/
+!sdk/
+!server-sdk/
+!recommender/
+
+**/target
+**/target-bookworm
+**/dist
+**/node_modules
+**/rust_out
+**/.git
+**/.github
+**/*.md
+**/docs
+**/.env
+**/.env.*
+**/deploy/proof
