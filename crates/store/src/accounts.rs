@@ -352,6 +352,18 @@ pub async fn is_deleted(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// Whether deletion or suspension has taken an account out of the public read paths.
+/// One query so a per-status visibility check pays for both flags together.
+pub async fn is_deleted_or_suspended(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account WHERE id = $1 \
+           AND (deleted_at IS NOT NULL OR suspended_at IS NOT NULL))",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether the account's email address has been confirmed.
 ///
 /// `None` means the account has no credential row at all — a remote account every time,

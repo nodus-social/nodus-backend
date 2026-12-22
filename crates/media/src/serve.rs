@@ -419,7 +419,7 @@ async fn original(serving: &Arc<Serving>, id: &str, range: Option<&HeaderValue>)
     let Some(row) = catalogue(serving, id).await else {
         return not_found();
     };
-    if suspended(serving, &row.account_id).await {
+    if hidden(serving, &row).await {
         return not_found();
     }
     if !row.original_pruned {
@@ -463,10 +463,10 @@ pub async fn serve_variant(
         "header_static" => Layer::HeaderStatic,
         _ => return not_found(),
     };
-    // A variant is the same picture as its original, so a suspended account's media is
-    // gone at every layer, not only at the one /media/{id} happens to answer.
+    // A variant is the same picture as its original, so quarantined media and a suspended
+    // account's media are gone at every layer, not only at the one /media/{id} answers.
     match catalogue(&serving, &id).await {
-        Some(row) if suspended(&serving, &row.account_id).await => return not_found(),
+        Some(row) if hidden(&serving, &row).await => return not_found(),
         Some(_) => {}
         None => return not_found(),
     }
@@ -570,10 +570,16 @@ async fn catalogue(serving: &Serving, id: &str) -> Option<media::MediaRow> {
     }
 }
 
+/// Whether this attachment's bytes are not for the public: a quarantined picture, or any
+/// picture posted by a deleted or suspended account.
+async fn hidden(serving: &Serving, row: &media::MediaRow) -> bool {
+    row.quarantine_state == "quarantined" || suspended(serving, &row.account_id).await
+}
+
 /// Whether the account that posted this media is suspended, in which case the bytes are
 /// not served at all — a suspended account's pictures are part of what it posted.
 async fn suspended(serving: &Serving, account_id: &str) -> bool {
-    match nodus_server_store::accounts::is_deleted(&serving.pool, account_id).await {
+    match nodus_server_store::accounts::is_deleted_or_suspended(&serving.pool, account_id).await {
         Ok(true) => return true,
         Ok(false) => {}
         Err(error) => tracing::error!(%error, "the account table could not be read"),

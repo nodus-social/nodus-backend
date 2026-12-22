@@ -685,7 +685,7 @@ async fn owned_account(
         .account(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
-    if account.deleted_at.is_some() {
+    if account.deleted_at.is_some() || account.suspended_at.is_some() {
         return Err(ApiError::not_found("Record not found"));
     }
     Ok(account)

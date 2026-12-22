@@ -1053,9 +1053,17 @@ pub(crate) async fn can_view_for_viewer(
     viewer_id: Option<&str>,
     row: &StatusRow,
 ) -> ApiResult<bool> {
+    // A quarantined post is hidden from every public surface, direct links included:
+    // the moderation report is where it is read until a decision clears it.
+    if row.quarantined_at.is_some() {
+        return Ok(false);
+    }
     // A deleted account's posts stop being served at once, before the grace period has
-    // erased anything. The row may still be there as a tombstone; its writing is not.
-    if nodus_server_store::accounts::is_deleted(state.store().pool(), &row.account_id).await? {
+    // erased anything; a locally suspended account is gone from every surface for the
+    // same reason. The row may still be there, but its writing is not.
+    if nodus_server_store::accounts::is_deleted_or_suspended(state.store().pool(), &row.account_id)
+        .await?
+    {
         return Ok(false);
     }
     // A suspended remote account disappears everywhere, its threads included, whether or

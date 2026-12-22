@@ -136,6 +136,18 @@ struct WebfingerQuery {
     resource: String,
 }
 
+/// The local account a peer addresses by username, unless deletion or suspension has taken
+/// it out of the public view.
+async fn public_local_account(state: &AppState, username: &str) -> ApiResult<AccountRow> {
+    let account = accounts::local_by_username(state.store().pool(), username)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    if account.deleted_at.is_some() || account.suspended_at.is_some() {
+        return Err(ApiError::not_found("No such account"));
+    }
+    Ok(account)
+}
+
 async fn webfinger(
     State(state): State<AppState>,
     Query(query): Query<WebfingerQuery>,
@@ -150,9 +162,7 @@ async fn webfinger(
     if is_instance_actor(&username, &state.instance().domain) {
         return Ok(document_response(&instance_webfinger(&state)));
     }
-    let account = accounts::local_by_username(state.store().pool(), &username)
-        .await?
-        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = public_local_account(&state, &username).await?;
     let account = ensure_identity(&state, account).await?;
     let actor = actor_url(&state, &account);
     let document = Webfinger::for_actor(
@@ -165,9 +175,7 @@ async fn webfinger(
 }
 
 async fn actor(State(state): State<AppState>, Path(username): Path<String>) -> ApiResult<Response> {
-    let account = accounts::local_by_username(state.store().pool(), &username)
-        .await?
-        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = public_local_account(&state, &username).await?;
     let account = ensure_identity(&state, account).await?;
     Ok(document_response(&actor_document(&state, &account)))
 }
@@ -220,9 +228,7 @@ async fn library_collection(
     Path((username, slug)): Path<(String, String)>,
     Query(query): Query<LibraryQuery>,
 ) -> ApiResult<Response> {
-    let account = accounts::local_by_username(state.store().pool(), &username)
-        .await?
-        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = public_local_account(&state, &username).await?;
     let account = ensure_identity(&state, account).await?;
     let library = libraries::library_by_slug(state.store().pool(), &account.id, &slug)
         .await?
@@ -247,7 +253,10 @@ async fn library_collection(
     let statuses = statuses::by_ids(state.store().pool(), &ids).await?;
     let live: HashSet<String> = statuses
         .into_iter()
-        .filter(|status| matches!(status.visibility.as_str(), "public" | "unlisted"))
+        .filter(|status| {
+            matches!(status.visibility.as_str(), "public" | "unlisted")
+                && status.quarantined_at.is_none()
+        })
         .map(|status| status.id)
         .collect();
     let emitted: Vec<&libraries::LibraryItemRow> = rows
@@ -324,9 +333,7 @@ async fn outbox(
     Path(username): Path<String>,
     Query(query): Query<OutboxQuery>,
 ) -> ApiResult<Response> {
-    let account = accounts::local_by_username(state.store().pool(), &username)
-        .await?
-        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = public_local_account(&state, &username).await?;
     let account = ensure_identity(&state, account).await?;
     let actor = actor_url(&state, &account);
     let collection_url = format!("{actor}/outbox");
@@ -399,9 +406,7 @@ async fn collection_for(
     name: &str,
     count: impl FnOnce(&AccountRow) -> u64,
 ) -> ApiResult<Response> {
-    let account = accounts::local_by_username(state.store().pool(), username)
-        .await?
-        .ok_or_else(|| ApiError::not_found("No such account"))?;
+    let account = public_local_account(state, username).await?;
     let account = ensure_identity(state, account).await?;
     let collection_url = format!("{}/{name}", actor_url(state, &account));
     Ok(document_response(&Collection {
@@ -415,7 +420,12 @@ async fn note(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
     let row = statuses::by_id(state.store().pool(), &id)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
-    if !matches!(row.visibility.as_str(), "public" | "unlisted") {
+    // Only a local, public-facing post is a note this instance publishes. A quarantined
+    // post or one written by a deleted or suspended account is gone from this surface.
+    if !row.local
+        || row.quarantined_at.is_some()
+        || !matches!(row.visibility.as_str(), "public" | "unlisted")
+    {
         return Err(ApiError::not_found("Record not found"));
     }
     let account = state
@@ -423,6 +433,9 @@ async fn note(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
         .account(&row.account_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    if account.deleted_at.is_some() || account.suspended_at.is_some() {
+        return Err(ApiError::not_found("Record not found"));
+    }
     let (value, _) = status_object(&state, &row, &account).await?;
     Ok(document_response(&value))
 }

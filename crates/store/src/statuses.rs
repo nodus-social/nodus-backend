@@ -34,6 +34,9 @@ pub struct StatusRow {
     pub language: Option<String>,
     pub local: bool,
     pub edited_at: Option<DateTime<Utc>>,
+    /// Set when moderation quarantines the post; the row stays readable to moderation
+    /// but not to the public surfaces.
+    pub quarantined_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub favourites_count: i64,
     pub reblogs_count: i64,
@@ -42,7 +45,7 @@ pub struct StatusRow {
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
-     s.reblog_of_id, s.language, s.local, s.edited_at, s.created_at, \
+     s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count";
 
 /// A page of statuses, newest first.
@@ -1212,7 +1215,7 @@ async fn cleanup_deleted_status(
 /// `RETURNING` cannot carry the `s.` alias the page queries use.
 const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
      content_source, content_format, spoiler_text, visibility, sensitive, in_reply_to_id, in_reply_to_account_id, \
-     reblog_of_id, language, local, edited_at, created_at, \
+     reblog_of_id, language, local, edited_at, quarantined_at, created_at, \
      favourites_count, reblogs_count, replies_count";
 
 /// A reaction and how many accounts chose it.

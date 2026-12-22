@@ -165,10 +165,10 @@ async fn an_exact_match_quarantines_the_post_and_opens_a_report() {
             "a quarantined post is not on the public timeline"
         );
 
-        // A link someone already has still resolves: the post is hidden, not a 404.
+        // A quarantined post is unreadable by direct link too: a URL someone already
+        // has must not keep serving it while the report is open.
         let (status, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status_id}")).await;
-        assert_eq!(status, 200, "direct link: {body}");
-        assert!(body.contains(&status_id), "body: {body}");
+        assert_eq!(status, 404, "direct link: {body}");
 
         let report = open_report(pool, &status_id)
             .await
