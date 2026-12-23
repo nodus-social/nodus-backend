@@ -586,3 +586,50 @@ async fn the_client_that_resolves_peer_keys_is_the_signing_client() {
     })
     .await;
 }
+
+/// A peer that rotates its key must not stay locked out by the key we stored: a signature
+/// the stored key refuses sends us to the peer's actor document once. The `.test` host
+/// cannot resolve here, so the refresh fails; the test pins that the refusal names the
+/// attempted refresh rather than the stale signature alone, and that a failed refresh
+/// leaves the stored key as it was.
+#[tokio::test]
+async fn a_stale_peer_key_triggers_a_refresh_before_refusing() {
+    with_secure_mode(
+        true,
+        false,
+        |Fixture {
+             app,
+             store,
+             peer: stale,
+             ..
+         }| async move {
+            let rotated = key();
+            let date = http_date(Utc::now());
+            let signed = signed_get(&rotated, "/actor", &date, None);
+            let (status, body) = get(
+                &app,
+                "/actor",
+                &[("date", &signed.date), ("signature", &signed.signature)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "rotated key: {body}");
+            let error = error_of(&body);
+            assert!(
+                error.contains("refreshed"),
+                "the refusal reports the attempted key refresh: {error}"
+            );
+            let stored: Option<String> =
+                sqlx::query_scalar("SELECT public_key_pem FROM account WHERE uri = $1")
+                    .bind(SIGNER)
+                    .fetch_one(store.pool())
+                    .await
+                    .expect("stored peer key");
+            assert_eq!(
+                stored.as_deref(),
+                Some(stale.pem.as_str()),
+                "a failed refresh must not overwrite the stored key"
+            );
+        },
+    )
+    .await;
+}

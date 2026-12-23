@@ -288,10 +288,10 @@ fn payload_for(kind: &str, notice: &push::NoticeRow) -> serde_json::Value {
     let body = notice
         .note
         .as_deref()
-        .or(notice.status_text.as_deref())
-        .map(str::trim)
+        .map(plain_text)
         .filter(|text| !text.is_empty())
-        .map_or_else(|| sentence(kind).to_owned(), str::to_owned);
+        .or_else(|| status_body(notice))
+        .unwrap_or_else(|| sentence(kind).to_owned());
     let mut payload = serde_json::json!({
         "title": notice.actor.as_deref().unwrap_or("Nodus"),
         "body": body,
@@ -303,6 +303,41 @@ fn payload_for(kind: &str, notice: &push::NoticeRow) -> serde_json::Value {
         payload["renotify"] = serde_json::Value::Bool(true);
     }
     payload
+}
+
+/// The words a push shows for a status: the content warning when one is set, otherwise
+/// the status text. `None` when neither carries text, so the caller falls back to the
+/// kind's own sentence.
+fn status_body(notice: &push::NoticeRow) -> Option<String> {
+    notice
+        .status_spoiler
+        .as_deref()
+        .map(plain_text)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            notice
+                .status_text
+                .as_deref()
+                .map(plain_text)
+                .filter(|text| !text.is_empty())
+        })
+}
+
+/// One line of plain text for a notification banner: markup removed and runs of
+/// whitespace collapsed, because a push service shows the body verbatim and a stored
+/// status may still carry the HTML it was rendered from.
+fn plain_text(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Serializes one payload, shortening its `body` text when a long note would push the
@@ -369,21 +404,34 @@ fn notification_tag(notice: &push::NoticeRow) -> String {
 
 /// The path a click opens. A status notification opens the status's permalink (whichever
 /// account wrote it), a follow opens the actor's profile, and a notice with no target page
-/// opens the notification list. The path is relative because no base URL is known here;
-/// the web client resolves it against its own origin.
+/// opens the notification list. A remote account is named by `username@domain`: a bare
+/// `/@username` would route to a local profile that does not exist. The path is relative
+/// because no base URL is known here; the web client resolves it against its own origin.
 fn target_url(kind: &str, notice: &push::NoticeRow) -> String {
     match kind {
         "mention" | "favourite" | "reblog" | "poll" | "status" | "update" => {
             match (notice.status_author.as_deref(), notice.status_id.as_deref()) {
-                (Some(author), Some(id)) => format!("/@{author}/{id}"),
+                (Some(author), Some(id)) => format!(
+                    "/@{}/{id}",
+                    acct(author, notice.status_author_domain.as_deref())
+                ),
                 _ => "/notifications".to_owned(),
             }
         }
-        "follow" | "follow_request" => notice
-            .actor_username
-            .as_deref()
-            .map_or_else(|| "/notifications".to_owned(), |name| format!("/@{name}")),
+        "follow" | "follow_request" => notice.actor_username.as_deref().map_or_else(
+            || "/notifications".to_owned(),
+            |name| format!("/@{}", acct(name, notice.actor_domain.as_deref())),
+        ),
         _ => "/notifications".to_owned(),
+    }
+}
+
+/// The account part of a profile path: `name@host` for a remote account, `name` for one
+/// hosted here (whose `domain` column is absent).
+fn acct(username: &str, domain: Option<&str>) -> String {
+    match domain.filter(|domain| !domain.is_empty()) {
+        Some(domain) => format!("{username}@{domain}"),
+        None => username.to_owned(),
     }
 }
 
@@ -472,8 +520,11 @@ mod tests {
             note: None,
             actor: None,
             actor_username: None,
+            actor_domain: None,
             status_text: None,
+            status_spoiler: None,
             status_author: None,
+            status_author_domain: None,
         }
     }
 
@@ -486,6 +537,57 @@ mod tests {
             payload.get("renotify"),
             Some(&serde_json::Value::Bool(true))
         );
+    }
+
+    /// A content warning hides the post behind its own words, and neither the warning nor
+    /// the body may carry the markup they were stored with into the banner.
+    #[test]
+    fn a_content_warning_is_preferred_and_html_is_stripped() {
+        let mut notice = bare_notice();
+        notice.status_id = Some("status-1".to_owned());
+        notice.status_author = Some("alice".to_owned());
+        notice.status_text = Some("<p>Hello <b>world</b></p>".to_owned());
+        let payload = payload_for("mention", &notice);
+        assert_eq!(payload["body"], "Hello world");
+
+        notice.status_spoiler = Some("<strong>Spoiler</strong> ahead".to_owned());
+        let payload = payload_for("mention", &notice);
+        assert_eq!(payload["body"], "Spoiler ahead");
+
+        notice.status_spoiler = Some("   ".to_owned());
+        let payload = payload_for("mention", &notice);
+        assert_eq!(payload["body"], "Hello world");
+    }
+
+    /// A remote account has to be named with its domain or the click lands on a local
+    /// profile that does not exist; a local account keeps the bare handle.
+    #[test]
+    fn a_remote_profile_path_names_the_domain() {
+        let mut notice = bare_notice();
+        notice.status_id = Some("status-1".to_owned());
+        notice.status_author = Some("bob".to_owned());
+        notice.status_author_domain = Some("peer.test".to_owned());
+        notice.actor_username = Some("carol".to_owned());
+        notice.actor_domain = Some("peer.test".to_owned());
+
+        assert_eq!(target_url("mention", &notice), "/@bob@peer.test/status-1");
+        assert_eq!(target_url("follow", &notice), "/@carol@peer.test");
+
+        notice.status_author_domain = None;
+        notice.actor_domain = None;
+        assert_eq!(target_url("mention", &notice), "/@bob/status-1");
+        assert_eq!(target_url("follow", &notice), "/@carol");
+    }
+
+    /// A status that was deleted before the push went out has no words and no permalink;
+    /// the notice still goes out, with the kind's own sentence and the notification list.
+    #[test]
+    fn a_deleted_status_falls_back_to_the_notification_list() {
+        let mut notice = bare_notice();
+        notice.status_id = Some("status-1".to_owned());
+        let payload = payload_for("mention", &notice);
+        assert_eq!(payload["body"], "You were mentioned");
+        assert_eq!(payload["data"]["url"], "/notifications");
     }
 
     fn test_secret(seed: u8) -> p256::SecretKey {

@@ -180,10 +180,11 @@ pub struct OutboxRow {
 }
 
 /// The words a push shows and the identifiers a push has to route and coalesce on: the
-/// actor's name and username, the note a note-kind carries, the first part of a status,
-/// and the notification's own target (`status_id` for status kinds, `from_account_id`
-/// for account kinds). All optional except `id` because a status or account may have
-/// been deleted between the notification and the send.
+/// actor's name, username and domain, the note a note-kind carries, the first part of a
+/// live status and its content warning, and the notification's own target (`status_id`
+/// for status kinds, `from_account_id` for account kinds). All optional except `id`
+/// because a status or account may have been deleted between the notification and the
+/// send.
 #[derive(Debug, Clone, FromRow)]
 pub struct NoticeRow {
     pub id: String,
@@ -192,9 +193,16 @@ pub struct NoticeRow {
     pub note: Option<String>,
     pub actor: Option<String>,
     pub actor_username: Option<String>,
+    /// The remote host of the acting account, absent for one hosted here; a profile link
+    /// has to name it or it points at a local account that does not exist.
+    pub actor_domain: Option<String>,
     pub status_text: Option<String>,
+    /// The status's content warning, empty when the author set none.
+    pub status_spoiler: Option<String>,
     /// The username of the status's author, which is who a status permalink names.
     pub status_author: Option<String>,
+    /// The remote host of the status's author, absent for a local author.
+    pub status_author_domain: Option<String>,
 }
 
 /// Queues one notification for the push sender.
@@ -287,10 +295,12 @@ pub async fn notice(
     sqlx::query_as::<_, NoticeRow>(
         "SELECT n.id, n.from_account_id, n.status_id, n.note, \
                 a.display_name AS actor, a.username AS actor_username, \
-                left(s.content, 280) AS status_text, author.username AS status_author \
+                a.domain AS actor_domain, \
+                left(s.content, 280) AS status_text, s.spoiler_text AS status_spoiler, \
+                author.username AS status_author, author.domain AS status_author_domain \
            FROM notification n \
            LEFT JOIN account a ON a.id = n.from_account_id \
-           LEFT JOIN status s ON s.id = n.status_id \
+           LEFT JOIN status s ON s.id = n.status_id AND s.deleted_at IS NULL \
            LEFT JOIN account author ON author.id = s.account_id \
           WHERE n.id = $1 AND n.account_id = $2",
     )
@@ -499,5 +509,83 @@ mod tests {
                 .expect("record absent")
                 .is_none()
         );
+    }
+
+    /// A notice names the content warning and the remote domains of both the actor and
+    /// the author; a status deleted before the send leaves no words or author behind.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn notice_carries_the_cw_and_domains_and_ignores_a_deleted_status(pool: PgPool) {
+        let recipient = create_account(&pool, "notice-recipient").await;
+        let author = accounts::upsert_remote(
+            &pool,
+            &accounts::RemoteAccount {
+                uri: "https://peer.test/users/bob",
+                username: "bob",
+                domain: "peer.test",
+                display_name: "Bob",
+                note: "",
+                avatar_url: None,
+                header_url: None,
+                inbox_url: None,
+                shared_inbox_url: None,
+                public_key_pem: None,
+                locked: false,
+                bot: false,
+            },
+        )
+        .await
+        .expect("remote author")
+        .id;
+        let status = nodus_server_core::Id::new().to_string();
+        let uri = format!("https://peer.test/notes/{status}");
+        crate::statuses::upsert_remote(
+            &pool,
+            &crate::statuses::NewRemoteStatus {
+                id: &status,
+                account_id: &author,
+                uri: &uri,
+                content: "Hello world",
+                content_html: "<p>Hello <b>world</b></p>",
+                spoiler_text: "A warning",
+                sensitive: true,
+                visibility: "public",
+                in_reply_to_id: None,
+                in_reply_to_account_id: None,
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("status");
+        crate::social::notify(&pool, &recipient, "mention", &author, Some(&status))
+            .await
+            .expect("notify");
+        let notification: String = sqlx::query_scalar(
+            "SELECT id FROM notification WHERE account_id = $1 AND kind = 'mention'",
+        )
+        .bind(&recipient)
+        .fetch_one(&pool)
+        .await
+        .expect("notification");
+
+        let row = notice(&pool, &recipient, &notification)
+            .await
+            .expect("notice")
+            .expect("notice row");
+        assert_eq!(row.actor_username.as_deref(), Some("bob"));
+        assert_eq!(row.actor_domain.as_deref(), Some("peer.test"));
+        assert_eq!(row.status_spoiler.as_deref(), Some("A warning"));
+        assert_eq!(row.status_author.as_deref(), Some("bob"));
+        assert_eq!(row.status_author_domain.as_deref(), Some("peer.test"));
+
+        assert!(crate::statuses::delete_remote(&pool, &uri, &author)
+            .await
+            .expect("delete status"));
+        let row = notice(&pool, &recipient, &notification)
+            .await
+            .expect("notice after delete")
+            .expect("notification still exists");
+        assert!(row.status_text.is_none(), "deleted status has no text");
+        assert!(row.status_spoiler.is_none(), "deleted status has no CW");
+        assert!(row.status_author.is_none(), "deleted status has no author");
     }
 }

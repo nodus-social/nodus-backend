@@ -442,6 +442,23 @@ pub async fn upsert_remote(
         .await
 }
 
+/// Replaces the published signing key of a remote account we already hold.
+///
+/// A peer that rotates its key is only known through its actor document, and a signed
+/// read must not create an account row for a URI it has no relationship with: the update
+/// touches an existing remote row and reports whether one was there.
+pub async fn set_public_key(pool: &PgPool, uri: &str, pem: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE account SET public_key_pem = $2, updated_at = now() \
+          WHERE uri = $1 AND NOT local",
+    )
+    .bind(uri)
+    .bind(pem)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// A remote actor's changed profile fields; `None` leaves a field as it was.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteProfile<'a> {

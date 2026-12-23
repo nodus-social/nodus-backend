@@ -201,20 +201,55 @@ async fn verify(
 
     let (actor, key_id) = key_actor(&params.key_id)?;
     ensure_signer_allowed(state, &actor).await?;
-    let pem = key_for(state, &actor, key_id).await?;
+    let resolved = key_for(state, &actor, &key_id).await?;
 
     let signing = signing_string(&params, method.as_str(), target, |name| {
         single(headers, name).ok().flatten()
     })
     .map_err(|error| ApiError::unauthorized(error.to_string()))?;
-    verify_prepared(
-        &PreparedRequest {
-            params,
-            signing_string: signing,
-        },
-        &pem,
-    )
-    .map_err(|error| ApiError::unauthorized(format!("signature does not verify: {error}")))
+    let prepared = PreparedRequest {
+        params,
+        signing_string: signing,
+    };
+    verify_with_refresh(&prepared, resolved, || {
+        refresh_actor_key(state, &actor, &key_id)
+    })
+    .await
+}
+
+/// Verifies `prepared` against `resolved`, re-reading the peer's key once when the key we
+/// held fails.
+///
+/// A key we held may be one the peer rotated away from, which used to lock the peer out
+/// of every signed read until it happened to send an inbox POST. Its actor document is
+/// the authority on what it signs with now. A key read fresh for this request is not
+/// refreshed again: it is already what the document published.
+async fn verify_with_refresh<F, Fut>(
+    prepared: &PreparedRequest,
+    resolved: ResolvedKey,
+    refresh: F,
+) -> Result<(), ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, ApiError>>,
+{
+    match verify_prepared(prepared, &resolved.pem) {
+        Ok(()) => Ok(()),
+        Err(_error) if matches!(resolved.origin, KeyOrigin::Held) => {
+            let pem = refresh().await.map_err(|refresh| {
+                ApiError::unauthorized(format!(
+                    "signature does not verify with the stored key and the signing key could not be refreshed: {}",
+                    refresh.message()
+                ))
+            })?;
+            verify_prepared(prepared, &pem).map_err(|error| {
+                ApiError::unauthorized(format!("signature does not verify: {error}"))
+            })
+        }
+        Err(error) => Err(ApiError::unauthorized(format!(
+            "signature does not verify: {error}"
+        ))),
+    }
 }
 
 const UNSIGNED: &str =
@@ -238,14 +273,14 @@ fn single(headers: &[(String, String)], name: &str) -> Result<Option<String>, Ap
 }
 
 /// The actor URL named by `keyId`, and the full key id to compare against the document.
-fn key_actor(key_id: &str) -> Result<(String, &str), ApiError> {
+fn key_actor(key_id: &str) -> Result<(String, String), ApiError> {
     let actor = key_id.split('#').next().unwrap_or(key_id);
     if actor.is_empty() {
         return Err(ApiError::unauthorized("the signature names no keyId"));
     }
     validate_remote_url(actor)
         .map_err(|_| ApiError::unauthorized("the signing keyId is not a public HTTPS URL"))?;
-    Ok((actor.to_owned(), key_id))
+    Ok((actor.to_owned(), key_id.to_owned()))
 }
 
 /// The origin rule: our own origin always, a peer only when it is not a blocked domain —
@@ -363,20 +398,71 @@ pub(crate) async fn known_actor_key(
     Ok(stored)
 }
 
+/// A signing key and where it came from, which decides whether a failed verification
+/// may re-read the peer's actor document.
+struct ResolvedKey {
+    pem: String,
+    origin: KeyOrigin,
+}
+
+enum KeyOrigin {
+    /// Our own instance's actor: answered from local data, never refreshed over HTTP.
+    Local,
+    /// A key from the memory cache or the account row; the peer may have rotated it.
+    Held,
+    /// A key read from the peer's document during this request.
+    Fetched,
+}
+
 /// The signer's public key: our own data when the actor is local, then a key we already
 /// hold, then its actor document.
 ///
-/// Reaching the document costs one fetch, guarded per actor so concurrent requests wait
-/// for it rather than each starting one. The fetch goes through the signing client
+/// Reaching the document costs one fetch. The fetch goes through the signing client
 /// (`fediverse_client`), so a peer that also enforces secure mode accepts it. A fetch
 /// that fails is an error and is never cached.
-async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<String, ApiError> {
+async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<ResolvedKey, ApiError> {
     if let Some(pem) = local_actor_key(state, actor, key_id).await? {
-        return Ok(pem);
+        return Ok(ResolvedKey {
+            pem,
+            origin: KeyOrigin::Local,
+        });
     }
     if let Some(pem) = known_actor_key(state, actor).await? {
-        return Ok(pem);
+        return Ok(ResolvedKey {
+            pem,
+            origin: KeyOrigin::Held,
+        });
     }
+    let pem = fetch_actor_key(state, actor, key_id).await?;
+    adopt_actor_key(state, actor, &pem).await?;
+    Ok(ResolvedKey {
+        pem,
+        origin: KeyOrigin::Fetched,
+    })
+}
+
+/// Re-reads a peer's actor document after the key we held failed to verify, and records
+/// the key it publishes now.
+async fn refresh_actor_key(
+    state: &AppState,
+    actor: &str,
+    key_id: &str,
+) -> Result<String, ApiError> {
+    let pem = fetch_actor_key(state, actor, key_id).await?;
+    adopt_actor_key(state, actor, &pem).await?;
+    Ok(pem)
+}
+
+/// Records a key just read from a peer's actor document: in memory so the next read is
+/// answered without a query, and on the account row when we already hold one.
+async fn adopt_actor_key(state: &AppState, actor: &str, pem: &str) -> Result<(), ApiError> {
+    state.cache_actor_key(actor, pem.to_owned());
+    let _ = accounts::set_public_key(state.store().pool(), actor, pem).await?;
+    Ok(())
+}
+
+/// Reads the peer's actor document and returns the public key its `keyId` names.
+async fn fetch_actor_key(state: &AppState, actor: &str, key_id: &str) -> Result<String, ApiError> {
     let document = state
         .fediverse_client()
         .actor_url(actor)
@@ -384,6 +470,19 @@ async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<String, 
         .map_err(|error| {
             ApiError::unauthorized(format!("cannot fetch the signing actor's key: {error}"))
         })?;
+    document_key(&document, actor, key_id)
+}
+
+/// The signing key a fetched actor document publishes for `key_id`.
+///
+/// The document's `id` must be the actor that was asked for, and the key id it names
+/// (when it names one) must be the `keyId` that signed, so a host cannot answer a
+/// refresh with a key belonging to another actor.
+fn document_key(
+    document: &nodus_activitypub_client::core::Actor,
+    actor: &str,
+    key_id: &str,
+) -> Result<String, ApiError> {
     if document.id != actor {
         return Err(ApiError::unauthorized(
             "the fetched actor document names a different id",
@@ -396,11 +495,10 @@ async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<String, 
             ));
         }
     }
-    let pem = document.public_key_pem.ok_or_else(|| {
-        ApiError::unauthorized("the signing actor document carries no public key")
-    })?;
-    state.cache_actor_key(actor, pem.clone());
-    Ok(pem)
+    document
+        .public_key_pem
+        .clone()
+        .ok_or_else(|| ApiError::unauthorized("the signing actor document carries no public key"))
 }
 
 /// Unit tests for the surface decision, which needs no database and no network.
@@ -460,5 +558,158 @@ mod tests {
         assert_eq!(key_id, "https://peer.test/users/bob#main-key");
         assert!(key_actor("http://peer.test/users/bob#main-key").is_err());
         assert!(key_actor("https://127.0.0.1/users/bob#main-key").is_err());
+    }
+
+    fn actor_document(key_id: &str, pem: Option<&str>) -> nodus_activitypub_client::core::Actor {
+        let mut value = serde_json::json!({
+            "id": "https://peer.test/users/bob",
+            "type": "Person",
+            "preferredUsername": "bob",
+        });
+        if let Some(pem) = pem {
+            value["publicKey"] = serde_json::json!({
+                "id": key_id,
+                "owner": "https://peer.test/users/bob",
+                "publicKeyPem": pem,
+            });
+        }
+        nodus_activitypub_client::core::Actor::from_json(&value).expect("actor document")
+    }
+
+    /// A refresh accepts only the key the signing `keyId` names in the document of the
+    /// actor that was asked for; anything else is a different actor's key.
+    #[test]
+    fn a_fetched_document_yields_only_the_key_its_key_id_names() {
+        let key_id = "https://peer.test/users/bob#main-key";
+        let document = actor_document(key_id, Some("PUBLIC KEY"));
+        assert_eq!(
+            document_key(&document, "https://peer.test/users/bob", key_id).expect("key"),
+            "PUBLIC KEY"
+        );
+        assert!(document_key(
+            &document,
+            "https://peer.test/users/bob",
+            "https://peer.test/users/bob#other"
+        )
+        .is_err());
+        assert!(document_key(&document, "https://peer.test/users/alice", key_id).is_err());
+        let without_key = actor_document(key_id, None);
+        assert!(document_key(&without_key, "https://peer.test/users/bob", key_id).is_err());
+    }
+
+    struct TestKey {
+        pem: String,
+        signer: nodus_federation::signature::crypto::RsaSigner,
+    }
+
+    fn rsa_key() -> TestKey {
+        use rsa::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
+
+        let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("rsa key");
+        let pem = rsa::RsaPublicKey::from(&private)
+            .to_public_key_pem(LineEnding::LF)
+            .expect("public pem");
+        let private_pem = private.to_pkcs8_pem(LineEnding::LF).expect("private pem");
+        TestKey {
+            pem,
+            signer: nodus_federation::signature::crypto::RsaSigner::from_pkcs8_pem(
+                private_pem.as_str(),
+            )
+            .expect("signer"),
+        }
+    }
+
+    /// A prepared signed GET, built the way the outbound client signs one.
+    fn signed_prepared(key: &TestKey) -> PreparedRequest {
+        use nodus_federation::{HttpSignature, Signer as _};
+
+        let key_id = "https://peer.test/users/bob#main-key";
+        let mut signature = HttpSignature {
+            key_id: key_id.to_owned(),
+            algorithm: "rsa-sha256".to_owned(),
+            headers: vec![
+                "(request-target)".to_owned(),
+                "host".to_owned(),
+                "date".to_owned(),
+            ],
+            created: None,
+            expires: None,
+            signature: String::new(),
+        };
+        let signing = signature
+            .signing_string(|name| match name {
+                "(request-target)" => Some("get /actor".to_owned()),
+                "host" => Some("social.test".to_owned()),
+                "date" => Some("Sun, 01 Jan 2023 00:00:00 GMT".to_owned()),
+                _ => None,
+            })
+            .expect("signing string");
+        signature.signature = key
+            .signer
+            .sign(key_id, "rsa-sha256", signing.as_bytes())
+            .expect("sign");
+        let header = format!(
+            "keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date\",signature=\"{}\"",
+            signature.signature
+        );
+        let params = parse_header(&header).expect("signature header");
+        let signing_string = signing_string(&params, "GET", "/actor", |name| match name {
+            "host" => Some("social.test".to_owned()),
+            "date" => Some("Sun, 01 Jan 2023 00:00:00 GMT".to_owned()),
+            _ => None,
+        })
+        .expect("server signing string");
+        PreparedRequest {
+            params,
+            signing_string,
+        }
+    }
+
+    /// The regression this issue names: a signature made with the peer's rotated key used
+    /// to fail forever against the key we held. One refresh from the actor document makes
+    /// the same request verify.
+    #[tokio::test]
+    async fn a_rotated_key_is_adopted_and_the_signature_verifies() {
+        let stale = rsa_key();
+        let rotated = rsa_key();
+        let prepared = signed_prepared(&rotated);
+        let refreshes = std::cell::Cell::new(0);
+        let resolved = ResolvedKey {
+            pem: stale.pem,
+            origin: KeyOrigin::Held,
+        };
+        verify_with_refresh(&prepared, resolved, || {
+            let pem = rotated.pem.clone();
+            refreshes.set(refreshes.get() + 1);
+            async move { Ok(pem) }
+        })
+        .await
+        .expect("the rotated key verifies");
+        assert_eq!(refreshes.get(), 1, "the actor document is read once");
+    }
+
+    /// A key read fresh for this request is already what the document published; a
+    /// failure against it must not send another fetch.
+    #[tokio::test]
+    async fn a_fresh_key_that_fails_is_not_refreshed() {
+        let wrong = rsa_key();
+        let signer = rsa_key();
+        let prepared = signed_prepared(&signer);
+        let refreshes = std::cell::Cell::new(0);
+        let resolved = ResolvedKey {
+            pem: wrong.pem,
+            origin: KeyOrigin::Fetched,
+        };
+        let error = verify_with_refresh(&prepared, resolved, || {
+            refreshes.set(refreshes.get() + 1);
+            async { Ok(String::new()) }
+        })
+        .await
+        .expect_err("the wrong key must fail");
+        assert_eq!(refreshes.get(), 0, "a fresh key is not fetched again");
+        assert!(
+            error.message().contains("signature does not verify"),
+            "{error:?}"
+        );
     }
 }
