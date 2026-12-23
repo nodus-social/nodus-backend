@@ -26,8 +26,8 @@ use nodus_server_core::PageParams;
 use nodus_server_federation::{prepare, verify_prepared};
 use nodus_server_sdk::activitypub::context::activity_context;
 use nodus_server_sdk::activitypub::{
-    Activity, ActivityKind, ActivityObject, Actor, Attachment, Collection, CollectionPage, Note,
-    Webfinger, WebfingerLink,
+    Activity, ActivityKind, ActivityObject, Actor, Attachment, Collection, CollectionPage, Mention,
+    Note, Webfinger, WebfingerLink,
 };
 use nodus_server_store::accounts::{self, AccountRow};
 use nodus_server_store::libraries;
@@ -1698,11 +1698,11 @@ async fn store_note_extras(
 ) -> ApiResult<()> {
     let pool = state.store().pool();
     let mut mentions = Vec::new();
-    for uri in &note.mentions {
-        if let Some(account) = accounts::by_uri(pool, uri).await? {
+    for mention in &note.mentions {
+        if let Some(account) = accounts::by_uri(pool, &mention.href).await? {
             mentions.push(account.id);
         } else {
-            tracing::debug!(mention = %uri, "mentioned actor is unknown");
+            tracing::debug!(mention = %mention, "mentioned actor is unknown");
         }
     }
     mentions.sort();
@@ -2112,13 +2112,18 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
                 url: url.clone(),
                 preview_url: Some(url),
                 description: (!media.description.is_empty()).then(|| media.description.clone()),
+                media_type: None,
+                blurhash: None,
+                focal_point: None,
                 width: media.width.and_then(|value| u32::try_from(value).ok()),
                 height: media.height.and_then(|value| u32::try_from(value).ok()),
+                extra: Map::default(),
             }
         })
         .collect();
     Ok(Note {
         id: id.clone(),
+        kind: "Note".to_owned(),
         url: state
             .instance()
             .url(&format!("/@{}/{}", account.username, row.id)),
@@ -2134,7 +2139,10 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
         attributed_to: Some(actor),
         to,
         cc,
-        mentions: mentioned,
+        mentions: mentioned
+            .into_iter()
+            .map(|href| Mention { href, name: None })
+            .collect(),
         extra: Map::default(),
     })
 }
