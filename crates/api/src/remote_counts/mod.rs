@@ -1,0 +1,222 @@
+//! The origin's favourites, boosts and replies for a remote status.
+//!
+//! A remote note's local counters only count what this instance stores, so a Misskey note
+//! with 28 reactions and 15 renotes answered `0, 0, 0` everywhere. This module reads the
+//! totals from the source — Misskey's `notes/show` for a `/notes/{id}` URI, otherwise the
+//! note's `ActivityPub` document and the collections it links — stores them beside the
+//! local counters, and throttles the work with the same TTL and failure retry the remote
+//! profile backfill uses.
+//!
+//! Refresh is triggered where a single status or a thread is read, never per row of a
+//! profile list: the outbox-first profile load stays one page and one fetch budget. Ingest
+//! records any counters a delivered note carries inline, which costs no request.
+
+mod activitypub;
+mod misskey;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::time::Duration as StdDuration;
+
+use chrono::{DateTime, Duration, Utc};
+use nodus_server_store::remote_counts::{self as store_counts, RemoteStatusCounts};
+use nodus_server_store::statuses::{self, StatusRow};
+
+use crate::backfill::{self, Budget};
+use crate::state::AppState;
+
+/// How long a fetched remote status's counts are trusted before the next read asks again.
+const COUNTS_TTL: Duration = Duration::minutes(15);
+/// How long a failed count read is left alone before the next attempt.
+const RETRY_AFTER_FAILURE: Duration = Duration::minutes(1);
+/// The most time one single-status read may add asking the origin.
+const STATUS_BUDGET: StdDuration = StdDuration::from_secs(4);
+/// The most time one thread read may add for all of its statuses and authors together.
+const THREAD_BUDGET: StdDuration = StdDuration::from_secs(4);
+/// The most due remote statuses one thread read asks about; the rest keep stored counts.
+const THREAD_STATUS_MAX: usize = 8;
+/// The most due remote authors one thread read refreshes.
+const THREAD_AUTHOR_MAX: usize = 6;
+/// A single status read only has its own status (and its boost target) and their authors.
+const SHOW_STATUS_MAX: usize = 2;
+const SHOW_AUTHOR_MAX: usize = 2;
+
+/// The counters a delivered note carries inline, for recording at ingest without a fetch.
+pub(crate) fn inline_counts(value: &serde_json::Value) -> RemoteStatusCounts {
+    activitypub::inline_counts(value)
+}
+
+/// Refreshes one status a reader opened, plus its boost target when it is a boost.
+///
+/// A local status is returned untouched and costs no request. The updated status row is
+/// written back so the caller's DTO carries the fresh totals; the boost target and both
+/// authors are refreshed into the store, which the DTO reads after this returns.
+pub(crate) async fn refresh_show(state: &AppState, row: &mut StatusRow) {
+    let budget = Budget::start(STATUS_BUDGET);
+    let mut rows = vec![row.clone()];
+    if let Some(original_id) = row.reblog_of_id.as_deref() {
+        if let Some(original) = original_for(state, original_id).await {
+            rows.push(original);
+        }
+    }
+    refresh_rows_within(state, &mut rows, SHOW_STATUS_MAX, &budget).await;
+    *row = rows[0].clone();
+    refresh_authors_within(state, &rows, SHOW_AUTHOR_MAX, &budget).await;
+}
+
+/// Refreshes the remote statuses and remote authors of one thread/context page.
+pub(crate) async fn refresh_thread(state: &AppState, rows: &mut [StatusRow]) {
+    let budget = Budget::start(THREAD_BUDGET);
+    refresh_rows_within(state, rows, THREAD_STATUS_MAX, &budget).await;
+    refresh_authors_within(state, rows, THREAD_AUTHOR_MAX, &budget).await;
+}
+
+async fn original_for(state: &AppState, status_id: &str) -> Option<StatusRow> {
+    match statuses::by_id(state.store().pool(), status_id).await {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(status = %status_id, %error, "could not read a boost target");
+            None
+        }
+    }
+}
+
+/// Refreshes the due rows in `rows`, stopping at `max` attempts or when the budget is gone.
+async fn refresh_rows_within(
+    state: &AppState,
+    rows: &mut [StatusRow],
+    max: usize,
+    budget: &Budget,
+) {
+    let mut attempted = 0_usize;
+    for row in rows {
+        if attempted >= max || budget.left().is_none() {
+            break;
+        }
+        if !status_due(row) {
+            continue;
+        }
+        attempted += 1;
+        let current = row.clone();
+        *row = refresh_row_within(state, current, budget).await;
+    }
+}
+
+/// Reads one due status's counts and stores them, or records the failed read.
+async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -> StatusRow {
+    let Some(counts) = fetch_counts(state, &row, budget).await else {
+        record_failure(state, &row.id).await;
+        return row;
+    };
+    match store_counts::save(state.store().pool(), &row.id, &counts).await {
+        Ok(Some(updated)) => updated,
+        Ok(None) => row,
+        Err(error) => {
+            tracing::warn!(status = %row.id, %error, "could not store remote status counts");
+            row
+        }
+    }
+}
+
+async fn record_failure(state: &AppState, status_id: &str) {
+    if let Err(error) = store_counts::mark_failed(state.store().pool(), status_id).await {
+        tracing::warn!(status = %status_id, %error, "could not record a status count failure");
+    }
+}
+
+/// Asks the status's origin for its counters. `None` means the peer did not answer;
+/// `Some` with empty counts means it answered and publishes no total.
+async fn fetch_counts(
+    state: &AppState,
+    row: &StatusRow,
+    budget: &Budget,
+) -> Option<RemoteStatusCounts> {
+    let uri = row.uri.as_deref()?;
+    let url = backfill::fetchable_url(uri)?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let signer = backfill::signer(state).await;
+    if let Some(target) = misskey::note_target(uri) {
+        if let Some(counts) = misskey::show_note(&target, signer.as_ref(), budget).await {
+            return Some(counts);
+        }
+    }
+    let document = backfill::get_json(&url, &host, signer.as_ref(), budget).await?;
+    Some(activitypub::counts_with_collections(&document, uri, &host, signer.as_ref(), budget).await)
+}
+
+/// Refreshes the due remote authors of `rows`, sharing `budget`.
+///
+/// Authors are read in one batch and each remote profile is refreshed at most once, so a
+/// thread where several replies share an author does not ask for that actor twice.
+async fn refresh_authors_within(state: &AppState, rows: &[StatusRow], max: usize, budget: &Budget) {
+    // Every local row's author is local, whose own columns are the source of truth; a
+    // local-only thread must not pay an extra account read to learn that.
+    let remote_rows: Vec<&StatusRow> = rows.iter().filter(|row| !row.local).collect();
+    if max == 0 || remote_rows.is_empty() {
+        return;
+    }
+    let mut ids: Vec<String> = remote_rows
+        .iter()
+        .map(|row| row.account_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let accounts = match state.store().batch().accounts(&ids).run().await {
+        Ok(outcome) => outcome.accounts,
+        Err(error) => {
+            tracing::warn!(%error, "could not read thread authors for backfill");
+            return;
+        }
+    };
+    let mut attempted = 0_usize;
+    let mut seen = HashSet::new();
+    for row in remote_rows {
+        if attempted >= max || budget.left().is_none() {
+            break;
+        }
+        if !seen.insert(row.account_id.as_str()) {
+            continue;
+        }
+        let Some(account) = accounts.get(&row.account_id) else {
+            continue;
+        };
+        if account.domain.is_none() || !backfill::profile_due(account) {
+            continue;
+        }
+        attempted += 1;
+        if let Err(error) = backfill::refresh_metadata_within(state, account.clone(), budget).await
+        {
+            tracing::warn!(
+                account = %account.id,
+                reason = %error.message(),
+                "could not refresh a remote author"
+            );
+        }
+    }
+}
+
+/// Whether a stored status's counts are due to be read from their origin.
+///
+/// A local status keeps its derived columns, and a boost row has no counts of its own:
+/// its target is the status that carries them, and [`refresh_show`] refreshes that too.
+fn status_due(row: &StatusRow) -> bool {
+    if row.local || row.uri.is_none() || row.reblog_of_id.is_some() {
+        return false;
+    }
+    due(row.remote_counts_at, row.remote_counts_failed, Utc::now())
+}
+
+/// One throttle rule for status counts: a good read expires after the TTL, a failed one
+/// after the shorter retry window, and a row never read is always due.
+fn due(at: Option<DateTime<Utc>>, failed: bool, now: DateTime<Utc>) -> bool {
+    let Some(at) = at else {
+        return true;
+    };
+    let age = now - at;
+    if failed {
+        age >= RETRY_AFTER_FAILURE
+    } else {
+        age >= COUNTS_TTL
+    }
+}

@@ -90,6 +90,17 @@ async fn note_decorations(
     }
 }
 
+/// A note's renote, reply and reaction totals, using the origin's counts when stored.
+fn note_counts(row: &StatusRow, local_reactions: i64) -> (u64, u64, u64) {
+    let count =
+        |remote, local| u64::try_from(crate::dto::status_count(remote, local)).unwrap_or_default();
+    (
+        count(row.remote_reblogs_count, row.reblogs_count),
+        count(row.remote_replies_count, row.replies_count),
+        count(row.remote_favourites_count, local_reactions),
+    )
+}
+
 async fn note_for(
     state: &AppState,
     row: &StatusRow,
@@ -127,7 +138,8 @@ async fn note_for(
             )
         })
         .collect();
-    let reaction_count = reaction_map.values().sum();
+    let local_reactions = i64::try_from(reaction_map.values().sum::<u64>()).unwrap_or(i64::MAX);
+    let (renote_count, replies_count, reaction_count) = note_counts(row, local_reactions);
     let (renote_id, renote) = match &row.reblog_of_id {
         Some(renote) => match statuses::by_id(state.store().pool(), renote).await? {
             Some(inner)
@@ -167,8 +179,8 @@ async fn note_for(
         cw: Some(row.spoiler_text.clone()).filter(|cw| !cw.is_empty()),
         visibility: visibility_out(&row.visibility),
         local_only: row.visibility == "unlisted",
-        renote_count: u64::try_from(row.reblogs_count).unwrap_or_default(),
-        replies_count: u64::try_from(row.replies_count).unwrap_or_default(),
+        renote_count,
+        replies_count,
         reactions: reaction_map,
         reaction_count,
         renote_id,

@@ -237,11 +237,21 @@ pub(crate) fn profile_picture_url(
 /// account's own totals, which a backfill reads off the peer into `remote_*`. `None` there
 /// is "the peer never told us" — the stored column is then the best answer there is, and
 /// a local account never reads the remote columns at all.
-fn profile_count(remote: Option<i64>, stored: i64, is_remote: bool) -> i64 {
+pub(crate) fn profile_count(remote: Option<i64>, stored: i64, is_remote: bool) -> i64 {
     if !is_remote {
         return stored;
     }
     remote.unwrap_or(stored)
+}
+
+/// What a client sees for one of a status's counters.
+///
+/// A local status keeps its derived column. A remote status prefers the origin's total,
+/// and never shows less than the local derived count: a local interaction that just
+/// recomputed the column (a favourite, a boost, a reply) stays visible until the origin's
+/// next count read includes it.
+pub(crate) fn status_count(remote: Option<i64>, stored: i64) -> i64 {
+    remote.map_or(stored, |remote| remote.max(stored))
 }
 
 /// The still twin of an animated profile URL.
@@ -606,9 +616,9 @@ impl StatusDto {
             language: row.language.clone(),
             uri: row.uri.clone().unwrap_or_else(|| url.clone()),
             url: Some(url),
-            replies_count: row.replies_count,
-            reblogs_count: row.reblogs_count,
-            favourites_count: row.favourites_count,
+            replies_count: status_count(row.remote_replies_count, row.replies_count),
+            reblogs_count: status_count(row.remote_reblogs_count, row.reblogs_count),
+            favourites_count: status_count(row.remote_favourites_count, row.favourites_count),
             edited_at: row.edited_at,
             content: row.content_html.clone(),
             content_format: row.content_format.clone(),
@@ -783,7 +793,7 @@ impl RuleDto {
 
 #[cfg(test)]
 mod tests {
-    use super::{profile_count, still_url};
+    use super::{profile_count, status_count, still_url};
 
     #[test]
     fn a_remote_profile_shows_the_counts_its_peer_published() {
@@ -804,6 +814,32 @@ mod tests {
             "a local account's own count is never overridden"
         );
         assert_eq!(profile_count(None, 4, false), 4);
+        assert_eq!(
+            profile_count(Some(0), 3, true),
+            0,
+            "a peer that answered 0 is an answer, not a missing count"
+        );
+    }
+
+    #[test]
+    fn a_remote_status_shows_its_origin_counts_and_never_hides_a_local_interaction() {
+        assert_eq!(status_count(Some(28), 0), 28);
+        assert_eq!(
+            status_count(Some(28), 2),
+            28,
+            "the origin's total supersedes the local derived column"
+        );
+        assert_eq!(
+            status_count(Some(0), 1),
+            1,
+            "a local favourite/boost/reply stays visible after recomputing the column"
+        );
+        assert_eq!(status_count(Some(0), 0), 0);
+        assert_eq!(
+            status_count(None, 3),
+            3,
+            "a peer that never answered keeps the local count"
+        );
     }
 
     #[test]

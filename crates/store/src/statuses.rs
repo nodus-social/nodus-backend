@@ -41,12 +41,26 @@ pub struct StatusRow {
     pub favourites_count: i64,
     pub reblogs_count: i64,
     pub replies_count: i64,
+    /// What the origin published for a remote status, when its counts have been read.
+    ///
+    /// `None` is "the peer never told us", which is not `0`: the DTO prefers these for a
+    /// remote status and falls back to the local counters above when they are absent.
+    pub remote_favourites_count: Option<i64>,
+    pub remote_reblogs_count: Option<i64>,
+    pub remote_replies_count: Option<i64>,
+    /// When the origin's counts were last read, and whether that read failed. A failed
+    /// read is retried sooner than a good one expires, so a dead peer does not cost every
+    /// status read its full fetch budget.
+    pub remote_counts_at: Option<DateTime<Utc>>,
+    pub remote_counts_failed: bool,
 }
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
      s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.created_at, \
-     s.favourites_count, s.reblogs_count, s.replies_count";
+     s.favourites_count, s.reblogs_count, s.replies_count, \
+     s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
+     s.remote_counts_at, s.remote_counts_failed";
 
 /// A page of statuses, newest first.
 #[derive(Debug, Clone)]
@@ -1265,10 +1279,12 @@ async fn cleanup_deleted_status(
 }
 
 /// `RETURNING` cannot carry the `s.` alias the page queries use.
-const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
+pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
      content_source, content_format, spoiler_text, visibility, sensitive, in_reply_to_id, in_reply_to_account_id, \
      reblog_of_id, language, local, edited_at, quarantined_at, created_at, \
-     favourites_count, reblogs_count, replies_count";
+     favourites_count, reblogs_count, replies_count, \
+     remote_favourites_count, remote_reblogs_count, remote_replies_count, \
+     remote_counts_at, remote_counts_failed";
 
 /// A reaction and how many accounts chose it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]

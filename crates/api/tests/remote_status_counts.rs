@@ -1,0 +1,338 @@
+//! Reading remote status counts from their origin on status and thread reads.
+//!
+//! A real loopback peer stands in for Misskey and an `ActivityPub` server, so the
+//! assertions cover the request each path actually makes, the counts the DTO exposes, the
+//! TTL cache, and that a profile list serves stored counts without asking per post.
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+
+use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
+use nodus_server_store::remote_counts::{self, RemoteStatusCounts};
+use nodus_server_store::statuses::{self, NewRemoteStatus};
+use support::{create_account, create_status, json_of, run_db_test, send_anon};
+
+/// The peer name the tests allow: the same `/etc/hosts` loopback alias the profile
+/// backfill tests use.
+const PEER: &str = "localhost.localdomain";
+
+fn allow_peer() {
+    static ALLOW: Once = Once::new();
+    ALLOW.call_once(|| {
+        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", PEER);
+        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", PEER);
+    });
+}
+
+#[derive(Clone)]
+struct Peer {
+    base: String,
+    notes_calls: Arc<AtomicUsize>,
+}
+
+async fn start_peer() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((PEER, 0))
+        .await
+        .expect("bind the peer listener");
+    let port = listener.local_addr().expect("peer address").port();
+    let base = format!("http://{PEER}:{port}");
+    let notes_calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/notes/show", post(notes_show))
+        .route("/notes/{id}", get(misskey_note))
+        .route("/users/{name}", get(actor))
+        .route("/users/{name}/followers", get(followers))
+        .route("/users/{name}/following", get(following))
+        .route("/users/{name}/outbox", get(outbox))
+        .route("/users/{name}/statuses/{id}", get(ap_note))
+        .route("/users/{name}/statuses/{id}/replies", get(ap_replies))
+        .route("/users/{name}/statuses/{id}/likes", get(ap_likes))
+        .with_state(Peer {
+            base: base.clone(),
+            notes_calls: Arc::clone(&notes_calls),
+        });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, notes_calls)
+}
+
+async fn notes_show(
+    State(peer): State<Peer>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    peer.notes_calls.fetch_add(1, Ordering::SeqCst);
+    if body.get("noteId").and_then(Value::as_str) != Some("9abc") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": "9abc",
+            "repliesCount": 4,
+            "renoteCount": 15,
+            "reactionCount": 28,
+            "reactions": { "👍": 28 }
+        })),
+    )
+}
+
+async fn misskey_note(State(peer): State<Peer>, Path(id): Path<String>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/notes/{id}", peer.base),
+        "type": "Note",
+        "attributedTo": format!("{}/users/alice", peer.base),
+        "content": "<p>post</p>"
+    }))
+}
+
+async fn ap_note(
+    State(peer): State<Peer>,
+    Path((name, id)): Path<(String, String)>,
+) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/{name}/statuses/{id}", peer.base),
+        "type": "Note",
+        "attributedTo": format!("{}/users/{name}", peer.base),
+        "content": "<p>post</p>",
+        "replies": format!("{}/users/{name}/statuses/{id}/replies", peer.base),
+        "likes": { "id": format!("{}/users/{name}/statuses/{id}/likes", peer.base) },
+        "shares": { "totalItems": 2 }
+    }))
+}
+
+async fn ap_replies(
+    State(peer): State<Peer>,
+    Path((name, id)): Path<(String, String)>,
+) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/{name}/statuses/{id}/replies", peer.base),
+        "type": "OrderedCollection",
+        "totalItems": 6
+    }))
+}
+
+async fn ap_likes(
+    State(peer): State<Peer>,
+    Path((name, id)): Path<(String, String)>,
+) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/{name}/statuses/{id}/likes", peer.base),
+        "type": "OrderedCollection",
+        "totalItems": 10
+    }))
+}
+
+async fn actor(State(peer): State<Peer>, Path(name): Path<String>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/{name}", peer.base),
+        "type": "Person",
+        "preferredUsername": name,
+        "name": "Bob",
+        "summary": "<p>Bio</p>",
+        "followers": format!("{}/users/{name}/followers", peer.base),
+        "following": format!("{}/users/{name}/following", peer.base),
+        "outbox": format!("{}/users/{name}/outbox", peer.base)
+    }))
+}
+
+async fn followers() -> Json<Value> {
+    Json(json!({ "type": "OrderedCollection", "totalItems": 12 }))
+}
+
+async fn following() -> Json<Value> {
+    Json(json!({ "type": "OrderedCollection", "totalItems": 34 }))
+}
+
+async fn outbox() -> Json<Value> {
+    Json(json!({ "type": "OrderedCollection", "totalItems": 56 }))
+}
+
+async fn seed_remote(pool: &PgPool, base: &str, name: &str) -> String {
+    accounts::upsert_remote(
+        pool,
+        &RemoteAccount {
+            uri: &format!("{base}/users/{name}"),
+            username: name,
+            domain: PEER,
+            display_name: name,
+            note: "",
+            avatar_url: None,
+            header_url: None,
+            inbox_url: None,
+            shared_inbox_url: None,
+            public_key_pem: None,
+            locked: false,
+            bot: false,
+        },
+    )
+    .await
+    .expect("seed remote actor")
+    .id
+}
+
+async fn seed_note(pool: &PgPool, account_id: &str, uri: &str, parent: Option<&str>) -> String {
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: &nodus_server_core::Id::new().to_string(),
+            account_id,
+            uri,
+            content: "post",
+            content_html: "<p>post</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: parent,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("seed remote note")
+    .id
+}
+
+#[tokio::test]
+async fn a_misskey_status_read_fetches_counts_once_within_the_ttl() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/9abc"), None).await;
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let dto = json_of(&body);
+        assert_eq!(dto["favourites_count"], 28);
+        assert_eq!(dto["reblogs_count"], 15);
+        assert_eq!(dto["replies_count"], 4);
+        assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "second status read: {body}");
+        assert_eq!(json_of(&body)["favourites_count"], 28);
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            1,
+            "a second read inside the TTL is served from the stored row"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_activitypub_status_read_follows_its_collection_links() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let uri = format!("{base}/users/alice/statuses/111");
+        let status = seed_note(pool, &alice, &uri, None).await;
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let dto = json_of(&body);
+        assert_eq!(dto["replies_count"], 6);
+        assert_eq!(dto["favourites_count"], 10);
+        assert_eq!(dto["reblogs_count"], 2);
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            0,
+            "a Mastodon-shaped URI does not ask Misskey first"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_thread_refreshes_status_counts_and_reply_author_profiles() {
+    allow_peer();
+    let (base, _) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let local = create_account(pool, "root").await;
+        let root = create_status(pool, &local, "root", "public", &[], &[]).await;
+        let bob = seed_remote(pool, &base, "bob").await;
+        let reply_uri = format!("{base}/users/bob/statuses/2");
+        let reply = seed_note(pool, &bob, &reply_uri, Some(&root)).await;
+
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/statuses/{root}/context")).await;
+        assert_eq!(code.as_u16(), 200, "context read: {body}");
+        let context = json_of(&body);
+        let descendant = &context["descendants"][0];
+        assert_eq!(descendant["id"], reply);
+        assert_eq!(descendant["favourites_count"], 10);
+        assert_eq!(descendant["reblogs_count"], 2);
+        assert_eq!(descendant["replies_count"], 6);
+        assert_eq!(
+            descendant["account"]["followers_count"], 12,
+            "a reply author newly seen in a thread has its profile counts filled in"
+        );
+        assert_eq!(descendant["account"]["following_count"], 34);
+        assert_eq!(descendant["account"]["statuses_count"], 56);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_profile_list_exposes_stored_counts_without_a_request_per_post() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        accounts::save_remote_backfill(
+            pool,
+            &alice,
+            &RemoteBackfill {
+                followers_count: Some(12),
+                following_count: Some(34),
+                statuses_count: Some(1),
+                ..RemoteBackfill::default()
+            },
+        )
+        .await
+        .expect("stamp profile");
+        accounts::save_remote_outbox(pool, &alice, None, false)
+            .await
+            .expect("stamp outbox");
+        let status = seed_note(pool, &alice, &format!("{base}/notes/9abc"), None).await;
+        remote_counts::save(
+            pool,
+            &status,
+            &RemoteStatusCounts {
+                favourites_count: Some(28),
+                reblogs_count: Some(15),
+                replies_count: Some(4),
+            },
+        )
+        .await
+        .expect("seed stored counts");
+
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{alice}/statuses")).await;
+        assert_eq!(code.as_u16(), 200, "profile statuses: {body}");
+        assert_eq!(json_of(&body)[0]["favourites_count"], 28);
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            0,
+            "a profile list must not ask the origin about every row"
+        );
+    })
+    .await;
+}

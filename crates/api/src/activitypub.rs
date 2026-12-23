@@ -898,6 +898,7 @@ async fn update_remote_note(
     else {
         return Ok(());
     };
+    record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, note, value, &row).await?;
     store_note_poll(state, value, &row).await
 }
@@ -1191,6 +1192,13 @@ pub(crate) async fn ensure_domain_allowed(state: &AppState, domain: &str) -> Api
     Ok(())
 }
 
+/// How long a newly discovered remote author may spend filling in its profile counts.
+///
+/// A reply or boost author first seen during ingest gets its follower/following totals
+/// now instead of waiting for somebody to open its profile; the budget bounds the one
+/// actor document plus the collections it points at.
+const DISCOVERY_PROFILE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
 pub(crate) async fn ensure_remote_actor(
     state: &AppState,
     actor_url: &str,
@@ -1204,7 +1212,13 @@ pub(crate) async fn ensure_remote_actor(
     if let Some(row) = accounts::by_uri(state.store().pool(), actor_url).await? {
         return Ok(row);
     }
-    fetch_remote_actor(state, actor_url, domain).await
+    let row = fetch_remote_actor(state, actor_url, domain).await?;
+    // A new reply/boost author arrives with its actor document only, which has no
+    // follower or post totals. Reading its profile backfill here means the thread it
+    // lands in already carries accurate counts; a failed read is recorded by the
+    // backfill and retried on the normal schedule.
+    let budget = crate::backfill::Budget::start(DISCOVERY_PROFILE_BUDGET);
+    crate::backfill::refresh_metadata_within(state, row, &budget).await
 }
 
 async fn fetch_remote_actor(
@@ -1668,8 +1682,24 @@ pub(crate) async fn ingest_note_with_id(
         },
     )
     .await?;
+    record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, &note, value, &row).await?;
     store_note_poll(state, value, &row).await
+}
+
+/// Records whatever counters a delivered note carried, without a network read.
+///
+/// Most servers publish at least the reply total on the note itself; keeping it now means
+/// a timeline or profile list is not left at `0` while the status waits for its first
+/// individual read to fetch the rest.
+async fn record_inline_counts(state: &AppState, value: &Value, status_id: &str) -> ApiResult<()> {
+    let counts = crate::remote_counts::inline_counts(value);
+    if counts.is_empty() {
+        return Ok(());
+    }
+    nodus_server_store::remote_counts::record_inline(state.store().pool(), status_id, &counts)
+        .await?;
+    Ok(())
 }
 
 /// Checks that a note really is the sending actor's, and that no other account already

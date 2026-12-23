@@ -121,6 +121,11 @@ fn a_collection_count_is_read_wherever_the_peer_put_it() {
     );
     assert_eq!(total_items(&json!({ "totalItems": -1 })), None);
     assert_eq!(total_items(&json!({ "totalItems": "1006" })), None);
+    assert_eq!(
+        total_items(&json!({ "totalItems": 0 })),
+        Some(0),
+        "a peer that answered 0 is an answer, not a missing count"
+    );
     assert_eq!(total_items(&json!({})), None);
 }
 
@@ -204,6 +209,15 @@ fn a_misskey_answer_without_counts_leaves_them_unknown() {
     );
     assert_eq!(shown.fields, Vec::new());
     assert_eq!(shown.note, None);
+
+    let zero = shown_user(&json!({
+        "followersCount": 0,
+        "followingCount": 0,
+        "notesCount": 0
+    }));
+    assert_eq!(zero.followers_count, Some(0));
+    assert_eq!(zero.following_count, Some(0));
+    assert_eq!(zero.statuses_count, Some(0));
 }
 
 #[test]

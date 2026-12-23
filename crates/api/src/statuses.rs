@@ -443,7 +443,8 @@ pub async fn show(
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusDto>> {
-    let row = visible_status(&state, auth.as_ref(), &id).await?;
+    let mut row = visible_status(&state, auth.as_ref(), &id).await?;
+    crate::remote_counts::refresh_show(&state, &mut row).await;
     Ok(Json(dto(&state, &row, auth.as_ref()).await?))
 }
 
@@ -745,6 +746,7 @@ pub async fn context(
     let mut rows = Vec::with_capacity(ancestors.len() + descendants.len());
     rows.extend(ancestors);
     rows.extend(descendants);
+    crate::remote_counts::refresh_thread(&state, &mut rows).await;
     // The audience gate stays per subject inside `hydrate_statuses`: twenty ancestors are
     // checked one at a time and never "approved as a set". What the thread does not pay
     // per row is the account, media, decoration and picture work. The reply order comes

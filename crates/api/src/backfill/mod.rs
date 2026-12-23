@@ -20,6 +20,8 @@ mod thread;
 
 pub(crate) use thread::prepare_thread;
 
+pub(crate) use actor::{collection_total, total_items};
+
 use std::time::Duration as StdDuration;
 
 use axum::http::StatusCode;
@@ -56,12 +58,25 @@ pub(crate) async fn refresh_metadata(
     state: &AppState,
     account: AccountRow,
 ) -> ApiResult<AccountRow> {
+    let budget = Budget::start(REQUEST_BUDGET);
+    refresh_metadata_within(state, account, &budget).await
+}
+
+/// The same refresh inside a caller's shared budget.
+///
+/// A thread or an ingest that refreshes several authors shares one deadline instead of
+/// giving each author its own eight seconds, so a slow peer cannot stretch a page past
+/// the budget it started with.
+pub(crate) async fn refresh_metadata_within(
+    state: &AppState,
+    account: AccountRow,
+    budget: &Budget,
+) -> ApiResult<AccountRow> {
     if account.domain.is_none() || !profile_due(&account) {
         return Ok(account);
     }
     let signer = signer(state).await;
-    let budget = Budget::start(REQUEST_BUDGET);
-    let failure = match actor::fetch_and_store(state, &account, signer.as_ref(), &budget).await {
+    let failure = match actor::fetch_and_store(state, &account, signer.as_ref(), budget).await {
         Ok(Some(row)) => return Ok(row),
         Ok(None) => "the peer did not answer with an actor document".to_owned(),
         Err(error) => error.message().to_owned(),
@@ -223,7 +238,7 @@ fn missing_posts_error(account: &AccountRow) -> ApiResult<()> {
 }
 
 /// Whether the stored profile is due to be read again.
-fn profile_due(account: &AccountRow) -> bool {
+pub(crate) fn profile_due(account: &AccountRow) -> bool {
     due(
         account.remote_backfill_at,
         account.remote_backfill_failed,
@@ -265,7 +280,7 @@ fn is_first_page(params: &PageParams) -> bool {
 ///
 /// A peer in authorised-fetch mode refuses an unsigned read, so this is the same lookup
 /// search resolution makes rather than a second rule about who signs.
-async fn signer(state: &AppState) -> Option<Signer> {
+pub(crate) async fn signer(state: &AppState) -> Option<Signer> {
     accounts::local_signer(state.store().pool())
         .await
         .ok()
@@ -279,19 +294,19 @@ async fn signer(state: &AppState) -> Option<Signer> {
 /// waits, so the work stops there and keeps what it stored. Every fetch is raced against
 /// what is left instead of getting the full budget again, so four slow replies cannot add
 /// up to half a minute.
-struct Budget {
+pub(crate) struct Budget {
     deadline: tokio::time::Instant,
 }
 
 impl Budget {
-    fn start(limit: StdDuration) -> Self {
+    pub(crate) fn start(limit: StdDuration) -> Self {
         Self {
             deadline: tokio::time::Instant::now() + limit,
         }
     }
 
     /// What is left of the budget, or `None` once it is spent.
-    fn left(&self) -> Option<StdDuration> {
+    pub(crate) fn left(&self) -> Option<StdDuration> {
         self.deadline
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|left| !left.is_zero())
@@ -318,7 +333,7 @@ impl Budget {
 /// The scheme and the host are not decided here — [`crate::remote::get`] resolves the host,
 /// refuses a private address and pins the connection to the address it checked, which is
 /// the same guard every other outbound read uses.
-fn same_origin_url(raw: &str, actor_uri: &str) -> Option<url::Url> {
+pub(crate) fn same_origin_url(raw: &str, actor_uri: &str) -> Option<url::Url> {
     let parsed = fetchable_url(raw)?;
     crate::activitypub::same_origin(parsed.as_str(), actor_uri).then_some(parsed)
 }
@@ -327,7 +342,7 @@ fn same_origin_url(raw: &str, actor_uri: &str) -> Option<url::Url> {
 ///
 /// Credentials in the URL are refused: no `ActivityPub` document needs them, and the
 /// outbound client would send them to the peer.
-fn fetchable_url(raw: &str) -> Option<url::Url> {
+pub(crate) fn fetchable_url(raw: &str) -> Option<url::Url> {
     let parsed = url::Url::parse(raw).ok()?;
     let credentials = !parsed.username().is_empty() || parsed.password().is_some();
     (!credentials).then_some(parsed)
@@ -346,7 +361,7 @@ fn link_allowed(raw: &str) -> bool {
 ///
 /// `None` for every failure — an expired budget, a refused host, a peer that answered
 /// `403` — because a profile backfill treats all of them as "this peer did not tell us".
-async fn get_json(
+pub(crate) async fn get_json(
     url: &url::Url,
     host: &str,
     signer: Option<&Signer>,
@@ -359,7 +374,7 @@ async fn get_json(
 ///
 /// `None` when the budget is spent or the fetch did not finish in time, which the callers
 /// treat exactly like a peer that did not answer.
-async fn within<T>(
+pub(crate) async fn within<T>(
     budget: &Budget,
     fetch: impl std::future::Future<Output = ApiResult<T>>,
 ) -> Option<T> {

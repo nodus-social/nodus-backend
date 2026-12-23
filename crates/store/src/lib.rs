@@ -49,6 +49,7 @@ pub mod polls;
 pub mod preferences;
 pub mod push;
 pub mod relay;
+pub mod remote_counts;
 pub mod remote_moderation;
 pub mod remote_thread_backfill;
 pub mod rules;

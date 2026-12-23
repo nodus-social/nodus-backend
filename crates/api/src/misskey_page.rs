@@ -134,9 +134,24 @@ pub(crate) async fn user_for_with(
         is_moderator: false,
         is_locked: account.locked,
         is_suspended: account.suspended_at.is_some(),
-        followers_count: u64::try_from(account.followers_count).unwrap_or_default(),
-        following_count: u64::try_from(account.following_count).unwrap_or_default(),
-        notes_count: u64::try_from(account.statuses_count).unwrap_or_default(),
+        followers_count: u64::try_from(crate::dto::profile_count(
+            account.remote_followers_count,
+            account.followers_count,
+            account.domain.is_some(),
+        ))
+        .unwrap_or_default(),
+        following_count: u64::try_from(crate::dto::profile_count(
+            account.remote_following_count,
+            account.following_count,
+            account.domain.is_some(),
+        ))
+        .unwrap_or_default(),
+        notes_count: u64::try_from(crate::dto::profile_count(
+            account.remote_statuses_count,
+            account.statuses_count,
+            account.domain.is_some(),
+        ))
+        .unwrap_or_default(),
         created_at: Some(account.created_at.to_rfc3339()),
         uri: account.uri.clone(),
         moved_to_uri: account.moved_to.clone(),

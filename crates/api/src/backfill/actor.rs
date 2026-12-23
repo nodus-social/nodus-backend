@@ -282,7 +282,7 @@ pub(super) fn fields_json(rows: &[ProfileRow]) -> Option<Value> {
 /// Mastodon puts `totalItems` on the collection and on every page; a server that only puts
 /// it on the inline `first` object is read too. A negative or non-integer value is ignored
 /// rather than clamped: a count nobody can trust is not a count.
-pub(super) fn total_items(document: &Value) -> Option<i64> {
+pub(crate) fn total_items(document: &Value) -> Option<i64> {
     document.get("totalItems").and_then(count).or_else(|| {
         document
             .get("first")
@@ -320,7 +320,7 @@ pub(super) fn first_page_url(document: &Value) -> Option<String> {
 ///
 /// A collection that answers `403` or `404` is `None`, not `0`: a peer that keeps its
 /// follower list private still has a profile, and the count stays unknown.
-async fn collection_total(
+pub(crate) async fn collection_total(
     url: Option<&str>,
     actor_uri: &str,
     host: &str,

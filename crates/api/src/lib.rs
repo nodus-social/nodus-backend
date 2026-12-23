@@ -52,6 +52,7 @@ pub mod profile_fields;
 pub mod push;
 pub mod reactions;
 pub mod remote;
+mod remote_counts;
 pub mod rulewatch;
 pub mod run;
 pub mod schedules;

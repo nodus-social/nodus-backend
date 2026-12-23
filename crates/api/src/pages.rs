@@ -261,13 +261,14 @@ pub async fn status(
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusPageDto>> {
-    let focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
+    let mut focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
     // A remote thread fetches its ancestors and replies before the local query below, so
     // this page shows the conversation the peer published; a failure is logged and the
     // stored rows are still served.
     if let Err(error) = crate::backfill::prepare_thread(&state, &focused).await {
         tracing::warn!(status = %focused.id, message = error.message(), "remote thread backfill failed");
     }
+    crate::remote_counts::refresh_show(&state, &mut focused).await;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let ancestors =
         nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, ANCESTOR_LIMIT)
@@ -280,6 +281,7 @@ pub async fn status(
     rows.push(focused.clone());
     rows.extend(ancestors);
     rows.extend(descendants);
+    crate::remote_counts::refresh_thread(&state, &mut rows).await;
     let (statuses, _, _) = hydrate_statuses(&state, rows, viewer, &[], None).await?;
     let mut by_id: HashMap<String, StatusDto> = statuses
         .into_iter()
