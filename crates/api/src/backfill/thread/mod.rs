@@ -1,0 +1,183 @@
+//! Backfilling a remote post's conversation when a reader opens its thread.
+//!
+//! A remote note that arrived through a delivery or an outbox walk carries the post, not
+//! the replies around it. Without this module the thread endpoint of such a post shows
+//! only the rows this instance happened to hold. The focal note's `ActivityPub` document
+//! is the index: its `inReplyTo` chain is walked upward and its `replies` collection
+//! downward, storing every note through the ingest path an inbound delivery uses so reply
+//! links, media, emoji, tags, polls and quarantine screening are the same. Misskey omits
+//! `replies` from its notes, so its public `notes/children` and `notes/conversation` API
+//! is the fallback there.
+//!
+//! The work is bounded on every axis — time, total requests, reply depth, reply count and
+//! collection pages — and throttled per focal status in `remote_thread_backfill`, so a
+//! busy or huge thread costs one bounded attempt per window rather than one per view.
+
+mod ancestors;
+mod crawl;
+mod misskey;
+mod parse;
+mod replies;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::time::Duration as StdDuration;
+
+use serde_json::Value;
+
+use nodus_server_store::remote_thread_backfill;
+use nodus_server_store::statuses::{self, StatusRow};
+
+use self::crawl::Crawl;
+use super::{signer, Budget};
+use crate::error::ApiResult;
+use crate::state::AppState;
+
+/// The whole backfill must finish inside this window, not spend it on every request.
+const THREAD_REQUEST_BUDGET: StdDuration = StdDuration::from_secs(6);
+/// How many parent notes above the focal post one attempt may fetch.
+const MAX_ANCESTOR_DEPTH: usize = 20;
+/// How many reply levels below the focal post one attempt may fetch.
+const MAX_REPLY_DEPTH: usize = 3;
+/// How many new reply rows one attempt may store.
+const MAX_REPLIES: usize = 80;
+/// The outbound request cap across note, page, actor and Misskey API reads.
+const MAX_REQUESTS: usize = 60;
+/// The collection-page cap across the whole crawl, including nested collections.
+const MAX_COLLECTION_PAGES: usize = 6;
+
+/// One note whose replies still have to be read.
+struct ReplyTask {
+    document: Option<Value>,
+    uri: String,
+    level: usize,
+}
+
+/// Fetches and stores the ancestors and replies of a remote focal status when due.
+///
+/// A local status is untouched. Every failure is recorded against the focal status and
+/// returned only for the state write; the caller logs it and still serves the stored
+/// context rows, because a peer being down must not turn a readable thread into an error.
+pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResult<()> {
+    let focal = focal_status(state, row).await?;
+    if focal.local {
+        return Ok(());
+    }
+    let Some(focal_uri) = focal.uri.as_deref() else {
+        return Ok(());
+    };
+    let pool = state.store().pool();
+    if !remote_thread_backfill::due(pool, &focal.id).await? {
+        return Ok(());
+    }
+    let signer = signer(state).await;
+    let budget = Budget::start(THREAD_REQUEST_BUDGET);
+    let mut crawl = Crawl::new(state, signer.as_ref(), &budget);
+    run(&mut crawl, focal_uri).await;
+    if crawl.failed {
+        let reason = crawl.failure.unwrap_or("remote thread backfill failed");
+        tracing::warn!(
+            status = %focal.id,
+            uri = %focal_uri,
+            reason,
+            "remote thread backfill failed"
+        );
+        remote_thread_backfill::mark_failed(pool, &focal.id, reason).await?;
+    } else {
+        remote_thread_backfill::mark_complete(pool, &focal.id).await?;
+    }
+    Ok(())
+}
+
+/// The status whose note is the thread's focal post: a boost resolves to its original.
+async fn focal_status(state: &AppState, row: &StatusRow) -> ApiResult<StatusRow> {
+    let Some(original_id) = row.reblog_of_id.as_deref() else {
+        return Ok(row.clone());
+    };
+    let original = statuses::by_id(state.store().pool(), original_id).await?;
+    Ok(original.unwrap_or_else(|| row.clone()))
+}
+
+async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
+    let document = match parse::validated_url(focal_uri) {
+        Some(url) => crawl.fetch_json(&url).await,
+        None => None,
+    };
+    match document {
+        Some(document) => {
+            ancestors::store_ancestors(crawl, &document).await;
+            if let Some(parent) = parse::in_reply_to(&document) {
+                link_parent(crawl, focal_uri, parent).await;
+            }
+            walk_replies(crawl, Some(document), focal_uri).await;
+        }
+        None => {
+            if misskey::parse::note_route(focal_uri).is_some() {
+                misskey::store_ancestors(crawl, focal_uri).await;
+                walk_replies(crawl, None, focal_uri).await;
+            } else {
+                crawl.fetch_failed("the post document could not be fetched");
+            }
+        }
+    }
+}
+
+/// Walks the replies breadth-first so every parent is stored before its children.
+async fn walk_replies(crawl: &mut Crawl<'_>, focal_document: Option<Value>, focal_uri: &str) {
+    crawl.visit_note(focal_uri);
+    let mut queue = VecDeque::new();
+    queue.push_back(ReplyTask {
+        document: focal_document,
+        uri: focal_uri.to_owned(),
+        level: 0,
+    });
+    while let Some(task) = queue.pop_front() {
+        if task.level >= MAX_REPLY_DEPTH {
+            continue;
+        }
+        if crawl.replies >= MAX_REPLIES {
+            crawl.truncated = true;
+            break;
+        }
+        if crawl.budget.left().is_none() {
+            crawl.fail("thread backfill ran out of time");
+            break;
+        }
+        let source = task
+            .document
+            .as_ref()
+            .and_then(|document| parse::replies_source(document, &task.uri));
+        if let Some(source) = source {
+            replies::collect_replies(crawl, source, &task.uri, task.level, &mut queue).await;
+        } else if misskey::is_misskey_task(task.document.as_ref(), &task.uri) {
+            misskey::collect_children(crawl, &task.uri, task.level, &mut queue).await;
+        }
+    }
+}
+
+/// Links a stored focal row to a parent the backfill has just stored.
+///
+/// A note ingested before its parent existed has no `in_reply_to_id`, and an upsert never
+/// rewrites it. Linking here is what makes the ancestors show up in the thread query.
+async fn link_parent(crawl: &mut Crawl<'_>, child_uri: &str, parent_uri: &str) {
+    let pool = crawl.state.store().pool();
+    match statuses::by_uri(pool, parent_uri).await {
+        Ok(Some(_)) => {
+            if let Err(error) = statuses::link_remote_reply(pool, child_uri, parent_uri).await {
+                tracing::warn!(
+                    child = %child_uri,
+                    parent = %parent_uri,
+                    %error,
+                    "could not link a backfilled reply"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            parent = %parent_uri,
+            %error,
+            "could not read a backfilled parent"
+        ),
+    }
+}

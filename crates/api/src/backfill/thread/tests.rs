@@ -1,0 +1,292 @@
+//! Pure parsing and bound rules of the remote-thread backfill.
+//!
+//! No test here touches the network or the database: reply collection members, Misskey
+//! API payloads, URL origin checks and the ancestor walk are functions over JSON so every
+//! cap and cycle rule is checked directly.
+
+use serde_json::json;
+
+use super::ancestors::AncestorWalk;
+use super::misskey::parse::{children_notes, note_document, note_route, note_uri};
+use super::parse::{self, RepliesSource, ReplyEntry};
+use super::MAX_ANCESTOR_DEPTH;
+
+const NOTE: &str = "https://remote.test/notes/1";
+const ACTOR: &str = "https://remote.test/users/alice";
+
+#[test]
+fn reply_collection_yields_inline_notes_create_activities_and_references() {
+    let page = json!({
+        "type": "OrderedCollectionPage",
+        "orderedItems": [
+            {
+                "id": "https://remote.test/notes/2",
+                "type": "Note",
+                "content": "<p>first</p>",
+                "attributedTo": ACTOR,
+                "inReplyTo": NOTE
+            },
+            {
+                "type": "Create",
+                "id": "https://remote.test/notes/3/activity",
+                "object": {
+                    "id": "https://remote.test/notes/3",
+                    "type": "Note",
+                    "content": "<p>created</p>",
+                    "attributedTo": ACTOR,
+                    "inReplyTo": NOTE
+                }
+            },
+            {
+                "type": "Note",
+                "id": "https://remote.test/notes/4"
+            },
+            "https://remote.test/notes/5",
+            { "type": "Like", "object": NOTE }
+        ]
+    });
+    let entries = parse::reply_entries(&page);
+    assert_eq!(entries.len(), 4, "an unsupported activity is skipped");
+    assert!(matches!(
+        &entries[0],
+        ReplyEntry::Note(note) if note["id"] == "https://remote.test/notes/2"
+    ));
+    assert!(matches!(
+        &entries[1],
+        ReplyEntry::Note(note) if note["id"] == "https://remote.test/notes/3"
+    ));
+    assert_eq!(
+        entries[2],
+        ReplyEntry::Reference("https://remote.test/notes/4".to_owned()),
+        "a note stub without content is fetched by its id"
+    );
+    assert_eq!(
+        entries[3],
+        ReplyEntry::Reference("https://remote.test/notes/5".to_owned())
+    );
+}
+
+#[test]
+fn a_nested_replies_collection_is_read_inline_or_through_first_and_next() {
+    let inline = json!({
+        "id": NOTE,
+        "type": "Note",
+        "replies": {
+            "type": "Collection",
+            "first": {
+                "type": "CollectionPage",
+                "orderedItems": [
+                    { "id": "https://remote.test/notes/2", "type": "Note", "content": "inline" }
+                ]
+            }
+        }
+    });
+    let Some(RepliesSource::Inline(page)) = parse::replies_source(&inline, NOTE) else {
+        panic!("an inline first page is read without fetching");
+    };
+    assert_eq!(parse::reply_entries(&page).len(), 1);
+
+    let linked = json!({
+        "id": NOTE,
+        "type": "Note",
+        "replies": {
+            "id": "https://remote.test/notes/1/replies",
+            "type": "Collection",
+            "first": "https://remote.test/notes/1/replies?page=1"
+        }
+    });
+    assert_eq!(
+        parse::replies_source(&linked, NOTE),
+        Some(RepliesSource::Link(
+            "https://remote.test/notes/1/replies?page=1".to_owned()
+        ))
+    );
+    let page = json!({
+        "type": "OrderedCollectionPage",
+        "next": "https://remote.test/notes/1/replies?page=2"
+    });
+    assert_eq!(
+        parse::collection_next(&page, NOTE).as_deref(),
+        Some("https://remote.test/notes/1/replies?page=2")
+    );
+}
+
+#[test]
+fn collection_links_on_another_host_or_with_credentials_are_refused() {
+    let note = json!({
+        "id": NOTE,
+        "type": "Note",
+        "replies": "https://elsewhere.test/notes/1/replies"
+    });
+    assert_eq!(parse::replies_source(&note, NOTE), None);
+
+    let private = json!({
+        "id": NOTE,
+        "type": "Note",
+        "replies": "http://127.0.0.1/notes/1/replies"
+    });
+    assert_eq!(parse::replies_source(&private, NOTE), None);
+
+    let credentials = json!({
+        "id": NOTE,
+        "type": "Note",
+        "replies": "https://user:secret@remote.test/notes/1/replies"
+    });
+    assert_eq!(parse::replies_source(&credentials, NOTE), None);
+
+    let foreign_next = json!({ "next": "https://elsewhere.test/notes/1/replies?page=2" });
+    assert_eq!(parse::collection_next(&foreign_next, NOTE), None);
+
+    let object_parent = json!({ "inReplyTo": { "id": "https://remote.test/notes/0" } });
+    assert_eq!(
+        parse::in_reply_to(&object_parent),
+        Some("https://remote.test/notes/0")
+    );
+}
+
+#[test]
+fn ancestor_walk_bounds_depth_and_breaks_cycles() {
+    let mut walk = AncestorWalk::default();
+    assert_eq!(
+        walk.accept("https://remote.test/notes/0").as_deref(),
+        Some("https://remote.test/notes/0")
+    );
+    assert_eq!(
+        walk.accept("https://remote.test/notes/0"),
+        None,
+        "a repeated parent is a cycle"
+    );
+    assert_eq!(
+        walk.accept("http://127.0.0.1/notes/private"),
+        None,
+        "a private address is never fetched"
+    );
+
+    let mut bounded = AncestorWalk::default();
+    for index in 0..MAX_ANCESTOR_DEPTH {
+        let uri = format!("https://remote.test/notes/parent-{index}");
+        assert!(bounded.accept(&uri).is_some(), "parent {index} is in depth");
+    }
+    assert_eq!(
+        bounded.accept("https://remote.test/notes/too-deep"),
+        None,
+        "the ancestor cap stops the chain"
+    );
+}
+
+#[test]
+fn misskey_children_payload_maps_to_notes_and_documents() {
+    let answer = json!([{
+        "id": "av1",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "text": "hello <world>",
+        "cw": null,
+        "replyId": "root",
+        "visibility": "public",
+        "user": { "id": "u1", "username": "bob", "host": null },
+        "files": [{
+            "url": "https://misskey.io/files/a.png",
+            "type": "image/png",
+            "comment": "alt",
+            "blurhash": "hash",
+            "properties": { "width": 640, "height": 480 }
+        }]
+    }]);
+    let notes = children_notes(&answer);
+    assert_eq!(notes.len(), 1);
+    let document = note_document(
+        &notes[0],
+        "https://misskey.io",
+        Some("https://misskey.io/notes/root"),
+    )
+    .expect("fallback note document");
+    assert_eq!(document["id"], "https://misskey.io/notes/av1");
+    assert_eq!(document["attributedTo"], "https://misskey.io/users/u1");
+    assert_eq!(document["inReplyTo"], "https://misskey.io/notes/root");
+    assert_eq!(document["content"], "hello &lt;world&gt;");
+    assert_eq!(
+        document["to"][0],
+        "https://www.w3.org/ns/activitystreams#Public"
+    );
+    assert_eq!(document["attachment"][0]["type"], "Image");
+    assert_eq!(document["attachment"][0]["mediaType"], "image/png");
+    assert_eq!(document["attachment"][0]["width"], 640);
+    assert_eq!(
+        note_route("https://misskey.io/notes/av1"),
+        Some(("https://misskey.io".to_owned(), "av1".to_owned()))
+    );
+    assert_eq!(note_route("https://misskey.io/users/u1"), None);
+    assert_eq!(
+        note_uri(&notes[0], "https://misskey.io").as_deref(),
+        Some("https://misskey.io/notes/av1")
+    );
+}
+
+#[test]
+fn misskey_fallback_keeps_visibility_and_skips_local_only_notes() {
+    let base = json!({
+        "id": "av2",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "text": "followers only",
+        "visibility": "followers",
+        "user": { "id": "u2", "username": "carol", "host": null }
+    });
+    let followers = note_document(
+        &base,
+        "https://misskey.io",
+        Some("https://misskey.io/notes/root"),
+    )
+    .expect("note document");
+    assert_eq!(
+        followers["to"][0], "https://misskey.io/users/u2/followers",
+        "a followers-only note is not written as public"
+    );
+
+    let home = json!({
+        "id": "av3",
+        "text": "home",
+        "visibility": "home",
+        "user": { "id": "u3", "host": null }
+    });
+    let home = note_document(
+        &home,
+        "https://misskey.io",
+        Some("https://misskey.io/notes/root"),
+    )
+    .expect("note document");
+    assert_eq!(
+        home["cc"][0], "https://www.w3.org/ns/activitystreams#Public",
+        "a home-visibility reply is not put in the public timeline"
+    );
+
+    let local_only = json!({
+        "id": "av4",
+        "text": "local",
+        "localOnly": true,
+        "user": { "id": "u4", "host": null }
+    });
+    assert_eq!(
+        note_document(
+            &local_only,
+            "https://misskey.io",
+            Some("https://misskey.io/notes/root")
+        ),
+        None,
+        "a local-only note must not be mirrored locally"
+    );
+
+    let remote_author_without_uri = json!({
+        "id": "av5",
+        "text": "remote",
+        "user": { "id": "local-id", "host": "other.test" }
+    });
+    assert_eq!(
+        note_document(
+            &remote_author_without_uri,
+            "https://misskey.io",
+            Some("https://misskey.io/notes/root")
+        ),
+        None,
+        "a remote actor id from the API cannot be turned into an actor URL"
+    );
+}

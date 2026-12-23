@@ -16,6 +16,9 @@ mod misskey;
 mod outbox;
 #[cfg(test)]
 mod tests;
+mod thread;
+
+pub(crate) use thread::prepare_thread;
 
 use std::time::Duration as StdDuration;
 

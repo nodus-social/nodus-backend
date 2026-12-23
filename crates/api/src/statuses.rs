@@ -731,7 +731,13 @@ pub async fn context(
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ContextDto>> {
-    let _ = visible_status(&state, auth.as_ref(), &id).await?;
+    let row = visible_status(&state, auth.as_ref(), &id).await?;
+    // A remote post's replies and ancestors are fetched before the local context is read,
+    // so the ordinary query below returns the whole conversation the peer published. A
+    // failed backfill is logged and the stored rows are still served.
+    if let Err(error) = crate::backfill::prepare_thread(&state, &row).await {
+        tracing::warn!(status = %row.id, message = error.message(), "remote thread backfill failed");
+    }
     let (ancestors, descendants) =
         nodus_server_store::statuses::context(state.store().pool(), &id).await?;
     let ancestor_ids: Vec<String> = ancestors.iter().map(|row| row.id.clone()).collect();

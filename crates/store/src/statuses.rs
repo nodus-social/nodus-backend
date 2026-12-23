@@ -307,6 +307,58 @@ pub async fn upsert_remote(
     Ok(row)
 }
 
+/// Links an already-stored remote reply to its parent after the parent was stored later.
+///
+/// `upsert_remote` writes `in_reply_to_id` once at insert. A note that arrived before its
+/// parent existed stays a root in the thread query until a thread backfill stores the
+/// parent; this fills that link in without touching a row that already has a parent. The
+/// parent's reply counter is refreshed in the same transaction, so the context payload sees
+/// the same count the thread will return. `true` means the child was linked by this call.
+pub async fn link_remote_reply(
+    pool: &PgPool,
+    child_uri: &str,
+    parent_uri: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let child: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, in_reply_to_id FROM status \
+          WHERE uri = $1 AND local = false AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(child_uri)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((child_id, current_parent)) = child else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    if current_parent.is_some() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let parent: Option<(String, String)> =
+        sqlx::query_as("SELECT id, account_id FROM status WHERE uri = $1 AND deleted_at IS NULL")
+            .bind(parent_uri)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((parent_id, parent_account_id)) = parent else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    if parent_id == child_id {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    sqlx::query("UPDATE status SET in_reply_to_id = $2, in_reply_to_account_id = $3 WHERE id = $1")
+        .bind(&child_id)
+        .bind(&parent_id)
+        .bind(&parent_account_id)
+        .execute(&mut *tx)
+        .await?;
+    refresh_replies_count(&mut tx, &parent_id).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Refreshes a remote note from an edit by its author.
 pub async fn update_remote_content(
     pool: &PgPool,

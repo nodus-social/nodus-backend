@@ -49,9 +49,9 @@ struct Table {
 
 /// What the migrations ship, bucketed as `docs/18-sharding.md` §2.1-§2.3 buckets it.
 ///
-/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 85: the roster's two
+/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 86: the roster's two
 /// drive tables were dropped by `0076_drop_cloud_drive.sql`, and migrations `0062` to
-/// `0072` landed after §2 was written and add fifteen tables, each marked `QUESTION` below.
+/// `0077` landed after §2 was written and add sixteen tables, each marked `QUESTION` below.
 /// This is the discrepancy the test reports rather than hides — see the counts assertion in
 /// `every_shipped_table_has_a_bucket`.
 #[rustfmt::skip]
@@ -108,6 +108,9 @@ const TABLES: &[Table] = &[
     // QUESTION: `0072` postdates the roster. Child of a library; both references prove the
     // same owner, so the row cannot be routed anywhere but the library's shard.
     Table { name: "library_item", bucket: Bucket::ShardAffine, why: "Child of one library; the composite FKs pin it to the author." },
+    // QUESTION: `0077` postdates the roster. The throttle row belongs to the focal status,
+    // so it travels with that status's shard.
+    Table { name: "remote_thread_backfill", bucket: Bucket::ShardAffine, why: "Throttle row for one focal status; travels with that status." },
 
     // §2.2 GLOBAL-REPLICATED (26).
     Table { name: "admin_alert", bucket: Bucket::GlobalReplicated, why: "Instance-wide alert stream; `account_id` is a pointer, not an owner." },
@@ -681,8 +684,8 @@ fn every_shipped_table_has_a_bucket() {
     }
 
     let count = |bucket: Bucket| TABLES.iter().filter(|table| table.bucket == bucket).count();
-    // docs/18-sharding.md §2 says 28 / 26 / 18 = 72. The fifteen rows marked QUESTION above
-    // are migrations 0062-0072 landing after that roster; this is the parse's answer, kept
+    // docs/18-sharding.md §2 says 28 / 26 / 18 = 72. The sixteen rows marked QUESTION above
+    // are migrations 0062-0077 landing after that roster; this is the parse's answer, kept
     // exact so the difference has to be a deliberate edit rather than a quiet drift.
     assert_eq!(
         (
@@ -691,9 +694,9 @@ fn every_shipped_table_has_a_bucket() {
             count(Bucket::GlobalReplicated),
             count(Bucket::CrossShardByDesign),
         ),
-        (85, 36, 30, 19),
+        (86, 37, 30, 19),
         "the doc's roster is 72 (28 affine / 26 global / 18 cross-shard); the parse finds \
-         85 after dropping the two drive tables, and the extra fifteen must be the QUESTION \
+         86 after dropping the two drive tables, and the extra sixteen must be the QUESTION \
          rows above"
     );
 }

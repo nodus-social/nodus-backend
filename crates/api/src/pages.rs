@@ -262,6 +262,12 @@ pub async fn status(
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusPageDto>> {
     let focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
+    // A remote thread fetches its ancestors and replies before the local query below, so
+    // this page shows the conversation the peer published; a failure is logged and the
+    // stored rows are still served.
+    if let Err(error) = crate::backfill::prepare_thread(&state, &focused).await {
+        tracing::warn!(status = %focused.id, message = error.message(), "remote thread backfill failed");
+    }
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let ancestors =
         nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, ANCESTOR_LIMIT)

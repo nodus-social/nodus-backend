@@ -1,0 +1,185 @@
+//! Pure parsing and mapping of Misskey's `notes/*` API payloads.
+//!
+//! Kept separate from the HTTP calls so the note shape, visibility mapping and attachment
+//! conversion are unit-testable without a peer.
+
+use serde_json::Value;
+
+use super::super::parse;
+
+const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+
+/// The origin and note id of a Misskey-shaped note URI (`https://host/notes/<id>`).
+pub(crate) fn note_route(uri: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(uri).ok()?;
+    let segments: Vec<&str> = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() != 2 || segments.first().copied() != Some("notes") {
+        return None;
+    }
+    Some((url.origin().ascii_serialization(), segments[1].to_owned()))
+}
+
+/// The note array a `notes/children` or `notes/conversation` answer carries.
+pub(crate) fn children_notes(answer: &Value) -> Vec<Value> {
+    match answer {
+        Value::Array(notes) => notes.clone(),
+        Value::Object(_) => answer
+            .get("notes")
+            .or_else(|| answer.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The canonical note URI: the API's `uri` when present, else the origin's `/notes/<id>`.
+pub(crate) fn note_uri(note: &Value, origin: &str) -> Option<String> {
+    if let Some(uri) = note.get("uri").and_then(Value::as_str) {
+        if parse::validated_url(uri).is_some() {
+            return Some(uri.to_owned());
+        }
+    }
+    let id = note.get("id").and_then(Value::as_str)?;
+    let candidate = format!("{}/notes/{id}", origin.trim_end_matches('/'));
+    parse::validated_url(&candidate).map(|_| candidate)
+}
+
+/// The actor URI of a Misskey API note's author, when the response names one we can build.
+fn actor_uri(note: &Value, origin: &str) -> Option<String> {
+    let user = note.get("user");
+    if let Some(uri) = user
+        .and_then(|user| user.get("uri"))
+        .and_then(Value::as_str)
+    {
+        if parse::validated_url(uri).is_some() {
+            return Some(uri.to_owned());
+        }
+    }
+    let remote_host = user
+        .and_then(|user| user.get("host"))
+        .and_then(Value::as_str);
+    if remote_host.is_some_and(|host| !host.is_empty()) {
+        return None;
+    }
+    let user_id = user
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| note.get("userId").and_then(Value::as_str))?;
+    let candidate = format!("{}/users/{user_id}", origin.trim_end_matches('/'));
+    parse::validated_url(&candidate).map(|_| candidate)
+}
+
+/// Maps one Misskey API note to the minimal `ActivityPub` note shape the ingest path reads.
+///
+/// This is the fallback when the canonical `ActivityPub` note endpoint failed. It keeps
+/// the text, content warning, author, parent link, public visibility and file attachments;
+/// the canonical fetch is preferred because it also carries custom emoji, tags and polls.
+pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>) -> Option<Value> {
+    if note.get("localOnly").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if note.get("renoteId").is_some_and(|value| !value.is_null()) {
+        return None;
+    }
+    let id = note_uri(note, origin)?;
+    let actor = actor_uri(note, origin)?;
+    let summary = note.get("cw").and_then(Value::as_str).unwrap_or_default();
+    let content = match note.get("content").and_then(Value::as_str) {
+        Some(content) => content.to_owned(),
+        None => {
+            crate::html::escape_text(note.get("text").and_then(Value::as_str).unwrap_or_default())
+        }
+    };
+    let sensitive = note
+        .get("isSensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(!summary.is_empty());
+    let attachments: Vec<Value> = note
+        .get("files")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |files| {
+            files.iter().filter_map(attachment_of).collect()
+        });
+    let (to, cc) = audience(note, &actor);
+    let mut document = serde_json::json!({
+        "id": id,
+        "type": "Note",
+        "attributedTo": actor,
+        "content": content,
+        "published": note.get("createdAt").and_then(Value::as_str),
+        "inReplyTo": parent_uri,
+        "sensitive": sensitive,
+        "summary": summary,
+        "to": to,
+        "cc": cc,
+    });
+    if !attachments.is_empty() {
+        if let Some(map) = document.as_object_mut() {
+            map.insert("attachment".to_owned(), Value::Array(attachments));
+        }
+    }
+    Some(document)
+}
+
+fn audience(note: &Value, actor: &str) -> (Vec<String>, Vec<String>) {
+    match note
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("public")
+    {
+        "public" => (vec![PUBLIC.to_owned()], Vec::new()),
+        "home" => (Vec::new(), vec![PUBLIC.to_owned()]),
+        "followers" => (vec![format!("{actor}/followers")], Vec::new()),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+fn attachment_of(file: &Value) -> Option<Value> {
+    let url = file.get("url").and_then(Value::as_str)?;
+    parse::validated_url(url)?;
+    let mime = file
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .or_else(|| file.get("type").and_then(Value::as_str))
+        .unwrap_or("application/octet-stream");
+    let kind = if mime.starts_with("image/") {
+        "Image"
+    } else if mime.starts_with("video/") {
+        "Video"
+    } else if mime.starts_with("audio/") {
+        "Audio"
+    } else {
+        "Document"
+    };
+    let name = file
+        .get("comment")
+        .and_then(Value::as_str)
+        .or_else(|| file.get("name").and_then(Value::as_str))
+        .unwrap_or_default();
+    let mut attachment = serde_json::json!({
+        "type": kind,
+        "url": url,
+        "mediaType": mime,
+        "name": name,
+    });
+    if let Some(blurhash) = file.get("blurhash").and_then(Value::as_str) {
+        if let Some(map) = attachment.as_object_mut() {
+            map.insert("blurhash".to_owned(), Value::String(blurhash.to_owned()));
+        }
+    }
+    if let Some(properties) = file.get("properties") {
+        if let Some(map) = attachment.as_object_mut() {
+            if let Some(width) = properties.get("width").and_then(Value::as_u64) {
+                map.insert("width".to_owned(), Value::from(width));
+            }
+            if let Some(height) = properties.get("height").and_then(Value::as_u64) {
+                map.insert("height".to_owned(), Value::from(height));
+            }
+        }
+    }
+    Some(attachment)
+}
