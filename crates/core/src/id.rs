@@ -53,6 +53,23 @@ impl Id {
     pub fn timestamp_ms(self) -> u64 {
         self.0.timestamp_ms()
     }
+
+    /// An id placed at `timestamp_ms` (milliseconds since the Unix epoch), with `entropy`
+    /// for the random bits.
+    ///
+    /// For a row whose place in an id-ordered list is the time it *describes* rather than
+    /// the moment it was written: a remote note fetched months late belongs where the
+    /// account published it, not above everything this instance already held. Only the low
+    /// 80 bits of `entropy` are kept, so a caller may pass the 128 bits of [`Id::new`] and
+    /// get its random half. `timestamp_ms` must fit in 48 bits — pass a fresh [`Id::new`]
+    /// instead of a date outside that range.
+    #[must_use]
+    pub fn at(timestamp_ms: u64, entropy: u128) -> Self {
+        Self(Ulid::from_parts(timestamp_ms, entropy))
+    }
+
+    /// The largest `timestamp_ms` [`Id::at`] accepts: the 48 bits a `ULID` timestamp has.
+    pub const MAX_TIMESTAMP_MS: u64 = (1 << 48) - 1;
 }
 
 impl Default for Id {
@@ -126,6 +143,22 @@ mod tests {
         let json = serde_json::to_string(&id).expect("serialise");
         assert_eq!(json, format!("\"{id}\""));
         assert_eq!(serde_json::from_str::<Id>(&json).expect("deserialise"), id);
+    }
+
+    #[test]
+    fn an_id_placed_at_a_time_sorts_there() {
+        let early = Id::at(1_000_000, Id::new().as_u128());
+        let late = Id::at(2_000_000, Id::new().as_u128());
+        assert_eq!(early.timestamp_ms(), 1_000_000);
+        assert!(early < late, "the timestamp orders the id, not the entropy");
+        assert!(
+            late < Id::new(),
+            "a past time sorts below a freshly minted id"
+        );
+        assert_eq!(
+            Id::at(Id::MAX_TIMESTAMP_MS, 0).timestamp_ms(),
+            Id::MAX_TIMESTAMP_MS
+        );
     }
 
     #[test]

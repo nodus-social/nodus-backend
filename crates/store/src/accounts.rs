@@ -55,6 +55,26 @@ pub struct AccountRow {
     pub followers_count: i64,
     pub following_count: i64,
     pub statuses_count: i64,
+    /// What a remote account publishes about itself, when a backfill has read it.
+    ///
+    /// `None` is "the peer never told us", which is not `0`: the counters above hold only
+    /// what this instance has stored, so the DTO prefers these for a remote account and
+    /// falls back to the stored columns when they are absent.
+    pub remote_followers_count: Option<i64>,
+    pub remote_following_count: Option<i64>,
+    pub remote_statuses_count: Option<i64>,
+    /// When the actor document (and its collections, or the Misskey API) was last read,
+    /// and whether that read failed. A failed read is retried sooner than a good one
+    /// expires, so a dead peer does not cost every reload its full fetch budget.
+    pub remote_backfill_at: Option<DateTime<Utc>>,
+    pub remote_backfill_failed: bool,
+    /// When the account's outbox was last walked, and whether that walk failed part-way.
+    /// A failed walk is retried sooner than a successful one expires.
+    pub remote_outbox_at: Option<DateTime<Utc>>,
+    pub remote_outbox_failed: bool,
+    /// The `next` page of the remote outbox, validated to the account's own origin before
+    /// it is stored. `None` means the outbox ended, or was never walked.
+    pub remote_outbox_next: Option<String>,
     pub last_status_at: Option<DateTime<Utc>>,
     pub suspended_at: Option<DateTime<Utc>>,
     pub silenced_at: Option<DateTime<Utc>>,
@@ -71,14 +91,22 @@ pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS user
      a.display_name, a.note, a.avatar_ref, a.header_ref, a.avatar_url, a.header_url, a.fields, a.client_metadata, a.locked, a.bot, a.local, a.uri, \
      a.inbox_url, a.shared_inbox_url, a.public_key_pem, a.private_key_pem, a.discoverable, a.indexable, a.admin, a.staff_role, a.approved, \
      a.lossless_images_default, a.lossless_videos_default, a.lossless_images_allowed, \
-     a.lossless_videos_allowed, a.followers_count, a.following_count, a.statuses_count, a.last_status_at, a.suspended_at, a.silenced_at, a.sensitized_at, a.moved_to, a.also_known_as, \
+     a.lossless_videos_allowed, a.followers_count, a.following_count, a.statuses_count, \
+     a.remote_followers_count, a.remote_following_count, a.remote_statuses_count, \
+     a.remote_backfill_at, a.remote_backfill_failed, a.remote_outbox_at, a.remote_outbox_failed, \
+     a.remote_outbox_next, \
+     a.last_status_at, a.suspended_at, a.silenced_at, a.sensitized_at, a.moved_to, a.also_known_as, \
      a.deleted_at, a.purge_at, a.created_at";
 
 pub(crate) const ACCOUNT_COLUMNS: &str = "id, username::text AS username, domain::text AS domain, \
      display_name, note, avatar_ref, header_ref, avatar_url, header_url, fields, client_metadata, locked, bot, local, uri, \
      inbox_url, shared_inbox_url, public_key_pem, private_key_pem, discoverable, indexable, admin, staff_role, approved, \
      lossless_images_default, lossless_videos_default, lossless_images_allowed, \
-     lossless_videos_allowed, followers_count, following_count, statuses_count, last_status_at, suspended_at, silenced_at, sensitized_at, moved_to, also_known_as, deleted_at, purge_at, created_at";
+     lossless_videos_allowed, followers_count, following_count, statuses_count, \
+     remote_followers_count, remote_following_count, remote_statuses_count, \
+     remote_backfill_at, remote_backfill_failed, remote_outbox_at, remote_outbox_failed, \
+     remote_outbox_next, \
+     last_status_at, suspended_at, silenced_at, sensitized_at, moved_to, also_known_as, deleted_at, purge_at, created_at";
 
 impl crate::Store {
     /// One account by id, local or remote.
@@ -590,6 +618,107 @@ pub async fn update_remote_profile(
         .bind(profile.note)
         .bind(profile.avatar_url)
         .bind(profile.header_url)
+        .fetch_optional(pool)
+        .await
+}
+
+/// What one fetch of a remote profile found, to be stored against the account.
+///
+/// Every member is optional and written with `COALESCE`: a peer that answers without a
+/// number, or a collection that answers `403`, leaves what was stored before rather than
+/// replacing it with `0`. `None` never means "clear this".
+#[derive(Debug, Clone, Default)]
+pub struct RemoteBackfill<'a> {
+    pub followers_count: Option<i64>,
+    pub following_count: Option<i64>,
+    pub statuses_count: Option<i64>,
+    /// The whole row array, already reduced to plain text by the caller.
+    pub fields: Option<&'a Value>,
+    pub display_name: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub avatar_url: Option<&'a str>,
+    pub header_url: Option<&'a str>,
+    pub locked: Option<bool>,
+    pub bot: Option<bool>,
+}
+
+/// Stores a remote profile backfill and stamps `remote_backfill_at`.
+///
+/// `None` means the id names no remote account: a local profile is never written through
+/// this path, the same guard [`update_remote_profile`] keeps.
+pub async fn save_remote_backfill(
+    pool: &PgPool,
+    id: &str,
+    found: &RemoteBackfill<'_>,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET \
+             remote_followers_count = COALESCE($2, remote_followers_count), \
+             remote_following_count = COALESCE($3, remote_following_count), \
+             remote_statuses_count = COALESCE($4, remote_statuses_count), \
+             fields = COALESCE($5, fields), display_name = COALESCE($6, display_name), \
+             note = COALESCE($7, note), avatar_url = COALESCE($8, avatar_url), \
+             header_url = COALESCE($9, header_url), locked = COALESCE($10, locked), \
+             bot = COALESCE($11, bot), remote_backfill_at = now(), \
+             remote_backfill_failed = false, updated_at = now() \
+          WHERE id = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
+        .bind(found.followers_count)
+        .bind(found.following_count)
+        .bind(found.statuses_count)
+        .bind(found.fields)
+        .bind(found.display_name)
+        .bind(found.note)
+        .bind(found.avatar_url)
+        .bind(found.header_url)
+        .bind(found.locked)
+        .bind(found.bot)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Records that a remote profile fetch failed.
+///
+/// The timestamp still moves: it is what keeps a dead peer from being asked again on every
+/// reload, and the flag makes the next attempt wait out the shorter retry window. `None`
+/// means the id names no remote account.
+pub async fn mark_remote_backfill_failed(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET remote_backfill_at = now(), remote_backfill_failed = true, \
+             updated_at = now() \
+          WHERE id = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Records one walk of a remote account's outbox.
+///
+/// `next` is the page a later walk continues from, `None` when the outbox ended. A failed
+/// walk passes the `next` it started from, so the retry resumes at the page that broke
+/// instead of starting the history over. `None` means the id names no remote account.
+pub async fn save_remote_outbox(
+    pool: &PgPool,
+    id: &str,
+    next: Option<&str>,
+    failed: bool,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET remote_outbox_next = $2, remote_outbox_at = now(), \
+             remote_outbox_failed = $3, updated_at = now() \
+          WHERE id = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
+        .bind(next)
+        .bind(failed)
         .fetch_optional(pool)
         .await
 }

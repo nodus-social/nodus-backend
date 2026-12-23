@@ -13,9 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use nodus_server_core::PageParams;
+use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::hydrate::{BatchOutcome, ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
-use nodus_server_store::statuses::{ProfileFilters, ReactionCount, StatusRow};
+use nodus_server_store::statuses::{ProfileFilters, ReactionCount, StatusPage, StatusRow};
 
 use crate::accounts::RelationshipDto;
 use crate::auth::MaybeAuth;
@@ -154,6 +155,9 @@ pub async fn profile(
             if account.deleted_at.is_some() {
                 return Err(ApiError::not_found("Record not found"));
             }
+            // The remote account is filled in before its rows are read, so the page and the
+            // counters beside it are the same account at the same moment.
+            let account = crate::backfill::prepare_profile(&state, account, params).await?;
             let page = nodus_server_store::statuses::profile_page(
                 state.store().pool(),
                 id,
@@ -162,9 +166,22 @@ pub async fn profile(
                 viewer,
             )
             .await?;
-            (account, page)
+            finish_profile_page(&state, account, page, params, filters, viewer).await?
         }
         ProfileTarget::Handle { username, domain } => {
+            // A local handle needs no remote refresh: the snapshot below is the whole read.
+            // For a remote handle the refresh has to happen before the snapshot is taken, so
+            // the rows a walk stores land in the page. An unknown handle is not an error
+            // here: the read below reports it, with the one message this endpoint has always
+            // used for it.
+            if domain.is_some() {
+                if let Some(account) =
+                    nodus_server_store::accounts::by_handle(state.store().pool(), username, domain)
+                        .await?
+                {
+                    let _ = crate::backfill::prepare_profile(&state, account, params).await?;
+                }
+            }
             let (account, page) = nodus_server_store::statuses::profile_page_by_handle(
                 state.store().pool(),
                 username,
@@ -180,7 +197,7 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 ))
             })?;
-            (account, page)
+            finish_profile_page(&state, account, page, params, filters, viewer).await?
         }
     };
     let id = account.id.clone();
@@ -205,6 +222,38 @@ pub async fn profile(
         relationship,
         page: PageCursors { next, prev },
     }))
+}
+
+/// Finishes a profile page read: walks one more remote outbox page when a `max_id` cursor
+/// reaches below the rows this instance holds, then adds the remote's own cursor when the
+/// page has none.
+///
+/// `page` is the read the caller already made, so the ordinary page keeps the handle path's
+/// single snapshot and only a cursor past the stored history costs another read. The rows
+/// the walk stores are dated to when they were published, so they sort below the cursor.
+async fn finish_profile_page(
+    state: &AppState,
+    account: AccountRow,
+    page: StatusPage,
+    params: PageParams,
+    filters: ProfileFilters,
+    viewer: Option<&str>,
+) -> ApiResult<(AccountRow, StatusPage)> {
+    let mut account = account;
+    let mut page = page;
+    if crate::backfill::remote_page_needed(&account, params, &page) {
+        account = crate::backfill::walk_more(state, account, params).await?;
+        page = nodus_server_store::statuses::profile_page(
+            state.store().pool(),
+            &account.id,
+            params,
+            filters,
+            viewer,
+        )
+        .await?;
+    }
+    let page = crate::backfill::finish_page(state, &account, params, page).await?;
+    Ok((account, page))
 }
 
 pub async fn status(

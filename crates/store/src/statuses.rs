@@ -1441,6 +1441,31 @@ pub async fn reblog_status(
     account_id: &str,
     original_id: &str,
 ) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
+    insert_reblog(pool, account_id, original_id, true, None).await
+}
+
+/// The same row for a boost that happened on another instance.
+///
+/// A remote account's boost belongs in no local-only timeline and in no local counter, so
+/// the row is marked `local = false`. It is idempotent for the same reason the local one
+/// is: an active boost of the same status by the same actor is the boost. `id` is the
+/// backfill's id for the boost, dated to when it was announced; `None` mints one now.
+pub async fn reblog_remote_status(
+    pool: &PgPool,
+    account_id: &str,
+    original_id: &str,
+    id: Option<&str>,
+) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
+    insert_reblog(pool, account_id, original_id, false, id).await
+}
+
+async fn insert_reblog(
+    pool: &PgPool,
+    account_id: &str,
+    original_id: &str,
+    local: bool,
+    id: Option<&str>,
+) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let visibility: Option<String> = sqlx::query_scalar(
         "SELECT visibility FROM status WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -1468,25 +1493,44 @@ pub async fn reblog_status(
         tx.commit().await?;
         return Ok(Some((existing, false)));
     }
-    let id = nodus_server_core::Id::new().to_string();
+    let minted = nodus_server_core::Id::new().to_string();
+    let id = id.unwrap_or(&minted);
+    // A row's id and created_at are the same instant: a boost fetched from an outbox is
+    // dated to when it was announced, not when its page happened to be read.
+    let created_at = id
+        .parse::<nodus_server_core::Id>()
+        .ok()
+        .and_then(|parsed| i64::try_from(parsed.timestamp_ms()).ok())
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
     let sql = format!(
         "INSERT INTO status (id, account_id, content, content_html, content_format, \
-                             visibility, reblog_of_id, local) \
-         VALUES ($1, $2, '', '', 'html', $3, $4, true) \
+                             visibility, reblog_of_id, local, created_at) \
+         VALUES ($1, $2, '', '', 'html', $3, $4, $5, $6) \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     let row = sqlx::query_as::<_, StatusRow>(&sql)
-        .bind(&id)
+        .bind(id)
         .bind(account_id)
         .bind(&visibility)
         .bind(original_id)
+        .bind(local)
+        .bind(created_at)
         .fetch_one(&mut *tx)
         .await?;
     refresh_reblogs_count(&mut tx, original_id).await?;
-    fan_out_home(&mut tx, account_id, &id, &visibility).await?;
+    // A boost that happened on another instance is not news to this instance's timelines:
+    // it is older than the moment the outbox was read, so fanning it out would insert a
+    // historical post into every local follower's home timeline — and a profile load is no
+    // place to write to a big account's whole follower set anyway.
+    if local {
+        fan_out_home(&mut tx, account_id, id, &visibility).await?;
+    }
     tx.commit().await?;
-    let home = home_recipients(pool, &id).await;
-    crate::live::status_created(account_id, &id, &visibility, &[], &home);
+    if local {
+        let home = home_recipients(pool, id).await;
+        crate::live::status_created(account_id, id, &visibility, &[], &home);
+    }
     Ok(Some((row, true)))
 }
 

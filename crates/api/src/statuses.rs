@@ -774,8 +774,20 @@ pub async fn account_statuses(
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     let params = query.params()?;
-    let page =
-        nodus_server_store::statuses::account_page(state.store().pool(), &id, params).await?;
+    // A remote account's profile and posts are fetched on the load that needs them: the
+    // first page walks the outbox when that walk is due, and the stored rows are read back
+    // below, so the list and the counters above it answer from the same rows.
+    let mut account = crate::backfill::prepare_profile(&state, account, params).await?;
+    let pool = state.store().pool();
+    let mut page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
+    if crate::backfill::remote_page_needed(&account, params, &page) {
+        // `max_id` reaches below the rows this instance holds: walk one more outbox page
+        // and read again. The rows it stores are dated to when they were published, so
+        // they sort below the cursor the client sent.
+        account = crate::backfill::walk_more(&state, account, params).await?;
+        page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
+    }
+    let page = crate::backfill::finish_page(&state, &account, params, page).await?;
     // One snapshot for the whole page. Looping `dto` here read the author, media,
     // decorations and viewer flags of every row separately: ~12 statements per status,
     // 245 for a 20-status page, all queueing for a pool connection.

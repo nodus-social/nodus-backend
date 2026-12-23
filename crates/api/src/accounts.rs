@@ -382,6 +382,10 @@ pub async fn show(
     if account.deleted_at.is_some() {
         return Err(ApiError::not_found("Record not found"));
     }
+    // A remote account's profile is filled in from its own actor document before it is
+    // answered, so the page never shows the local columns as if they were the account's
+    // totals. A local account is returned untouched.
+    let account = crate::backfill::refresh_metadata(&state, account).await?;
     let pictures = state
         .store()
         .batch()

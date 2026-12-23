@@ -1,0 +1,276 @@
+//! Storing what one outbox page published.
+//!
+//! Every row goes through the path an inbound activity uses: `ingest_note_with_id` for a
+//! note, `reblog_remote_status` for a boost. One bad item is skipped and logged; it never
+//! fails the page it came on.
+
+use chrono::Utc;
+use serde_json::Value;
+
+use nodus_server_core::Id;
+use nodus_server_store::accounts::AccountRow;
+use nodus_server_store::statuses::{self, StatusRow};
+
+use super::page::{page_items, OutboxItem};
+use crate::backfill::{fetchable_url, get_json, Budget};
+use crate::error::ApiResult;
+use crate::remote::Signer;
+use crate::state::AppState;
+
+/// How deep a reply chain is followed into the local store.
+const REPLY_DEPTH_MAX: usize = 3;
+/// How many parent objects one request may fetch to keep a thread readable.
+const REPLY_FETCHES_MAX: usize = 5;
+/// How many boosted notes one request may fetch: an outbox page of boosts by strangers
+/// would otherwise be a page of outbound requests.
+const BOOST_FETCHES_MAX: usize = 5;
+/// How far ahead of this instance's clock a peer's publication time may be before a fresh
+/// id is minted instead. Minutes of skew are normal; a date far in the future would pin a
+/// post to the top of the account's profile for good.
+const FUTURE_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// How many object fetches one walk has spent, so a page of boosts cannot become a crawl.
+#[derive(Debug, Default)]
+pub(super) struct Fetches {
+    boosts: usize,
+    replies: usize,
+}
+
+/// Stores every item of one page, ignoring the items that fail, and counts what was new.
+///
+/// Every row keeps an id dated to when it was published, so the page can be stored in any
+/// order and still leave the local profile ordered by the account's own chronology.
+pub(super) async fn ingest_page(
+    state: &AppState,
+    account: &AccountRow,
+    document: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<usize> {
+    let mut stored = 0usize;
+    for item in page_items(document) {
+        if budget.left().is_none() {
+            break;
+        }
+        let row = match &item {
+            OutboxItem::Note(note) => {
+                store_note(state, account, note, signer, budget, fetches).await?
+            }
+            OutboxItem::Boost { target, published } => {
+                store_boost(
+                    state,
+                    account,
+                    target,
+                    published.as_deref(),
+                    signer,
+                    budget,
+                    fetches,
+                )
+                .await?
+            }
+        };
+        if row.is_some() {
+            stored += 1;
+        }
+    }
+    Ok(stored)
+}
+
+/// Stores one note from the outbox, after making sure the chain it replies into is here.
+///
+/// `None` when the note is already stored, or when the peer's object is not one this
+/// instance accepts: one bad item must not fail the page it came on.
+async fn store_note(
+    state: &AppState,
+    account: &AccountRow,
+    note: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<Option<StatusRow>> {
+    let Some(uri) = note.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let pool = state.store().pool();
+    if statuses::by_uri(pool, uri).await?.is_some() {
+        return Ok(None);
+    }
+    ensure_replies(state, note, signer, budget, fetches).await;
+    if let Err(error) = ingest_published(state, account, note).await {
+        tracing::debug!(note = %uri, message = error.message(), "skipped an outbox note");
+        return Ok(None);
+    }
+    Ok(statuses::by_uri(pool, uri).await?)
+}
+
+/// Stores one note object under an id dated to when it was published.
+async fn ingest_published(state: &AppState, author: &AccountRow, note: &Value) -> ApiResult<()> {
+    let id = published_id(note.get("published").and_then(Value::as_str));
+    crate::activitypub::ingest_note_with_id(state, author, note, id.as_deref()).await
+}
+
+/// The id a backfilled row is stored under: the time it was published.
+///
+/// A profile page orders by id, and an id is otherwise minted when the row is written — so
+/// a note fetched months late would sort above every note already here, and the `max_id` a
+/// client sends back for "load older" would name the wrong boundary once the older page
+/// was stored. Putting the publication time in the id (`ULID` timestamp plus fresh random
+/// bits) makes the ordering the account's chronology, which is also what lets the page read
+/// be repeated after an older outbox page is stored. `None` — a document with no usable
+/// time, or one dated in the far future — falls back to a freshly minted id.
+pub(crate) fn published_id(published: Option<&str>) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(published?).ok()?;
+    let millis = u64::try_from(at.timestamp_millis()).ok()?;
+    if millis > Id::MAX_TIMESTAMP_MS || millis > future_limit_ms() {
+        return None;
+    }
+    Some(Id::at(millis, Id::new().as_u128()).to_string())
+}
+
+/// The newest publication time whose id this instance will accept.
+fn future_limit_ms() -> u64 {
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+    now.saturating_add(u64::try_from(FUTURE_SKEW_MS).unwrap_or(0))
+}
+
+/// Stores one boost: fetches the announced note when it is not here yet, then wraps it.
+///
+/// `None` when the target cannot be stored — a blocked domain, an author whose actor
+/// document does not answer — and when the boost is already stored.
+async fn store_boost(
+    state: &AppState,
+    account: &AccountRow,
+    target: &str,
+    published: Option<&str>,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<Option<StatusRow>> {
+    let pool = state.store().pool();
+    let original = match statuses::by_uri(pool, target).await? {
+        Some(row) => Some(row),
+        None => fetch_boosted(state, target, signer, budget, fetches).await?,
+    };
+    let Some(original) = original else {
+        return Ok(None);
+    };
+    let id = published_id(published);
+    let Some((row, created)) =
+        statuses::reblog_remote_status(pool, &account.id, &original.id, id.as_deref()).await?
+    else {
+        return Ok(None);
+    };
+    Ok(created.then_some(row))
+}
+
+/// Fetches a boosted note and its author, and stores the note.
+async fn fetch_boosted(
+    state: &AppState,
+    target: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<Option<StatusRow>> {
+    if fetches.boosts >= BOOST_FETCHES_MAX {
+        return Ok(None);
+    }
+    let Some(url) = fetchable_url(target) else {
+        return Ok(None);
+    };
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return Ok(None);
+    };
+    fetches.boosts += 1;
+    let Some(document) = get_json(&url, &host, signer, budget).await else {
+        return Ok(None);
+    };
+    let Some(author_uri) = attributed_to(&document) else {
+        return Ok(None);
+    };
+    let author = match crate::activitypub::ensure_remote_actor(state, author_uri).await {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::debug!(
+                target,
+                message = error.message(),
+                "skipped a boost whose author could not be resolved"
+            );
+            return Ok(None);
+        }
+    };
+    ensure_replies(state, &document, signer, budget, fetches).await;
+    if let Err(error) = ingest_published(state, &author, &document).await {
+        tracing::debug!(target, message = error.message(), "skipped a boosted note");
+        return Ok(None);
+    }
+    Ok(statuses::by_uri(state.store().pool(), target).await?)
+}
+
+/// Fetches the parents a note replies to, so the thread is not broken.
+///
+/// `ingest_note` links a reply to a parent it already holds, and a parent fetched later
+/// would leave the reply in the wrong place forever. Depth and the number of fetches are
+/// both capped, and every failure is ignored: a missing parent makes the post a root here,
+/// which is still the post.
+async fn ensure_replies(
+    state: &AppState,
+    note: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) {
+    let mut chain = Vec::new();
+    let mut parent = note
+        .get("inReplyTo")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    while let Some(uri) = parent.take() {
+        if chain.len() >= REPLY_DEPTH_MAX || fetches.replies >= REPLY_FETCHES_MAX {
+            break;
+        }
+        let Some(url) = fetchable_url(&uri) else {
+            break;
+        };
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            break;
+        };
+        if statuses::by_uri(state.store().pool(), &uri)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            break;
+        }
+        fetches.replies += 1;
+        let Some(document) = get_json(&url, &host, signer, budget).await else {
+            break;
+        };
+        let Some(author_uri) = attributed_to(&document) else {
+            break;
+        };
+        let Ok(author) = crate::activitypub::ensure_remote_actor(state, author_uri).await else {
+            break;
+        };
+        parent = document
+            .get("inReplyTo")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        chain.push((document, author));
+    }
+    // Outermost parent first, so every reply finds the one it answers.
+    for (document, author) in chain.iter().rev() {
+        if let Err(error) = ingest_published(state, author, document).await {
+            tracing::debug!(message = error.message(), "skipped a reply parent");
+        }
+    }
+}
+
+/// The actor a fetched note is attributed to, when it names one.
+fn attributed_to(document: &Value) -> Option<&str> {
+    match document.get("attributedTo")? {
+        Value::String(uri) => Some(uri.as_str()),
+        object => object.get("id").and_then(Value::as_str),
+    }
+}

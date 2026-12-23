@@ -26,6 +26,9 @@ a remote status must be addressable by the id its origin gave it. Local statuses
 account(id, username, domain NULL, display_name, note, avatar_ref, header_ref,
         fields jsonb, locked, bot, created_at, suspended_at, silenced_at,
         last_status_at, followers_count, following_count, statuses_count,
+        remote_followers_count NULL, remote_following_count NULL,
+        remote_statuses_count NULL, remote_backfill_at NULL, remote_backfill_failed,
+        remote_outbox_at NULL, remote_outbox_failed, remote_outbox_next NULL,
         private_key_ref, public_key_pem, inbox_url, shared_inbox_url, uri)
 follow(id, account_id, target_account_id, uri, created_at, reblogs, notify)
 status(id, account_id, uri NULL, content, content_html, spoiler_text, visibility,
@@ -50,6 +53,13 @@ job(id, kind, priority, payload jsonb, subject_id, attempts, earliest_at,
 `timeline_entry.kind` is `home` or `list`; `public` and `tag` timelines are queries
 over `status` (they are global and cannot be materialised per user), with the
 `(visibility, created_at DESC)` index doing the work.
+
+The `remote_*` columns on `account` are the lazy backfill of a remote profile: the
+counts the peer publishes, when its actor document and its outbox were last read, and
+where the outbox walk stopped. NULL means the peer has not told us, which is not `0` —
+the DTO prefers a `remote_*` count for a remote account and falls back to the stored
+column when it is absent. A row a profile load backfilled carries an id dated to when it
+was published, so a paged profile stays in the account's chronological order.
 
 ## Fan-out: the big-account problem
 

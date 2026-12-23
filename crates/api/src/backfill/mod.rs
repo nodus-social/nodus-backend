@@ -1,0 +1,351 @@
+//! Filling in a remote account's profile and posts the first time somebody opens it.
+//!
+//! A remote account row is created by the first activity that mentions it, and an activity
+//! carries a note, not a follower count or a timeline. Without this module the profile page
+//! of such an account answered with the local columns alone — `0` followers, `0` posts, no
+//! fields — which a reader cannot tell from an account that really is empty.
+//!
+//! A profile load therefore asks the peer itself, at most once per [`PROFILE_TTL`] for the
+//! profile and once per [`OUTBOX_TTL`] for the posts. Every outbound request goes through
+//! [`crate::remote`], which resolves the host, refuses a private address and pins the
+//! connection to the address it checked; the writes go through the store, so the same
+//! account read twice is never stored twice.
+
+mod actor;
+mod misskey;
+mod outbox;
+#[cfg(test)]
+mod tests;
+
+use std::time::Duration as StdDuration;
+
+use axum::http::StatusCode;
+use chrono::{Duration, Utc};
+use nodus_server_core::{PageParams, PageSize};
+use nodus_server_store::accounts::{self, AccountRow};
+use nodus_server_store::statuses::StatusPage;
+
+use crate::error::{ApiError, ApiResult};
+use crate::remote::{self, Signer};
+use crate::state::AppState;
+
+/// How long a fetched remote profile is trusted before the next load asks the peer again.
+const PROFILE_TTL: Duration = Duration::minutes(15);
+/// The same window for the outbox walk: at most one walk per profile per quarter hour.
+const OUTBOX_TTL: Duration = Duration::minutes(15);
+/// How long a failed fetch is left alone before the next attempt.
+///
+/// Long enough that a peer which is down does not cost every profile load its full budget,
+/// short enough that a reader who reloads a minute later gets a fresh try.
+const RETRY_AFTER_FAILURE: Duration = Duration::minutes(1);
+/// The most time one request may spend talking to the remote before it serves what it has.
+const REQUEST_BUDGET: StdDuration = StdDuration::from_secs(8);
+/// The `Accept` both `ActivityPub` documents and their collections are read with.
+const DOCUMENT_ACCEPT: &str = "application/activity+json, application/ld+json";
+
+/// Refreshes a remote account's profile when the stored copy is missing or stale.
+///
+/// A local account is returned untouched: its own columns are the source of truth. A peer
+/// that does not answer leaves the row's profile as it was — a profile with an old follower
+/// count is still a profile — and records the failure, so the next load waits out the retry
+/// window instead of asking the same dead peer again.
+pub(crate) async fn refresh_metadata(
+    state: &AppState,
+    account: AccountRow,
+) -> ApiResult<AccountRow> {
+    if account.domain.is_none() || !profile_due(&account) {
+        return Ok(account);
+    }
+    let signer = signer(state).await;
+    let budget = Budget::start(REQUEST_BUDGET);
+    let failure = match actor::fetch_and_store(state, &account, signer.as_ref(), &budget).await {
+        Ok(Some(row)) => return Ok(row),
+        Ok(None) => "the peer did not answer with an actor document".to_owned(),
+        Err(error) => error.message().to_owned(),
+    };
+    tracing::warn!(
+        account = %account.id,
+        domain = ?account.domain,
+        reason = %failure,
+        "remote profile backfill failed"
+    );
+    // The attempt is recorded even though it failed: the flag makes the next load wait out
+    // the retry window instead of spending the request budget on the same dead peer again.
+    if let Err(error) =
+        accounts::mark_remote_backfill_failed(state.store().pool(), &account.id).await
+    {
+        tracing::warn!(account = %account.id, %error, "could not record a backfill failure");
+    }
+    Ok(account)
+}
+
+/// The remote work one profile page needs before it reads local rows.
+///
+/// `params` decides how much: a page with a cursor is walking history this instance
+/// already holds, so only the profile is refreshed; a first page also walks the outbox
+/// when that walk is due.
+pub(crate) async fn prepare_profile(
+    state: &AppState,
+    account: AccountRow,
+    params: PageParams,
+) -> ApiResult<AccountRow> {
+    let account = refresh_metadata(state, account).await?;
+    if account.domain.is_none() || !is_first_page(&params) || !outbox_due(&account) {
+        return Ok(account);
+    }
+    let want = PageSize::default_max(params.limit).get();
+    outbox::refresh(state, account, want).await
+}
+
+/// Whether an empty page is the moment to walk another remote outbox page.
+///
+/// A `max_id` page that comes back empty is how a client asks for history below the oldest
+/// row this instance holds. When the account's outbox still has a next page, that page is
+/// walked and the read is repeated: the rows it stores carry ids dated to when they were
+/// published, so they sort below the cursor and the repeated read finds them.
+pub(crate) fn remote_page_needed(
+    account: &AccountRow,
+    params: PageParams,
+    page: &StatusPage,
+) -> bool {
+    account.domain.is_some()
+        && page.items.is_empty()
+        && params.max_id.is_some()
+        && account.remote_outbox_next.is_some()
+}
+
+/// Walks one more outbox page and returns the account row with the walk's position.
+pub(crate) async fn walk_more(
+    state: &AppState,
+    account: AccountRow,
+    params: PageParams,
+) -> ApiResult<AccountRow> {
+    let want = PageSize::default_max(params.limit).get();
+    outbox::walk(state, &account, want).await
+}
+
+/// Finishes a profile page: adds the remote cursor when the local page has none, and
+/// refuses an empty first page for an account whose posts could not be fetched.
+///
+/// A page with rows is the answer. A cursor is added when the remote outbox has more pages
+/// than this instance has fetched, so a client offers "load older" — the oldest id on the
+/// page is the boundary, which is the id-dated history the outbox walk keeps in order. An
+/// empty first page of an account that reports posts it does not have here is an error,
+/// never `[]`. Anything else is the empty page the store returned.
+pub(crate) async fn finish_page(
+    state: &AppState,
+    account: &AccountRow,
+    params: PageParams,
+    page: StatusPage,
+) -> ApiResult<StatusPage> {
+    if account.domain.is_none() {
+        return Ok(page);
+    }
+    if !page.items.is_empty() {
+        let next_max_id = page.next_max_id.or_else(|| {
+            let oldest = page.items.last().map(|row| row.id.clone());
+            account
+                .remote_outbox_next
+                .is_some()
+                .then_some(oldest)
+                .flatten()
+        });
+        return Ok(StatusPage {
+            items: page.items,
+            next_max_id,
+        });
+    }
+    if is_first_page(&params) && !hidden_by_moderation(state, account).await {
+        missing_posts_error(account)?;
+    }
+    Ok(page)
+}
+
+/// Whether moderation hides everything this account would show.
+///
+/// A failed profile backfill is not an error for an account moderation has taken down:
+/// the empty page is the answer there, not a `502` inviting a retry.
+async fn hidden_by_moderation(state: &AppState, account: &AccountRow) -> bool {
+    if account.suspended_at.is_some() || account.deleted_at.is_some() {
+        return true;
+    }
+    let pool = state.store().pool();
+    if let Some(domain) = account.domain.as_deref() {
+        if nodus_server_store::pauses::in_force(pool, domain)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    matches!(
+        nodus_server_store::remote_moderation::action_for_account(pool, &account.id)
+            .await
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some(nodus_server_store::remote_moderation::SUSPEND)
+    )
+}
+
+/// Refuses to answer `[]` for a remote account that says it has posts, when the walk that
+/// would have fetched them did not get them.
+///
+/// An empty array is the one answer a reader cannot tell from "this account posted
+/// nothing", so the gap is reported instead. Two ways the walk leaves one: it failed, or it
+/// spent its page budget without reaching a post and still has pages left. Stored rows are
+/// served whenever there are any — a profile with history is not broken by a failed
+/// refresh — and an outbox that really ended with nothing in it stays an empty page.
+fn missing_posts_error(account: &AccountRow) -> ApiResult<()> {
+    let reported = account.remote_statuses_count.unwrap_or(0);
+    if reported == 0 || account.statuses_count > 0 {
+        return Ok(());
+    }
+    if !account.remote_outbox_failed && account.remote_outbox_next.is_none() {
+        return Ok(());
+    }
+    tracing::warn!(
+        account = %account.id,
+        reported,
+        failed = account.remote_outbox_failed,
+        "remote outbox backfill did not reach a post"
+    );
+    Err(ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        format!(
+            "That account's instance did not answer, so its {reported} posts could not be \
+             loaded. Try again in a minute."
+        ),
+    ))
+}
+
+/// Whether the stored profile is due to be read again.
+fn profile_due(account: &AccountRow) -> bool {
+    due(
+        account.remote_backfill_at,
+        account.remote_backfill_failed,
+        PROFILE_TTL,
+    )
+}
+
+/// Whether the outbox walk is due: never walked, stale, or a failure old enough to retry.
+fn outbox_due(account: &AccountRow) -> bool {
+    due(
+        account.remote_outbox_at,
+        account.remote_outbox_failed,
+        OUTBOX_TTL,
+    )
+}
+
+/// Whether one of the two remote reads is due, given when it last ran and how it went.
+///
+/// One rule for both: a peer that answered is asked again after `ttl`, a peer that did not
+/// after [`RETRY_AFTER_FAILURE`].
+fn due(at: Option<chrono::DateTime<Utc>>, failed: bool, ttl: Duration) -> bool {
+    let Some(at) = at else {
+        return true;
+    };
+    let age = Utc::now() - at;
+    if failed {
+        age >= RETRY_AFTER_FAILURE
+    } else {
+        age >= ttl
+    }
+}
+
+/// Whether the request names no cursor, so it is the first page of the profile.
+fn is_first_page(params: &PageParams) -> bool {
+    params.max_id.is_none() && params.since_id.is_none() && params.min_id.is_none()
+}
+
+/// One of our own actors to sign outbound reads with, when this instance has a key.
+///
+/// A peer in authorised-fetch mode refuses an unsigned read, so this is the same lookup
+/// search resolution makes rather than a second rule about who signs.
+async fn signer(state: &AppState) -> Option<Signer> {
+    accounts::local_signer(state.store().pool())
+        .await
+        .ok()
+        .flatten()
+        .map(|(username, uri, key)| Signer::new(state.instance(), &username, uri.as_deref(), &key))
+}
+
+/// The wall-clock budget one request may spend talking to a peer.
+///
+/// A profile page is a page, not a download: eight seconds is already longer than a reader
+/// waits, so the work stops there and keeps what it stored. Every fetch is raced against
+/// what is left instead of getting the full budget again, so four slow replies cannot add
+/// up to half a minute.
+struct Budget {
+    deadline: tokio::time::Instant,
+}
+
+impl Budget {
+    fn start(limit: StdDuration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + limit,
+        }
+    }
+
+    /// What is left of the budget, or `None` once it is spent.
+    fn left(&self) -> Option<StdDuration> {
+        self.deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// A document the backfill may fetch: a URL on the account's own origin, without
+/// credentials in it.
+///
+/// The scheme and the host are not decided here — [`crate::remote::get`] resolves the host,
+/// refuses a private address and pins the connection to the address it checked, which is
+/// the same guard every other outbound read uses.
+fn same_origin_url(raw: &str, actor_uri: &str) -> Option<url::Url> {
+    let parsed = fetchable_url(raw)?;
+    crate::activitypub::same_origin(parsed.as_str(), actor_uri).then_some(parsed)
+}
+
+/// A URL a document named, ready to parse, or `None` when it is not one we would fetch.
+///
+/// Credentials in the URL are refused: no `ActivityPub` document needs them, and the
+/// outbound client would send them to the peer.
+fn fetchable_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let credentials = !parsed.username().is_empty() || parsed.password().is_some();
+    (!credentials).then_some(parsed)
+}
+
+/// Whether a link inside a document may be stored for a client to open.
+///
+/// Used for pictures and profile links, which this server stores and a browser fetches:
+/// the transport has to be one this instance speaks to that host, and the URL may not
+/// carry credentials.
+fn link_allowed(raw: &str) -> bool {
+    fetchable_url(raw).is_some() && crate::remote::acceptable_url(raw)
+}
+
+/// Reads one JSON document through the outbound guard, inside what is left of `budget`.
+///
+/// `None` for every failure — an expired budget, a refused host, a peer that answered
+/// `403` — because a profile backfill treats all of them as "this peer did not tell us".
+async fn get_json(
+    url: &url::Url,
+    host: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> Option<serde_json::Value> {
+    within(budget, remote::get(url, host, DOCUMENT_ACCEPT, signer)).await
+}
+
+/// Runs one fetch inside what is left of the budget.
+///
+/// `None` when the budget is spent or the fetch did not finish in time, which the callers
+/// treat exactly like a peer that did not answer.
+async fn within<T>(
+    budget: &Budget,
+    fetch: impl std::future::Future<Output = ApiResult<T>>,
+) -> Option<T> {
+    let left = budget.left()?;
+    tokio::time::timeout(left, fetch).await.ok()?.ok()
+}

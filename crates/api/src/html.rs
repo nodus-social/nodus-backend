@@ -64,6 +64,26 @@ pub(crate) fn escape_text(text: &str) -> String {
     out
 }
 
+/// A sanitised fragment reduced to the text a reader sees.
+///
+/// Used for a remote profile's property rows: a peer sends them as HTML (Mastodon wraps a
+/// link in `<a>`), while a profile field is plain text on every other surface here. The
+/// allowlist runs first so a `<script>` body is dropped rather than left as text.
+pub(crate) fn plain_text(raw: &str) -> String {
+    let clean = sanitize_html(raw);
+    let mut out = String::with_capacity(clean.len());
+    let mut in_tag = false;
+    for ch in clean.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_text(out.trim())
+}
+
 /// Undoes the entity escapes [`escape_text`] and the sanitizer introduce in stored plain
 /// text. `&amp;` is replaced last so an escaped entity such as `&amp;lt;` decodes once to
 /// `&lt;`, not all the way to `<`.
@@ -144,6 +164,19 @@ mod tests {
         assert_eq!(
             escape_text(r#"<script>alert("1")</script> & 'bob'"#),
             "&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt; &amp; &#39;bob&#39;"
+        );
+    }
+
+    #[test]
+    fn plain_text_drops_markup_and_scripts_but_keeps_entities() {
+        assert_eq!(
+            plain_text(r#"<p>Blog &amp; <a href="https://example.test">site</a></p>"#),
+            "Blog & site"
+        );
+        assert_eq!(
+            plain_text("<script>alert(1)</script>pixiv"),
+            "pixiv",
+            "a script body is dropped, not left as text"
         );
     }
 

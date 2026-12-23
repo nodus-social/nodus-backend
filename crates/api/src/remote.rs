@@ -57,18 +57,24 @@ impl Signer {
     }
 }
 
-fn federation_sign(
+/// Signs an outgoing request with our own key, over the body it carries.
+///
+/// A read signs an empty body and still sends the digest header the format requires. The
+/// Misskey `users/show` call is the one outbound write, and it signs the JSON it posts, so
+/// a peer that checks the digest sees the body it actually received.
+pub(crate) fn sign_request(
     signer: &Signer,
     method: &str,
     path: &str,
     host: &str,
+    body: &[u8],
 ) -> Option<nodus_server_federation::SignedHeaders> {
     nodus_server_federation::sign(
         method,
         path,
         host,
         chrono::Utc::now(),
-        b"",
+        body,
         &signer.key_id,
         &signer.private_key_pem,
     )
@@ -249,7 +255,7 @@ fn scheme_allowed_with(scheme: &str, host: &str, insecure: &[String]) -> bool {
 /// publishes `http` ones. Such a link is acceptable only when its own host is named in
 /// `NODUS_ALLOW_INSECURE_PEERS` — a document cannot smuggle in a plain-http link to some
 /// other host.
-fn acceptable_url(url: &str) -> bool {
+pub(crate) fn acceptable_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|parsed| {
         scheme_allowed(
             parsed.scheme(),
@@ -280,7 +286,7 @@ fn warn_insecure_peer(host: &str) {
 }
 
 /// The client for an outbound URL, with the default budget.
-async fn client_for(url: &url::Url) -> ApiResult<reqwest::Client> {
+pub(crate) async fn client_for(url: &url::Url) -> ApiResult<reqwest::Client> {
     client_for_with(url, TIMEOUT).await
 }
 
@@ -488,7 +494,12 @@ async fn actor_document(url: &str, expected: &str, signer: Option<&Signer>) -> A
     .await
 }
 
-async fn get(
+/// One signed `GET` through the guard, as JSON.
+///
+/// `host` is the host the URL must belong to; it is what the signature covers and what a
+/// failure is logged against. Also read by the remote-profile backfill, which fetches an
+/// actor's collections and outbox through the same guard rather than a second client.
+pub(crate) async fn get(
     url: &url::Url,
     host: &str,
     accept: &str,
@@ -503,7 +514,7 @@ async fn get(
             || url.path().to_owned(),
             |query| format!("{}?{query}", url.path()),
         );
-        if let Some(headers) = federation_sign(signer, "GET", &path, host) {
+        if let Some(headers) = sign_request(signer, "GET", &path, host, b"") {
             for (name, value) in headers.pairs() {
                 request = request.header(name, value);
             }

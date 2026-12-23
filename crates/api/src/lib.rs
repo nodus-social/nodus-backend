@@ -16,6 +16,7 @@ pub mod apps;
 pub mod assets;
 pub mod auth;
 pub mod authorized_fetch;
+mod backfill;
 pub mod body;
 pub mod client_metadata;
 pub mod collections;

@@ -230,6 +230,20 @@ pub(crate) fn profile_picture_url(
     instance.url(&format!("/media/{reference}"))
 }
 
+/// The number a profile page shows for one of the account's counters.
+///
+/// A remote account's stored column counts only what this instance happens to hold: the
+/// posts delivered to us, the follows that pointed at us. A profile page means the
+/// account's own totals, which a backfill reads off the peer into `remote_*`. `None` there
+/// is "the peer never told us" — the stored column is then the best answer there is, and
+/// a local account never reads the remote columns at all.
+fn profile_count(remote: Option<i64>, stored: i64, is_remote: bool) -> i64 {
+    if !is_remote {
+        return stored;
+    }
+    remote.unwrap_or(stored)
+}
+
 /// The still twin of an animated profile URL.
 ///
 /// Mastodon's `*_static` fields exist for clients that cannot or must not animate, so
@@ -249,6 +263,8 @@ fn still_url(url: &str) -> String {
 impl AccountDto {
     #[must_use]
     pub fn from_row(row: &AccountRow, instance: &InstanceConfig) -> Self {
+        let is_remote = row.domain.is_some();
+        let count = |remote: Option<i64>, stored: i64| profile_count(remote, stored, is_remote);
         let acct = match &row.domain {
             Some(domain) => format!("{}@{domain}", row.username),
             None => row.username.clone(),
@@ -287,9 +303,9 @@ impl AccountDto {
             header_static: still_url(&header),
             avatar_meta: None,
             header_meta: None,
-            followers_count: row.followers_count,
-            following_count: row.following_count,
-            statuses_count: row.statuses_count,
+            followers_count: count(row.remote_followers_count, row.followers_count),
+            following_count: count(row.remote_following_count, row.following_count),
+            statuses_count: count(row.remote_statuses_count, row.statuses_count),
             last_status_at: row
                 .last_status_at
                 .map(|at| at.format("%Y-%m-%d").to_string()),
@@ -767,7 +783,28 @@ impl RuleDto {
 
 #[cfg(test)]
 mod tests {
-    use super::still_url;
+    use super::{profile_count, still_url};
+
+    #[test]
+    fn a_remote_profile_shows_the_counts_its_peer_published() {
+        assert_eq!(profile_count(Some(1_006), 0, true), 1_006);
+        assert_eq!(
+            profile_count(Some(1_006), 2, true),
+            1_006,
+            "the peer's total supersedes what this instance happens to hold"
+        );
+        assert_eq!(
+            profile_count(None, 3, true),
+            3,
+            "a peer that never answered falls back to the stored column"
+        );
+        assert_eq!(
+            profile_count(Some(1_006), 4, false),
+            4,
+            "a local account's own count is never overridden"
+        );
+        assert_eq!(profile_count(None, 4, false), 4);
+    }
 
     #[test]
     fn a_profile_url_gets_a_still_twin() {

@@ -1595,6 +1595,20 @@ pub(crate) async fn ingest_note(
     remote: &AccountRow,
     value: &Value,
 ) -> ApiResult<()> {
+    ingest_note_with_id(state, remote, value, None).await
+}
+
+/// The same ingest under an id the caller chose.
+///
+/// The remote-profile backfill is the one caller that passes one: a profile page pages by
+/// id, so a note fetched months late belongs at the time it was published rather than
+/// above everything already stored. An id minted here is what an inbound delivery gets.
+pub(crate) async fn ingest_note_with_id(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+    id: Option<&str>,
+) -> ApiResult<()> {
     let note =
         Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let actor_uri = remote
@@ -1636,10 +1650,11 @@ pub(crate) async fn ingest_note(
     let content_html = crate::html::sanitize_html(&note.content);
     let content = html_to_text(&content_html);
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let minted = nodus_server_core::Id::new().to_string();
     let row = statuses::upsert_remote(
         state.store().pool(),
         &statuses::NewRemoteStatus {
-            id: &nodus_server_core::Id::new().to_string(),
+            id: id.unwrap_or(&minted),
             account_id: &remote.id,
             uri: &note.id,
             content: &content,

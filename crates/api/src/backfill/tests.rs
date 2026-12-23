@@ -1,0 +1,300 @@
+//! Pure parsing rules of the remote-profile backfill.
+//!
+//! Nothing here touches the network or the database: every rule that decides what a peer
+//! may put on a profile — a field is plain text, a count is non-negative, a `next` link
+//! stays on the account's own origin — is a function over a document, so it is checked
+//! here rather than through a listener.
+
+use serde_json::json;
+
+use super::actor::{
+    actor_facts, fields_json, first_page_url, has_members, plain_row, profile_rows, total_items,
+};
+use super::misskey::{actor_is_misskey, shown_user};
+use super::outbox::ingest::published_id;
+use super::outbox::page::{outbox_next, page_items, OutboxItem};
+use super::{fetchable_url, same_origin_url};
+
+const ACTOR: &str = "https://misskey.io/users/9abc";
+
+#[test]
+fn profile_fields_become_plain_text_rows() {
+    let attachment = json!([
+        { "type": "PropertyValue", "name": "FANBOX", "value": "https://example.test/fanbox" },
+        {
+            "type": "PropertyValue",
+            "name": " <b>pixiv</b> ",
+            "value": "<a href=\"https://example.test/px\">px</a><script>alert(1)</script>"
+        },
+        { "type": "Document", "name": "ignored", "value": "ignored" },
+        { "type": "PropertyValue", "name": "  ", "value": "a row with no name" }
+    ]);
+    let rows = profile_rows(Some(&attachment));
+    assert_eq!(
+        rows,
+        vec![
+            plain_row("FANBOX", "https://example.test/fanbox").expect("row"),
+            plain_row("pixiv", "px").expect("row"),
+        ]
+    );
+    assert_eq!(
+        fields_json(&rows),
+        Some(json!([
+            { "name": "FANBOX", "value": "https://example.test/fanbox", "verified_at": null },
+            { "name": "pixiv", "value": "px", "verified_at": null }
+        ])),
+        "the stored shape is Mastodon's, with no verification claimed"
+    );
+}
+
+#[test]
+fn profile_fields_are_capped_and_a_long_value_is_cut_at_the_character_limit() {
+    let rows: Vec<_> = (0..12)
+        .map(|index| {
+            json!({
+                "type": "PropertyValue",
+                "name": format!("row{index}"),
+                "value": "x".repeat(400)
+            })
+        })
+        .collect();
+    let parsed = profile_rows(Some(&json!(rows)));
+    assert_eq!(parsed.len(), crate::profile_fields::PROFILE_FIELDS_MAX);
+    assert_eq!(
+        parsed[0].value.chars().count(),
+        crate::profile_fields::PROFILE_FIELD_MAX_CHARS
+    );
+    assert_eq!(fields_json(&[]), None, "no rows keeps what was stored");
+}
+
+#[test]
+fn an_actor_document_maps_to_the_profile_it_publishes() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "preferredUsername": "coffee_oishii",
+        "name": "<b>Coffee</b>",
+        "summary": "<p>Hi <script>alert(1)</script></p>",
+        "icon": { "type": "Image", "url": "https://misskey.io/avatar.png" },
+        "image": "https://misskey.io/banner.png",
+        "manuallyApprovesFollowers": true,
+        "followers": "https://misskey.io/users/9abc/followers",
+        "following": { "id": "https://misskey.io/users/9abc/following" },
+        "outbox": "https://elsewhere.test/users/9abc/outbox",
+        "attachment": [
+            { "type": "PropertyValue", "name": "FANBOX", "value": "https://example.test/fanbox" }
+        ],
+        "_misskey_theme": "dark"
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    assert_eq!(facts.display_name, "&lt;b&gt;Coffee&lt;/b&gt;");
+    assert!(!facts.note.contains("<script"));
+    assert_eq!(
+        facts.avatar_url.as_deref(),
+        Some("https://misskey.io/avatar.png")
+    );
+    assert_eq!(
+        facts.header_url.as_deref(),
+        Some("https://misskey.io/banner.png")
+    );
+    assert!(facts.locked);
+    assert!(!facts.bot);
+    assert!(facts.misskey);
+    // A collection URL is parsed first and only kept as a fetch target when it is on the
+    // account's own origin: a document must not be able to point a profile load at another
+    // host.
+    assert_eq!(
+        facts.outbox.as_deref(),
+        Some("https://elsewhere.test/users/9abc/outbox")
+    );
+    assert!(same_origin_url(facts.outbox.as_deref().expect("outbox"), ACTOR).is_none());
+    assert!(same_origin_url(facts.followers.as_deref().expect("followers"), ACTOR).is_some());
+}
+
+#[test]
+fn a_collection_count_is_read_wherever_the_peer_put_it() {
+    assert_eq!(total_items(&json!({ "totalItems": 1006 })), Some(1006));
+    assert_eq!(
+        total_items(&json!({ "first": { "totalItems": 20 } })),
+        Some(20)
+    );
+    assert_eq!(total_items(&json!({ "totalItems": -1 })), None);
+    assert_eq!(total_items(&json!({ "totalItems": "1006" })), None);
+    assert_eq!(total_items(&json!({})), None);
+}
+
+#[test]
+fn a_collection_first_page_is_followed_only_when_it_is_a_link() {
+    assert_eq!(
+        first_page_url(&json!({ "first": "https://misskey.io/users/9abc/outbox?page=1" }))
+            .as_deref(),
+        Some("https://misskey.io/users/9abc/outbox?page=1")
+    );
+    assert!(has_members(&json!({ "orderedItems": [] })));
+    assert!(!has_members(&json!({ "totalItems": 2 })));
+    assert_eq!(
+        first_page_url(&json!({ "first": { "orderedItems": [] } })),
+        None,
+        "an inline first page is read from the same document, not fetched again"
+    );
+}
+
+#[test]
+fn misskey_is_recognised_by_its_keys_or_its_context() {
+    assert!(actor_is_misskey(&json!({ "_misskey_theme": "dark" })));
+    assert!(actor_is_misskey(&json!({
+        "@context": ["https://www.w3.org/ns/activitystreams", "https://misskey.io/ns#identity"]
+    })));
+    assert!(actor_is_misskey(&json!({
+        "@context": { "misskey": "https://misskey.io/ns#identity" }
+    })));
+    assert!(!actor_is_misskey(&json!({
+        "id": "https://mastodon.test/users/alice",
+        "type": "Person",
+        "@context": "https://www.w3.org/ns/activitystreams"
+    })));
+}
+
+#[test]
+fn a_misskey_users_show_answer_maps_to_the_profile_columns() {
+    let answer = json!({
+        "username": "coffee_oishii",
+        "host": null,
+        "description": "Coffee & <tea>",
+        "avatarUrl": "https://misskey.io/avatar.png",
+        "bannerUrl": "https://misskey.io/banner.png",
+        "followersCount": 12,
+        "followingCount": 34,
+        "notesCount": 1006,
+        "isBot": false,
+        "isLocked": true,
+        "fields": [
+            { "name": "FANBOX", "value": "https://example.test/fanbox" },
+            { "name": "pixiv", "value": "https://example.test/px" },
+            { "name": "", "value": "no name" }
+        ]
+    });
+    let shown = shown_user(&answer);
+    assert_eq!(shown.followers_count, Some(12));
+    assert_eq!(shown.following_count, Some(34));
+    assert_eq!(shown.statuses_count, Some(1006));
+    assert_eq!(shown.fields.len(), 2);
+    assert_eq!(shown.fields[0].name, "FANBOX");
+    assert_eq!(shown.note.as_deref(), Some("Coffee &amp; &lt;tea&gt;"));
+    assert_eq!(
+        shown.avatar_url.as_deref(),
+        Some("https://misskey.io/avatar.png")
+    );
+    assert_eq!(
+        shown.header_url.as_deref(),
+        Some("https://misskey.io/banner.png")
+    );
+    assert_eq!(shown.bot, Some(false));
+    assert_eq!(shown.locked, Some(true));
+}
+
+#[test]
+fn a_misskey_answer_without_counts_leaves_them_unknown() {
+    let shown = shown_user(&json!({ "username": "coffee_oishii", "notesCount": -1 }));
+    assert_eq!(shown.followers_count, None);
+    assert_eq!(
+        shown.statuses_count, None,
+        "a negative count is not a count"
+    );
+    assert_eq!(shown.fields, Vec::new());
+    assert_eq!(shown.note, None);
+}
+
+#[test]
+fn an_outbox_page_yields_the_notes_and_boosts_it_publishes() {
+    let note = json!({
+        "type": "Create",
+        "id": "https://misskey.io/notes/1/activity",
+        "object": { "id": "https://misskey.io/notes/1", "type": "Note", "content": "hi" }
+    });
+    let page = json!({
+        "type": "OrderedCollectionPage",
+        "orderedItems": [
+            note,
+        {
+                "type": "Announce",
+                "id": "https://misskey.io/notes/2/activity",
+                "published": "2026-01-02T00:00:00Z",
+                "object": "https://other.test/notes/2"
+            },
+            {
+                "type": "Announce",
+                "object": { "id": "https://other.test/notes/3", "type": "Note" }
+            },
+            { "type": "Note", "id": "https://misskey.io/notes/4", "content": "bare" },
+            { "type": "Create", "object": "https://misskey.io/notes/5" },
+            { "type": "Like", "object": "https://misskey.io/notes/1" }
+        ]
+    });
+    let items = page_items(&page);
+    assert_eq!(items.len(), 4, "an unsupported activity is skipped");
+    assert!(
+        matches!(&items[0], OutboxItem::Note(value) if value["id"] == "https://misskey.io/notes/1")
+    );
+    assert_eq!(
+        items[1],
+        OutboxItem::Boost {
+            target: "https://other.test/notes/2".to_owned(),
+            published: Some("2026-01-02T00:00:00Z".to_owned()),
+        }
+    );
+    assert_eq!(
+        items[2],
+        OutboxItem::Boost {
+            target: "https://other.test/notes/3".to_owned(),
+            published: None,
+        }
+    );
+    assert!(
+        matches!(&items[3], OutboxItem::Note(value) if value["id"] == "https://misskey.io/notes/4")
+    );
+}
+
+#[test]
+fn an_outbox_next_page_must_stay_on_the_accounts_own_origin() {
+    let same = json!({ "next": "https://misskey.io/users/9abc/outbox?page=2" });
+    assert_eq!(
+        outbox_next(&same, ACTOR).as_deref(),
+        Some("https://misskey.io/users/9abc/outbox?page=2")
+    );
+    let foreign = json!({ "next": "https://elsewhere.test/users/9abc/outbox?page=2" });
+    assert_eq!(outbox_next(&foreign, ACTOR), None);
+    let plain = json!({ "next": "http://misskey.io/users/9abc/outbox?page=2" });
+    assert_eq!(outbox_next(&plain, ACTOR), None);
+    let credentials = json!({ "next": "https://user:pass@misskey.io/outbox?page=2" });
+    assert_eq!(outbox_next(&credentials, ACTOR), None);
+    assert_eq!(outbox_next(&json!({ "totalItems": 3 }), ACTOR), None);
+}
+
+#[test]
+fn a_backfilled_row_is_dated_by_its_publication_time() {
+    let older = published_id(Some("2026-01-01T00:00:00Z")).expect("a past date is usable");
+    let newer = published_id(Some("2026-02-01T00:00:00Z")).expect("a past date is usable");
+    assert!(
+        older < newer,
+        "the row's place in an id-ordered page is when it was published"
+    );
+    assert_eq!(
+        published_id(None),
+        None,
+        "a note with no published time keeps a freshly minted id"
+    );
+    assert_eq!(published_id(Some("last tuesday")), None);
+    assert_eq!(
+        published_id(Some("2999-01-01T00:00:00Z")),
+        None,
+        "a date in the far future would pin a post to the top of the profile"
+    );
+}
+
+#[test]
+fn a_url_with_credentials_is_never_fetched() {
+    assert!(fetchable_url("https://misskey.io/api/users/show").is_some());
+    assert!(fetchable_url("https://user:secret@misskey.io/x").is_none());
+    assert!(fetchable_url("not a url").is_none());
+}
