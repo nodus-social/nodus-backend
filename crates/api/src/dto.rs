@@ -417,6 +417,9 @@ pub struct StatusDto {
     pub content_format: String,
     pub content_source: Option<String>,
     pub reblog: Option<Box<Self>>,
+    /// The post this status quotes, when one is stored and visible. Always one level deep:
+    /// the nested DTO never carries its own `quote`.
+    pub quote: Option<Box<Self>>,
     pub account: AccountDto,
     pub media_attachments: Vec<MediaAttachmentDto>,
     pub mentions: Vec<serde_json::Value>,
@@ -594,6 +597,9 @@ impl StatusDto {
         if let Some(reblog) = self.reblog.as_mut() {
             reblog.apply_account_pictures(pictures);
         }
+        if let Some(quote) = self.quote.as_mut() {
+            quote.apply_account_pictures(pictures);
+        }
     }
 
     /// Builds a status with its already-loaded attachments.
@@ -624,6 +630,7 @@ impl StatusDto {
             content_format: row.content_format.clone(),
             content_source: row.content_source.clone(),
             reblog: None,
+            quote: None,
             account: AccountDto::from_row(account, instance),
             media_attachments: media
                 .iter()

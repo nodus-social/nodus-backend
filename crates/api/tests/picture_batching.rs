@@ -246,10 +246,11 @@ async fn a_response_reads_picture_shapes_once_however_many_statuses_it_paints() 
             "twenty-reply thread picture reads"
         );
         // Pinned flat: the thread is hydrated as one page, so one reply and twenty replies
-        // cost the same statements. A reintroduced per-row read moves the twenty by N.
-        assert_eq!(thread_one.statements, 16, "one-reply thread statements");
+        // cost the same statements (including the page-level quote-link read). A
+        // reintroduced per-row read moves the twenty by N.
+        assert_eq!(thread_one.statements, 17, "one-reply thread statements");
         assert_eq!(
-            thread_twenty.statements, 16,
+            thread_twenty.statements, 17,
             "twenty-reply thread statements"
         );
         for (index, status) in thread_twenty.body["descendants"]
@@ -296,9 +297,9 @@ async fn a_response_reads_picture_shapes_once_however_many_statuses_it_paints() 
             "twenty-favourite picture reads"
         );
         // A shelf is a page too: the same hydration paints one favourite and twenty.
-        assert_eq!(collection_one.statements, 13, "one-favourite statements");
+        assert_eq!(collection_one.statements, 14, "one-favourite statements");
         assert_eq!(
-            collection_twenty.statements, 13,
+            collection_twenty.statements, 14,
             "twenty-favourite statements"
         );
         // The boost paints two accounts: its author and the boosted author, whose id the
@@ -370,8 +371,8 @@ async fn a_response_reads_picture_shapes_once_however_many_statuses_it_paints() 
         assert_eq!(page_one.pictures, 1, "one-post list picture reads");
         assert_eq!(page_twenty.pictures, 1, "twenty-post list picture reads");
         // A page-shaped endpoint: the whole read set is already flat.
-        assert_eq!(page_one.statements, 10, "one-post list statements");
-        assert_eq!(page_twenty.statements, 10, "twenty-post list statements");
+        assert_eq!(page_one.statements, 11, "one-post list statements");
+        assert_eq!(page_twenty.statements, 11, "twenty-post list statements");
 
         // ---- An outbox: `/accounts/{id}/statuses` paints the same page shape. ----
         // It used to build each row through `statuses::dto`, reading the author, media,

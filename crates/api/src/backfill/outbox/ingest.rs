@@ -126,7 +126,7 @@ pub(super) async fn store_note(
         return Ok(None);
     }
     ensure_replies(state, note, signer, budget, fetches).await;
-    if let Err(error) = ingest_published(state, account, note).await {
+    if let Err(error) = ingest_published(state, account, note, signer, budget).await {
         tracing::debug!(note = %uri, message = error.message(), "skipped an outbox note");
         return Ok(None);
     }
@@ -142,9 +142,16 @@ fn has_attachments(note: &Value) -> bool {
 }
 
 /// Stores one note object under an id dated to when it was published.
-async fn ingest_published(state: &AppState, author: &AccountRow, note: &Value) -> ApiResult<()> {
+async fn ingest_published(
+    state: &AppState,
+    author: &AccountRow,
+    note: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> ApiResult<()> {
     let id = published_id(note.get("published").and_then(Value::as_str));
-    crate::activitypub::ingest_note_with_id(state, author, note, id.as_deref()).await
+    let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
+    crate::activitypub::ingest_note_with_id(state, author, note, id.as_deref(), quote_fetch).await
 }
 
 /// The id a backfilled row is stored under: the time it was published.
@@ -256,7 +263,7 @@ async fn store_boosted_note(
         return Ok(None);
     };
     ensure_replies(state, document, signer, budget, fetches).await;
-    if let Err(error) = ingest_published(state, &author, document).await {
+    if let Err(error) = ingest_published(state, &author, document, signer, budget).await {
         tracing::debug!(target, message = error.message(), "skipped a boosted note");
         return Ok(None);
     }
@@ -322,7 +329,7 @@ async fn ensure_replies(
     }
     // Outermost parent first, so every reply finds the one it answers.
     for (document, author) in chain.iter().rev() {
-        if let Err(error) = ingest_published(state, author, document).await {
+        if let Err(error) = ingest_published(state, author, document, signer, budget).await {
             tracing::debug!(message = error.message(), "skipped a reply parent");
         }
     }

@@ -579,9 +579,10 @@ async fn page_reads_do_not_grow_with_the_number_of_posts() {
         );
         assert_eq!(reaction_reads, 1, "reaction chips came from one read");
         assert_eq!(
-            one, 14,
+            one, 15,
             "the profile page's statement count changed: the picture-shape op is one \
-             page-level read, not one per account"
+             page-level read and the quote-link op is one page-level read, not one per \
+             account"
         );
         let id_commits = table_reads(&log, COMMIT);
 
@@ -650,9 +651,9 @@ async fn page_reads_do_not_grow_with_the_number_of_posts() {
         );
         assert_eq!(media_reads, 1, "attachments came from one read");
         assert_eq!(
-            thread_reads, 13,
-            "the thread page's statement count changed: one picture-shape read covers every \
-             author on the page"
+            thread_reads, 14,
+            "the thread page's statement count changed: one picture-shape read and one \
+             quote-link read cover every author and post on the page"
         );
     })
     .await;

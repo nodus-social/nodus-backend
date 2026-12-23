@@ -290,3 +290,39 @@ fn misskey_fallback_keeps_visibility_and_skips_local_only_notes() {
         "a remote actor id from the API cannot be turned into an actor URL"
     );
 }
+
+#[test]
+fn a_misskey_quote_renote_keeps_its_body_and_maps_the_quoted_uri() {
+    let pure_renote = json!({
+        "id": "renote1",
+        "renoteId": "av9",
+        "text": null,
+        "user": { "id": "u9", "host": null }
+    });
+    assert_eq!(
+        note_document(&pure_renote, "https://misskey.io", None),
+        None,
+        "a pure renote stays a boost, not a note"
+    );
+
+    let quote = json!({
+        "id": "quote1",
+        "renoteId": "av9",
+        "text": "my comment",
+        "content": "<p>my comment</p>",
+        "user": { "id": "u9", "host": null }
+    });
+    let document = note_document(&quote, "https://misskey.io", None).expect("quote note");
+    assert_eq!(document["quoteUrl"], "https://misskey.io/notes/av9");
+    assert_eq!(document["content"], "<p>my comment</p>");
+
+    let remote = json!({
+        "id": "quote2",
+        "renoteId": "local-copy",
+        "text": "remote comment",
+        "renote": { "id": "local-copy", "uri": "https://other.test/notes/remote9" },
+        "user": { "id": "u9", "host": null }
+    });
+    let document = note_document(&remote, "https://misskey.io", None).expect("remote quote");
+    assert_eq!(document["quoteUrl"], "https://other.test/notes/remote9");
+}

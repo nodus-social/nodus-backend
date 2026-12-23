@@ -938,6 +938,11 @@ pub(crate) async fn dto_with_pictures(
             dto.reblog = Some(Box::new(boost));
         }
     }
+    if let Some(reblog) = dto.reblog.as_mut() {
+        attach_quote(state, reblog, viewer_id, pictures).await?;
+    } else {
+        attach_quote(state, &mut dto, viewer_id, pictures).await?;
+    }
     if let Some(viewer) = viewer {
         let mut ids = vec![row.id.clone()];
         if let Some(reblog) = &dto.reblog {
@@ -963,6 +968,57 @@ pub(crate) fn apply_flags(dto: &mut StatusDto, flags: ViewerFlags) {
     dto.favourited = flags.favourited;
     dto.reblogged = flags.reblogged;
     dto.bookmarked = flags.bookmarked;
+}
+
+/// Attaches the quoted post to a single-status payload, with the same moderation and
+/// viewer checks the page hydration applies.
+async fn attach_quote(
+    state: &AppState,
+    dto: &mut StatusDto,
+    viewer_id: Option<&str>,
+    pictures: Option<&RowMap<ProfilePictures>>,
+) -> ApiResult<()> {
+    let resolved = crate::quote::single(state, &dto.id, viewer_id).await?;
+    if !resolved.linked {
+        return Ok(());
+    }
+    dto.content = crate::quote::strip_quote_inline(&dto.content);
+    let Some(row) = resolved.target else {
+        return Ok(());
+    };
+    let pool = state.store().pool();
+    let Some(account) = state.store().account(&row.account_id).await? else {
+        return Ok(());
+    };
+    let media = nodus_server_store::media::by_status(pool, &row.id).await?;
+    let mut quote = StatusDto::from_row_with_media(&row, &account, state.instance(), &media);
+    if let Some(pictures) = pictures {
+        quote.account.apply_pictures(pictures.get(&account.id));
+    } else {
+        let quote_pictures = state
+            .store()
+            .batch()
+            .profile_pictures(std::slice::from_ref(&account.id))
+            .run()
+            .await?;
+        quote
+            .account
+            .apply_pictures(quote_pictures.profile_pictures.get(&account.id));
+    }
+    decorate(state, &mut quote, &row.id, viewer_id).await?;
+    if let Some(viewer_id) = viewer_id {
+        let flags = nodus_server_store::social::viewer_flags(
+            pool,
+            viewer_id,
+            std::slice::from_ref(&row.id),
+        )
+        .await?;
+        if let Some(flag) = flags.get(&row.id) {
+            apply_flags(&mut quote, *flag);
+        }
+    }
+    dto.quote = Some(Box::new(quote));
+    Ok(())
 }
 
 /// Fills in the parts of a status payload that live in their own tables.

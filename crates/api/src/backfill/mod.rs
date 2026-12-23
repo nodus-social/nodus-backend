@@ -46,7 +46,7 @@ const RETRY_AFTER_FAILURE: Duration = Duration::minutes(1);
 /// The most time one request may spend talking to the remote before it serves what it has.
 const REQUEST_BUDGET: StdDuration = StdDuration::from_secs(8);
 /// The `Accept` both `ActivityPub` documents and their collections are read with.
-const DOCUMENT_ACCEPT: &str = "application/activity+json, application/ld+json";
+pub(crate) const DOCUMENT_ACCEPT: &str = "application/activity+json, application/ld+json";
 
 /// Refreshes a remote account's profile when the stored copy is missing or stale.
 ///

@@ -82,9 +82,6 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
     if note.get("localOnly").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    if note.get("renoteId").is_some_and(|value| !value.is_null()) {
-        return None;
-    }
     let id = note_uri(note, origin)?;
     let actor = actor_uri(note, origin)?;
     let summary = note.get("cw").and_then(Value::as_str).unwrap_or_default();
@@ -94,6 +91,16 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
             crate::html::escape_text(note.get("text").and_then(Value::as_str).unwrap_or_default())
         }
     };
+    let has_body = !content.is_empty()
+        || !summary.is_empty()
+        || note
+            .get("files")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty());
+    let renote = note.get("renoteId").is_some_and(|value| !value.is_null());
+    if renote && !has_body {
+        return None;
+    }
     let sensitive = note
         .get("isSensitive")
         .and_then(Value::as_bool)
@@ -122,7 +129,33 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
             map.insert("attachment".to_owned(), Value::Array(attachments));
         }
     }
+    if renote {
+        if let Some(quote) = quote_target(note, origin) {
+            if let Some(map) = document.as_object_mut() {
+                map.insert("quoteUrl".to_owned(), Value::String(quote));
+            }
+        }
+    }
     Some(document)
+}
+
+/// The quoted note a Misskey API renote names, from its expanded object or derived from the
+/// local id. A pure renote never reaches here; a quote renote with a body does.
+fn quote_target(note: &Value, origin: &str) -> Option<String> {
+    let renote = note.get("renote").filter(|value| value.is_object());
+    let raw = renote
+        .and_then(|value| {
+            value
+                .get("uri")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("url").and_then(Value::as_str))
+                .or_else(|| value.get("id").and_then(Value::as_str))
+        })
+        .or_else(|| note.get("renoteId").and_then(Value::as_str))?;
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Some(raw.to_owned());
+    }
+    Some(format!("{}/notes/{raw}", origin.trim_end_matches('/')))
 }
 
 fn audience(note: &Value, actor: &str) -> (Vec<String>, Vec<String>) {

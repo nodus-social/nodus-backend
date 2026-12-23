@@ -882,8 +882,8 @@ async fn update_remote_note(
 ) -> ApiResult<()> {
     let actor_uri = remote.uri.as_deref().unwrap_or(&activity.actor);
     ensure_note_from_actor(state, remote, note, actor_uri).await?;
-    let content_html = crate::html::sanitize_html(&note.content);
-    let content = html_to_text(&content_html);
+    let quote = crate::quote::quote_uri(value);
+    let (content, content_html) = note_content(note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
     let Some(row) = statuses::update_remote_content(
         state.store().pool(),
@@ -900,7 +900,19 @@ async fn update_remote_note(
     };
     record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, note, value, &row).await?;
-    store_note_poll(state, value, &row).await
+    store_note_poll(state, value, &row).await?;
+    let signer = crate::backfill::signer(state).await;
+    let budget = crate::backfill::Budget::start(crate::quote::INBOUND_QUOTE_BUDGET);
+    crate::quote::apply(
+        state,
+        &row,
+        quote.as_deref(),
+        crate::quote::QuoteFetch::Follow {
+            signer: signer.as_ref(),
+            budget: &budget,
+        },
+    )
+    .await
 }
 
 /// Applies a freshly fetched actor document to the stored row and says which fields moved.
@@ -1620,7 +1632,13 @@ pub(crate) async fn ingest_note(
     remote: &AccountRow,
     value: &Value,
 ) -> ApiResult<()> {
-    ingest_note_with_id(state, remote, value, None).await
+    let signer = crate::backfill::signer(state).await;
+    let budget = crate::backfill::Budget::start(crate::quote::INBOUND_QUOTE_BUDGET);
+    let fetch = crate::quote::QuoteFetch::Follow {
+        signer: signer.as_ref(),
+        budget: &budget,
+    };
+    ingest_note_with_id(state, remote, value, None, fetch).await
 }
 
 /// The same ingest under an id the caller chose.
@@ -1633,6 +1651,34 @@ pub(crate) async fn ingest_note_with_id(
     remote: &AccountRow,
     value: &Value,
     id: Option<&str>,
+    quote_fetch: crate::quote::QuoteFetch<'_>,
+) -> ApiResult<()> {
+    ingest_note_document(state, remote, value, id, quote_fetch).await
+}
+
+/// Stores a fetched quoted note without following its own quote, capping quote ingestion
+/// at one level.
+pub(crate) async fn ingest_quoted_note(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+) -> ApiResult<()> {
+    Box::pin(ingest_note_document(
+        state,
+        remote,
+        value,
+        None,
+        crate::quote::QuoteFetch::LocalOnly,
+    ))
+    .await
+}
+
+async fn ingest_note_document(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+    id: Option<&str>,
+    quote_fetch: crate::quote::QuoteFetch<'_>,
 ) -> ApiResult<()> {
     let note =
         Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
@@ -1672,8 +1718,8 @@ pub(crate) async fn ingest_note_with_id(
         |_| chrono::Utc::now(),
         |date| date.with_timezone(&chrono::Utc),
     );
-    let content_html = crate::html::sanitize_html(&note.content);
-    let content = html_to_text(&content_html);
+    let quote = crate::quote::quote_uri(value);
+    let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
     let minted = nodus_server_core::Id::new().to_string();
     let row = statuses::upsert_remote(
@@ -1695,7 +1741,8 @@ pub(crate) async fn ingest_note_with_id(
     .await?;
     record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, &note, value, &row).await?;
-    store_note_poll(state, value, &row).await
+    store_note_poll(state, value, &row).await?;
+    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await
 }
 
 /// Records whatever counters a delivered note carried, without a network read.
@@ -2071,6 +2118,17 @@ fn html_to_text(html: &str) -> String {
         }
     }
     text.trim().to_owned()
+}
+
+/// Sanitises a note body and, when the note quotes another post, removes the peer's
+/// duplicate inline `RE:` link before deriving the plain-text body.
+fn note_content(note: &Note, quote: Option<&str>) -> (String, String) {
+    let mut content_html = crate::html::sanitize_html(&note.content);
+    if quote.is_some() {
+        content_html = crate::quote::strip_quote_inline(&content_html);
+    }
+    let content = html_to_text(&content_html);
+    (content, content_html)
 }
 
 /// The text of an HTML fragment with the entities the sanitizer introduced undone.
@@ -2871,6 +2929,143 @@ mod tests {
             assert!(!stored.spoiler_text.contains('<'));
             assert!(stored.spoiler_text.contains("&lt;script&gt;"));
             assert!(stored.spoiler_text.contains("&amp;"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_misskey_quote_strips_quote_inline_and_links_its_target() {
+        with_isolated_state(|store, state| async move {
+            let remote = accounts::upsert_remote(
+                store.pool(),
+                &accounts::RemoteAccount {
+                    uri: "https://misskey.io/users/alice",
+                    username: "alice",
+                    domain: "misskey.io",
+                    display_name: "Alice",
+                    note: "",
+                    avatar_url: None,
+                    header_url: None,
+                    inbox_url: Some("https://misskey.io/users/alice/inbox"),
+                    shared_inbox_url: None,
+                    public_key_pem: None,
+                    locked: false,
+                    bot: false,
+                },
+            )
+            .await
+            .expect("upsert remote account");
+
+            let target_uri = "https://misskey.io/notes/auc9cgdy8zgo25ts";
+            let target = serde_json::json!({
+                "id": target_uri,
+                "type": "Note",
+                "attributedTo": remote.uri,
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>quoted body</p>"
+            });
+            ingest_note(&state, &remote, &target)
+                .await
+                .expect("ingest target");
+            let target_row = statuses::by_uri(store.pool(), target_uri)
+                .await
+                .expect("lookup target")
+                .expect("target stored");
+
+            let source_uri = "https://misskey.io/notes/av3fvlm6misl3fzj";
+            let source = serde_json::json!({
+                "id": source_uri,
+                "type": "Note",
+                "attributedTo": remote.uri,
+                "published": "2026-01-02T00:00:00Z",
+                "quoteUrl": target_uri,
+                "_misskey_quote": target_uri,
+                "content": format!(
+                    r#"<p>quote body <a class="mention hashtag" href="https://misskey.io/tags/rust">#rust</a></p><span class="quote-inline">RE: <a href="{target_uri}">{target_uri}</a></span>"#
+                )
+            });
+            ingest_note(&state, &remote, &source)
+                .await
+                .expect("ingest quote");
+
+            let row = statuses::by_uri(store.pool(), source_uri)
+                .await
+                .expect("lookup quote")
+                .expect("quote stored");
+            assert!(
+                row.content_html.contains("quote body") && row.content_html.contains("#rust"),
+                "body lost: {}",
+                row.content_html
+            );
+            assert!(!row.content_html.contains("quote-inline"), "{}", row.content_html);
+            assert!(!row.content_html.contains("RE:"), "{}", row.content_html);
+            assert!(!row.content_html.contains(target_uri), "{}", row.content_html);
+            assert!(row.content.contains("quote body"));
+            assert!(!row.content.contains("RE:"));
+            assert!(!row.content.contains(target_uri));
+            assert_eq!(
+                nodus_server_store::quotes::target_id(store.pool(), &row.id)
+                    .await
+                    .expect("read quote relation"),
+                Some(target_row.id),
+                "the quoted status is linked to the stored target"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_quote_target_keeps_the_relation_and_strips_the_body() {
+        with_isolated_state(|store, state| async move {
+            let remote = accounts::upsert_remote(
+                store.pool(),
+                &accounts::RemoteAccount {
+                    uri: "https://misskey.io/users/alice",
+                    username: "alice",
+                    domain: "misskey.io",
+                    display_name: "Alice",
+                    note: "",
+                    avatar_url: None,
+                    header_url: None,
+                    inbox_url: Some("https://misskey.io/users/alice/inbox"),
+                    shared_inbox_url: None,
+                    public_key_pem: None,
+                    locked: false,
+                    bot: false,
+                },
+            )
+            .await
+            .expect("upsert remote account");
+
+            let target_uri = "https://misskey.io/notes/missing";
+            let source_uri = "https://misskey.io/notes/source";
+            let source = serde_json::json!({
+                "id": source_uri,
+                "type": "Note",
+                "attributedTo": remote.uri,
+                "published": "2026-01-02T00:00:00Z",
+                "quoteUrl": target_uri,
+                "content": format!(
+                    r#"<p>still here</p><span class="quote-inline">RE: <a href="{target_uri}">{target_uri}</a></span>"#
+                )
+            });
+            super::ingest_quoted_note(&state, &remote, &source)
+                .await
+                .expect("ingest quote without following");
+
+            let row = statuses::by_uri(store.pool(), source_uri)
+                .await
+                .expect("lookup quote")
+                .expect("quote stored");
+            assert!(row.content_html.contains("still here"));
+            assert!(!row.content_html.contains("quote-inline"));
+            assert!(!row.content.contains("RE:"));
+            let link = nodus_server_store::quotes::link(store.pool(), &row.id)
+                .await
+                .expect("read quote relation")
+                .expect("relation kept");
+            assert_eq!(link.quoted_uri, target_uri);
+            assert_eq!(link.target_id, None);
         })
         .await;
     }

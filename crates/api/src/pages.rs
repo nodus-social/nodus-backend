@@ -434,13 +434,36 @@ async fn hydrate_statuses_with(
     let visible_originals = visible_rows(state, originals, viewer).await?;
     let visible_rows = visible_rows(state, rows, viewer).await?;
 
+    let mut quote_source_ids: Vec<String> = visible_rows
+        .iter()
+        .filter(|row| row.reblog_of_id.is_none())
+        .map(|row| row.id.clone())
+        .collect();
+    quote_source_ids.extend(
+        visible_originals
+            .iter()
+            .filter(|row| row.reblog_of_id.is_none())
+            .map(|row| row.id.clone()),
+    );
+    quote_source_ids.sort_unstable();
+    quote_source_ids.dedup();
+    let quotes = crate::quote::batch(
+        state,
+        &quote_source_ids,
+        viewer,
+        matches!(gate, HydrationGate::PublicListing),
+    )
+    .await?;
+
     let mut status_ids: Vec<String> = visible_rows.iter().map(|row| row.id.clone()).collect();
     status_ids.extend(visible_originals.iter().map(|row| row.id.clone()));
+    status_ids.extend(quotes.rows.iter().map(|row| row.id.clone()));
     status_ids.sort_unstable();
     status_ids.dedup();
     let mut author_ids: Vec<String> = visible_rows
         .iter()
         .chain(visible_originals.iter())
+        .chain(quotes.rows.iter())
         .map(|row| row.account_id.clone())
         .collect();
     author_ids.sort_unstable();
@@ -491,9 +514,17 @@ async fn hydrate_statuses_with(
     };
     let now = Utc::now();
 
+    let mut built_quotes = HashMap::new();
+    for row in &quotes.rows {
+        if let Some(mut dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance()) {
+            crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
+            built_quotes.insert(row.id.clone(), dto);
+        }
+    }
     let mut built_originals = BTreeMap::new();
     for row in &visible_originals {
-        if let Some(dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance()) {
+        if let Some(mut dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance()) {
+            crate::quote::attach_built(&mut dto, &row.id, &quotes.links, &built_quotes);
             built_originals.insert(row.id.clone(), dto);
         }
     }
@@ -510,6 +541,8 @@ async fn hydrate_statuses_with(
                 continue;
             };
             dto.reblog = Some(Box::new(original));
+        } else {
+            crate::quote::attach_built(&mut dto, &row.id, &quotes.links, &built_quotes);
         }
         statuses.push(dto);
     }

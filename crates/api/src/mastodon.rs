@@ -280,11 +280,21 @@ async fn timeline_response(
     viewer: Option<&str>,
 ) -> ApiResult<Response> {
     let instance = state.instance();
-    let status_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let quote_source_ids: Vec<String> = rows
+        .iter()
+        .filter(|row| row.reblog_of_id.is_none())
+        .map(|row| row.id.clone())
+        .collect();
+    let quotes = crate::quote::batch(state, &quote_source_ids, viewer, false).await?;
+    let mut status_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    status_ids.extend(quotes.rows.iter().map(|row| row.id.clone()));
+    status_ids.sort_unstable();
+    status_ids.dedup();
     // A page of twenty authors used to cost twenty account reads and a media scan; one
     // batch reads both in a single snapshot. The id-keyed maps are not the page order, so
     // the response is still built by walking `rows`.
     let mut author_ids: Vec<String> = rows.iter().map(|row| row.account_id.clone()).collect();
+    author_ids.extend(quotes.rows.iter().map(|row| row.account_id.clone()));
     author_ids.sort_unstable();
     author_ids.dedup();
     let hydrated = state
@@ -299,28 +309,22 @@ async fn timeline_response(
         .await?;
     // One `now` for the page: two rows cannot disagree about whether the same poll closed.
     let now = chrono::Utc::now();
+    let mut built_quotes = std::collections::HashMap::new();
+    for row in &quotes.rows {
+        if let Some(mut dto) = timeline_dto(row, &hydrated, instance, now)? {
+            crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
+            built_quotes.insert(row.id.clone(), dto);
+        }
+    }
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(account) = hydrated.accounts.get(&row.account_id) else {
+        let Some(mut dto) = timeline_dto(&row, &hydrated, instance, now)? else {
             continue;
         };
-        let attachments = hydrated
-            .media_by_status
-            .get(&row.id)
-            .map_or(&[][..], Vec::as_slice);
-        let mut dto = StatusDto::from_row_with_media(&row, account, instance, attachments);
-        dto.apply_account_pictures(&hydrated.profile_pictures);
-        // Tags, emoji and mentions come from the same batch as the authors: a row with no
-        // decorations is absent from the map and keeps the empty lists the DTO starts with.
-        if let Some(decorations) = hydrated.decorations.get(&row.id) {
-            crate::statuses::apply_decorations(&mut dto, decorations, instance);
-        }
-        // Poll tallies came with the page; shaping one costs no statement.
-        if let Some(poll) = hydrated.polls.get(&row.id) {
-            let document = crate::polls::page_document(poll, now);
-            dto.poll = Some(serde_json::to_value(document).map_err(|error| {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-            })?);
+        if row.reblog_of_id.is_none() {
+            crate::quote::attach_built(&mut dto, &row.id, &quotes.links, &built_quotes);
+        } else {
+            crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
         }
         items.push(dto);
     }
@@ -335,4 +339,35 @@ async fn timeline_response(
         }
     }
     Ok(response)
+}
+
+/// Builds one timeline status from the page's already-read batch.
+fn timeline_dto(
+    row: &nodus_server_store::statuses::StatusRow,
+    hydrated: &nodus_server_store::hydrate::BatchOutcome,
+    instance: &crate::state::InstanceConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ApiResult<Option<StatusDto>> {
+    let Some(account) = hydrated.accounts.get(&row.account_id) else {
+        return Ok(None);
+    };
+    let attachments = hydrated
+        .media_by_status
+        .get(&row.id)
+        .map_or(&[][..], Vec::as_slice);
+    let mut dto = StatusDto::from_row_with_media(row, account, instance, attachments);
+    dto.apply_account_pictures(&hydrated.profile_pictures);
+    // Tags, emoji and mentions come from the same batch as the authors: a row with no
+    // decorations is absent from the map and keeps the empty lists the DTO starts with.
+    if let Some(decorations) = hydrated.decorations.get(&row.id) {
+        crate::statuses::apply_decorations(&mut dto, decorations, instance);
+    }
+    // Poll tallies came with the page; shaping one costs no statement.
+    if let Some(poll) = hydrated.polls.get(&row.id) {
+        let document = crate::polls::page_document(poll, now);
+        dto.poll = Some(serde_json::to_value(document).map_err(|error| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?);
+    }
+    Ok(Some(dto))
 }

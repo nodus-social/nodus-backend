@@ -279,6 +279,7 @@ async fn notification(state: &AppState, auth: &Auth, id: &str) -> ApiResult<Noti
 /// Everything a page of notifications points at, read once.
 struct PageParts {
     statuses: HashMap<String, StatusRow>,
+    quote_links: HashMap<String, nodus_server_store::quotes::QuoteLink>,
     accounts: RowMap<AccountRow>,
     media: RowMap<Vec<MediaRow>>,
     decorations: RowMap<StatusDecorations>,
@@ -321,7 +322,20 @@ async fn page_parts(
     for row in nodus_server_store::statuses::by_ids(pool, &originals).await? {
         statuses.insert(row.id.clone(), row);
     }
+    let quote_source_ids: Vec<String> = statuses
+        .values()
+        .filter(|row| row.reblog_of_id.is_none())
+        .map(|row| row.id.clone())
+        .collect();
+    let quotes = crate::quote::batch(state, &quote_source_ids, Some(viewer), false).await?;
+    let quote_ids: Vec<String> = quotes.rows.iter().map(|row| row.id.clone()).collect();
+    for row in quotes.rows {
+        statuses.insert(row.id.clone(), row);
+    }
     page_ids.extend(originals);
+    page_ids.extend(quote_ids);
+    page_ids.sort_unstable();
+    page_ids.dedup();
 
     let mut account_ids: Vec<String> = rows.iter().map(|row| row.from_account_id.clone()).collect();
     account_ids.extend(statuses.values().map(|row| row.account_id.clone()));
@@ -341,6 +355,7 @@ async fn page_parts(
     let flags = nodus_server_store::social::viewer_flags(pool, viewer, &page_ids).await?;
     Ok(PageParts {
         statuses,
+        quote_links: quotes.links,
         accounts: hydrated.accounts,
         media: hydrated.media_by_status,
         decorations: hydrated.decorations,
@@ -356,6 +371,27 @@ fn status_from_page(
     row: &StatusRow,
     parts: &PageParts,
     now: DateTime<Utc>,
+) -> ApiResult<Option<StatusDto>> {
+    let Some(mut dto) = base_status_from_page(state, row, parts, now, true)? else {
+        return Ok(None);
+    };
+    if let Some(original_id) = &row.reblog_of_id {
+        if let Some(original) = parts.statuses.get(original_id) {
+            if let Some(boost) = base_status_from_page(state, original, parts, now, true)? {
+                dto.reblog = Some(Box::new(boost));
+            }
+        }
+    }
+    Ok(Some(dto))
+}
+
+/// Builds one status with its page decorations, optionally attaching the one-level quote.
+fn base_status_from_page(
+    state: &AppState,
+    row: &StatusRow,
+    parts: &PageParts,
+    now: DateTime<Utc>,
+    with_quote: bool,
 ) -> ApiResult<Option<StatusDto>> {
     let Some(account) = parts.accounts.get(&row.account_id) else {
         return Ok(None);
@@ -379,9 +415,20 @@ fn status_from_page(
     if let Some(flags) = parts.flags.get(&row.id) {
         statuses::apply_flags(&mut dto, *flags);
     }
-    if let Some(original_id) = &row.reblog_of_id {
-        if let Some(original) = parts.statuses.get(original_id) {
-            dto.reblog = status_from_page(state, original, parts, now)?.map(Box::new);
+    if with_quote {
+        if let Some(link) = parts.quote_links.get(&row.id) {
+            dto.content = crate::quote::strip_quote_inline(&dto.content);
+            if let Some(target_id) = link.target_id.as_deref() {
+                if target_id != row.id {
+                    if let Some(target) = parts.statuses.get(target_id) {
+                        if let Some(quote) =
+                            base_status_from_page(state, target, parts, now, false)?
+                        {
+                            dto.quote = Some(Box::new(quote));
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(Some(dto))

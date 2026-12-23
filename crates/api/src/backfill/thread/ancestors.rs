@@ -105,8 +105,18 @@ async fn ingest_known_author(crawl: &mut Crawl<'_>, document: &Value, author: &A
         }
     }
     let id = published_id(document.get("published").and_then(Value::as_str));
-    if let Err(error) =
-        crate::activitypub::ingest_note_with_id(crawl.state, author, document, id.as_deref()).await
+    let quote_fetch = crate::quote::QuoteFetch::Follow {
+        signer: crawl.signer,
+        budget: crawl.budget,
+    };
+    if let Err(error) = crate::activitypub::ingest_note_with_id(
+        crawl.state,
+        author,
+        document,
+        id.as_deref(),
+        quote_fetch,
+    )
+    .await
     {
         tracing::debug!(
             note = %uri,
