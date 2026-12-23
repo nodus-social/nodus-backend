@@ -6,12 +6,13 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-prost = "0.13"
-tonic = { version = "0.12", default-features = false, features = ["codegen", "prost", "transport"] }
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = "3"
-tonic-build = { version = "0.12", default-features = false, features = ["prost"] }
+tonic-prost-build = { version = "0.14", default-features = false }
 
 [lints]
 workspace = true

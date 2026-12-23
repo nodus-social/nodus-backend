@@ -238,7 +238,10 @@ async fn private_reaches_accepted_followers_while_direct_reaches_no_timeline_ent
         vec![private_id.clone()],
         "the follower's home timeline carries the private status"
     );
-    assert!(home_page_ids(&pool, &outsider).await.is_empty());
+    assert!(
+        home_page_ids(&pool, &outsider).await.is_empty(),
+        "private must not reach a non-follower's home timeline"
+    );
 
     // Direct: the follower is also the mention, and still must not get a home row.
     // `home_page` excludes direct outright (statuses.rs:461-462, 475) and the mention is

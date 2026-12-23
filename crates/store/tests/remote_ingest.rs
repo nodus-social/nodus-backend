@@ -283,10 +283,13 @@ async fn a_note_keeps_two_hashtags_one_mention_and_one_emoji(pool: PgPool) {
     statuses::replace_emojis(&pool, &row.id, &[])
         .await
         .expect("clear emojis");
-    assert!(statuses::emojis_of(&pool, &row.id)
-        .await
-        .expect("read emojis")
-        .is_empty());
+    assert!(
+        statuses::emojis_of(&pool, &row.id)
+            .await
+            .expect("read emojis")
+            .is_empty(),
+        "clearing the emoji set leaves no row behind"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -388,10 +391,13 @@ async fn remote_attachments_are_recorded_as_urls(pool: PgPool) {
     media::replace_remote(&pool, &row.id, &eve, true, &[])
         .await
         .expect("clear attachments");
-    assert!(media::by_status(&pool, &row.id)
-        .await
-        .expect("read attachments")
-        .is_empty());
+    assert!(
+        media::by_status(&pool, &row.id)
+            .await
+            .expect("read attachments")
+            .is_empty(),
+        "clearing the attachments leaves no row behind"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

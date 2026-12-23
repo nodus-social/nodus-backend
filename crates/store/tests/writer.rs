@@ -317,7 +317,7 @@ async fn a_closed_actor_refuses_instead_of_hanging() {
     // pins the API's shape: a write either lands or answers.
     let answer = writer.create_folder(&account, None, "alive").await;
     assert!(answer.is_ok());
-    assert!(matches!(StoreError::Closed.code(), None));
+    assert!(StoreError::Closed.code().is_none());
     cleanup(&pool, &account).await;
 }
 
@@ -346,9 +346,10 @@ impl Recorder {
 
 impl InvalidationSink for Recorder {
     fn invalidate(&self, keys: &[InvalidationKey]) {
-        if self.panic_once.swap(false, Ordering::SeqCst) {
-            panic!("recorder sink is broken on purpose");
-        }
+        assert!(
+            !self.panic_once.swap(false, Ordering::SeqCst),
+            "recorder sink is broken on purpose"
+        );
         self.calls
             .lock()
             .expect("recorder lock")
@@ -405,7 +406,7 @@ async fn a_committed_batch_reports_exactly_its_keys() {
     assert_eq!(recorder.keys(), expected, "the keys, and only those keys");
     assert_eq!(
         recorder.calls().len(),
-        writer.metrics().batches as usize,
+        usize::try_from(writer.metrics().batches).expect("batch count fits in usize"),
         "one call per committed batch"
     );
 

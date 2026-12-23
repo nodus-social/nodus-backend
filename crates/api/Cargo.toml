@@ -51,7 +51,7 @@ futures-util = { workspace = true }
 hkdf = { workspace = true }
 tower-http = { workspace = true }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tonic = { version = "0.12", default-features = false, features = ["codegen", "prost", "transport"] }
+tonic = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
 

@@ -109,7 +109,7 @@ impl Hub {
     /// Channel count, for the test that a channel with no readers is dropped.
     #[cfg(test)]
     fn channels(&self) -> usize {
-        self.accounts.lock().map(|map| map.len()).unwrap_or(0)
+        self.accounts.lock().map_or(0, |map| map.len())
     }
 
     /// This hub's ring size, for the log line and the test that proves the bound.
