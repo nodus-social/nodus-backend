@@ -55,7 +55,7 @@ async fn attach_remote(pool: &PgPool, status_id: &str, account_id: &str, url: &s
         false,
         &[RemoteAttachment {
             url,
-            content_type: "image/png",
+            content_type: "image/png".to_owned(),
             description: "",
             width: Some(64),
             height: Some(64),

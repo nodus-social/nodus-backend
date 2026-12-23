@@ -364,7 +364,7 @@ async fn remote_attachments_are_recorded_as_urls(pool: PgPool) {
         true,
         &[RemoteAttachment {
             url: "https://remote.test/media/1.png",
-            content_type: "image/jpeg",
+            content_type: "image/jpeg".to_owned(),
             description: "a picture",
             width: Some(640),
             height: Some(480),

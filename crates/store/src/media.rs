@@ -159,7 +159,7 @@ pub async fn attach(
 #[derive(Debug, Clone)]
 pub struct RemoteAttachment<'a> {
     pub url: &'a str,
-    pub content_type: &'a str,
+    pub content_type: String,
     pub description: &'a str,
     pub width: Option<i32>,
     pub height: Option<i32>,
@@ -207,7 +207,7 @@ pub async fn replace_remote(
         .bind(account_id)
         .bind(status_id)
         .bind(format!("remote:{status_id}:{index}"))
-        .bind(attachment.content_type)
+        .bind(&attachment.content_type)
         .bind(attachment.width)
         .bind(attachment.height)
         .bind(attachment.blurhash)
@@ -220,6 +220,41 @@ pub async fn replace_remote(
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Refreshes the peer-derived fields of existing remote attachments in place.
+///
+/// Backfill can see an outbox it already stored; deleting and reinserting would mint new
+/// ids and drop moderation state or hashes. Each attachment is matched by its URL within
+/// the status, so only the fields the peer re-published move.
+pub async fn update_remote_metadata(
+    pool: &PgPool,
+    status_id: &str,
+    sensitive: bool,
+    attachments: &[RemoteAttachment<'_>],
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut updated = 0u64;
+    for attachment in attachments {
+        let result = sqlx::query(
+            "UPDATE media_attachment SET content_type = $3, width = $4, height = $5, \
+                 blurhash = $6, description = $7, sensitive = $8 \
+             WHERE status_id = $1 AND remote AND meta->>'url' = $2",
+        )
+        .bind(status_id)
+        .bind(attachment.url)
+        .bind(&attachment.content_type)
+        .bind(attachment.width)
+        .bind(attachment.height)
+        .bind(attachment.blurhash)
+        .bind(attachment.description)
+        .bind(sensitive)
+        .execute(&mut *tx)
+        .await?;
+        updated += result.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(updated)
 }
 
 /// Updates the author-controlled fields.

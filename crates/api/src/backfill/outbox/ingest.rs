@@ -80,8 +80,10 @@ pub(super) async fn ingest_page(
 /// Stores one note from the outbox, after making sure the chain it replies into is here.
 ///
 /// `None` when the note is already stored, or when the peer's object is not one this
-/// instance accepts: one bad item must not fail the page it came on.
-async fn store_note(
+/// instance accepts: one bad item must not fail the page it came on. An already stored
+/// note still gets its attachment metadata refreshed when the peer now declares a
+/// usable media type, so a repaired outbox fixes old rows in place.
+pub(super) async fn store_note(
     state: &AppState,
     account: &AccountRow,
     note: &Value,
@@ -94,6 +96,15 @@ async fn store_note(
     };
     let pool = state.store().pool();
     if statuses::by_uri(pool, uri).await?.is_some() {
+        if has_attachments(note) {
+            if let Err(error) = crate::activitypub::refresh_note_media(state, account, note).await {
+                tracing::debug!(
+                    note = %uri,
+                    message = error.message(),
+                    "skipped an outbox attachment refresh"
+                );
+            }
+        }
         return Ok(None);
     }
     ensure_replies(state, note, signer, budget, fetches).await;
@@ -102,6 +113,14 @@ async fn store_note(
         return Ok(None);
     }
     Ok(statuses::by_uri(pool, uri).await?)
+}
+
+fn has_attachments(note: &Value) -> bool {
+    match note.get("attachment") {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
 }
 
 /// Stores one note object under an id dated to when it was published.

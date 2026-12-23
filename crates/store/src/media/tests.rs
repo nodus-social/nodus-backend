@@ -215,3 +215,100 @@ async fn a_profile_picture_is_not_an_unreferenced_upload(pool: PgPool) {
         .execute(pool)
         .await;
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn update_remote_metadata_refreshes_fields_without_changing_the_id(pool: PgPool) {
+    let pool = &pool;
+    let account = accounts::insert(
+        pool,
+        &NewAccount {
+            username: &format!("media_refresh_{}", Id::new()),
+            display_name: "Media Refresh",
+            note: "",
+            bot: false,
+            locked: false,
+        },
+    )
+    .await
+    .expect("insert account");
+    let status_id = Id::new().to_string();
+    crate::statuses::create(
+        pool,
+        &crate::statuses::NewStatus {
+            id: &status_id,
+            account_id: &account.id,
+            content: "post",
+            content_html: "<p>post</p>",
+            content_source: Some("post"),
+            content_format: "html",
+            spoiler_text: "",
+            visibility: "public",
+            sensitive: false,
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            reblog_of_id: None,
+            language: None,
+        },
+        &[],
+        &[],
+        &[],
+    )
+    .await
+    .expect("create status");
+    let url = "https://misskey.test/files/abc.webp";
+    replace_remote(
+        pool,
+        &status_id,
+        &account.id,
+        false,
+        &[RemoteAttachment {
+            url,
+            content_type: "application/octet-stream".to_owned(),
+            description: "",
+            width: None,
+            height: None,
+            blurhash: None,
+        }],
+    )
+    .await
+    .expect("store remote attachment");
+    let before = by_status(pool, &status_id).await.expect("read attachments");
+    assert_eq!(before.len(), 1);
+    let media_id = before[0].id.clone();
+
+    let updated = update_remote_metadata(
+        pool,
+        &status_id,
+        true,
+        &[RemoteAttachment {
+            url,
+            content_type: "image/webp".to_owned(),
+            description: "a picture",
+            width: Some(640),
+            height: Some(480),
+            blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+        }],
+    )
+    .await
+    .expect("refresh remote metadata");
+    assert_eq!(updated, 1);
+
+    let after = by_status(pool, &status_id).await.expect("read attachments");
+    assert_eq!(after.len(), 1, "the media row must not be replaced");
+    assert_eq!(after[0].id, media_id, "the media row keeps its id");
+    assert_eq!(after[0].content_type, "image/webp");
+    assert_eq!(after[0].description, "a picture");
+    assert!(after[0].sensitive);
+    assert_eq!(after[0].width, Some(640));
+    assert_eq!(after[0].height, Some(480));
+    assert_eq!(
+        after[0].blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(after[0].remote_url.as_deref(), Some(url));
+
+    let _ = sqlx::query("DELETE FROM account WHERE id = $1")
+        .bind(&account.id)
+        .execute(pool)
+        .await;
+}

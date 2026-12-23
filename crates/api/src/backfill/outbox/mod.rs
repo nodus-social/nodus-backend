@@ -12,6 +12,8 @@
 
 pub(super) mod ingest;
 pub(super) mod page;
+#[cfg(test)]
+mod tests;
 
 use nodus_server_store::accounts::{self, AccountRow};
 

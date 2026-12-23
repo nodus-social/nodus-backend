@@ -1759,6 +1759,35 @@ async fn store_note_extras(
     Ok(())
 }
 
+/// Refreshes the stored attachments of a note the backfill already has.
+///
+/// Backfill cannot re-run the full ingest without minting a new row, and deleting the
+/// old media rows would lose ids and moderation state. The note is validated the same
+/// way an inbound note is, then only the mapped metadata is updated per URL.
+pub(crate) async fn refresh_note_media(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+) -> ApiResult<()> {
+    let note =
+        Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let actor_uri = remote
+        .uri
+        .as_deref()
+        .ok_or_else(|| ApiError::unprocessable("remote actor has no URI"))?;
+    ensure_note_from_actor(state, remote, &note, actor_uri).await?;
+    let Some(row) = statuses::by_uri(state.store().pool(), &note.id).await? else {
+        return Ok(());
+    };
+    let attachments = remote_attachments(&note, value);
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    media::update_remote_metadata(state.store().pool(), &row.id, note.sensitive, &attachments)
+        .await?;
+    Ok(())
+}
+
 fn hashtags_of(note: &Note) -> Vec<String> {
     let Some(Value::Array(tags)) = note.extra.get("tag") else {
         return Vec::new();
@@ -1916,21 +1945,66 @@ fn raw_blurhash<'a>(value: &'a Value, url: &str) -> Option<&'a str> {
         .filter(|hash| !hash.is_empty())
 }
 
+/// The media type a remote attachment may be stored under, normalized for lookup.
+///
+/// A peer's `mediaType` is a claim, not proof, but it is where a Misskey `Document`
+/// says it is an `image/webp` rather than an opaque file. Only safe top-level families
+/// are admitted; active types (`text/html`, `image/svg+xml`) and malformed values fall
+/// back to the attachment kind instead.
+fn usable_media_type(raw: &str) -> Option<String> {
+    let base = raw.split(';').next()?.trim();
+    if base.is_empty() || base.len() > 128 {
+        return None;
+    }
+    let normalized = base.to_ascii_lowercase();
+    let (family, subtype) = normalized.split_once('/')?;
+    if !is_mime_token(family) || !is_mime_token(subtype) {
+        return None;
+    }
+    let allowed = match family {
+        "image" => subtype != "svg" && subtype != "svg+xml",
+        "video" | "audio" => true,
+        "application" => matches!(subtype, "pdf" | "octet-stream"),
+        _ => false,
+    };
+    allowed.then_some(normalized)
+}
+
+fn is_mime_token(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn remote_attachment_content_type(attachment: &Attachment) -> Option<String> {
+    let fallback = match attachment.kind.as_str() {
+        "Image" => "image/jpeg",
+        "Video" => "video/mp4",
+        "Audio" => "audio/mpeg",
+        // A `Document` is a PDF or a plain file; Mastodon has no type of its own
+        // for it and reports an unclassified upload as `unknown`, which the DTO
+        // derives from this content type.
+        "Document" => "application/octet-stream",
+        _ => {
+            return attachment.media_type.as_deref().and_then(usable_media_type);
+        }
+    };
+    Some(
+        attachment
+            .media_type
+            .as_deref()
+            .and_then(usable_media_type)
+            .unwrap_or_else(|| fallback.to_owned()),
+    )
+}
+
 fn remote_attachments<'a>(note: &'a Note, value: &'a Value) -> Vec<media::RemoteAttachment<'a>> {
     note.attachments
         .iter()
         .filter(|attachment| validate_remote_url(&attachment.url).is_ok())
         .filter_map(|attachment| {
-            let content_type = match attachment.kind.as_str() {
-                "Image" => "image/jpeg",
-                "Video" => "video/mp4",
-                "Audio" => "audio/mpeg",
-                // A `Document` is a PDF or a plain file; Mastodon has no type of its own
-                // for it and reports an unclassified upload as `unknown`, which the DTO
-                // derives from this content type.
-                "Document" => "application/octet-stream",
-                _ => return None,
-            };
+            let content_type = remote_attachment_content_type(attachment)?;
             Some(media::RemoteAttachment {
                 url: &attachment.url,
                 content_type,
@@ -2467,6 +2541,194 @@ mod tests {
     use super::*;
     use nodus_server_core::Id;
     use nodus_server_store::Store;
+
+    fn attachment_metadata(document: &Value) -> Vec<(String, String)> {
+        let note = Note::from_json(document).expect("parse note");
+        super::remote_attachments(&note, document)
+            .into_iter()
+            .map(|attachment| (attachment.url.to_owned(), attachment.content_type))
+            .collect()
+    }
+
+    #[test]
+    fn a_misskey_document_keeps_its_declared_image_media_type() {
+        let document = serde_json::json!({
+            "id": "https://misskey.test/notes/1",
+            "type": "Note",
+            "attachment": [{
+                "type": "Document",
+                "mediaType": "image/webp",
+                "url": "https://misskey.test/files/abc.webp",
+                "name": "a webp"
+            }]
+        });
+        assert_eq!(
+            attachment_metadata(&document),
+            vec![(
+                "https://misskey.test/files/abc.webp".to_owned(),
+                "image/webp".to_owned()
+            )]
+        );
+        assert_eq!(
+            crate::dto::MediaAttachmentDto::kind_name("image/webp"),
+            "image",
+            "the DTO must render a declared webp as an image"
+        );
+    }
+
+    #[test]
+    fn a_pdf_document_stays_an_unknown_file() {
+        let document = serde_json::json!({
+            "id": "https://misskey.test/notes/2",
+            "type": "Note",
+            "attachment": [
+                {
+                    "type": "Document",
+                    "mediaType": "application/pdf",
+                    "url": "https://misskey.test/files/paper.pdf"
+                },
+                {
+                    "type": "Document",
+                    "url": "https://misskey.test/files/blob.bin"
+                }
+            ]
+        });
+        assert_eq!(
+            attachment_metadata(&document),
+            vec![
+                (
+                    "https://misskey.test/files/paper.pdf".to_owned(),
+                    "application/pdf".to_owned()
+                ),
+                (
+                    "https://misskey.test/files/blob.bin".to_owned(),
+                    "application/octet-stream".to_owned()
+                )
+            ]
+        );
+        assert_eq!(
+            crate::dto::MediaAttachmentDto::kind_name("application/pdf"),
+            "unknown"
+        );
+        assert_eq!(
+            crate::dto::MediaAttachmentDto::kind_name("application/octet-stream"),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn an_image_prefers_a_valid_declared_media_type() {
+        let document = serde_json::json!({
+            "id": "https://mastodon.test/notes/3",
+            "type": "Note",
+            "attachment": [
+                {
+                    "type": "Image",
+                    "mediaType": "IMAGE/PNG; charset=binary",
+                    "url": "https://mastodon.test/media/3.png"
+                },
+                {
+                    "type": "Image",
+                    "url": "https://mastodon.test/media/4.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            attachment_metadata(&document),
+            vec![
+                (
+                    "https://mastodon.test/media/3.png".to_owned(),
+                    "image/png".to_owned()
+                ),
+                (
+                    "https://mastodon.test/media/4.jpg".to_owned(),
+                    "image/jpeg".to_owned()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invalid_media_type_falls_back_to_the_attachment_kind() {
+        let document = serde_json::json!({
+            "id": "https://misskey.test/notes/4",
+            "type": "Note",
+            "attachment": [
+                {
+                    "type": "Image",
+                    "mediaType": "text/html",
+                    "url": "https://misskey.test/files/a"
+                },
+                {
+                    "type": "Video",
+                    "mediaType": "not a mime type",
+                    "url": "https://misskey.test/files/b"
+                },
+                {
+                    "type": "Document",
+                    "mediaType": "<script>alert(1)</script>",
+                    "url": "https://misskey.test/files/c"
+                },
+                {
+                    "type": "Document",
+                    "mediaType": "image/svg+xml",
+                    "url": "https://misskey.test/files/d"
+                }
+            ]
+        });
+        assert_eq!(
+            attachment_metadata(&document),
+            vec![
+                (
+                    "https://misskey.test/files/a".to_owned(),
+                    "image/jpeg".to_owned()
+                ),
+                (
+                    "https://misskey.test/files/b".to_owned(),
+                    "video/mp4".to_owned()
+                ),
+                (
+                    "https://misskey.test/files/c".to_owned(),
+                    "application/octet-stream".to_owned()
+                ),
+                (
+                    "https://misskey.test/files/d".to_owned(),
+                    "application/octet-stream".to_owned()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_attachment_kind_needs_a_usable_media_type() {
+        let document = serde_json::json!({
+            "id": "https://misskey.test/notes/5",
+            "type": "Note",
+            "attachment": [
+                {
+                    "type": "Page",
+                    "mediaType": "image/webp",
+                    "url": "https://misskey.test/files/page.webp"
+                },
+                {
+                    "type": "Page",
+                    "mediaType": "text/html",
+                    "url": "https://misskey.test/files/page.html"
+                },
+                {
+                    "type": "Image",
+                    "url": "http://127.0.0.1/private.png"
+                }
+            ]
+        });
+        assert_eq!(
+            attachment_metadata(&document),
+            vec![(
+                "https://misskey.test/files/page.webp".to_owned(),
+                "image/webp".to_owned()
+            )]
+        );
+    }
 
     async fn with_isolated_state<F, Fut>(body: F)
     where
@@ -3265,6 +3527,53 @@ mod tests {
                 body["media_attachments"][0]["blurhash"],
                 "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_misskey_document_attachment_ingests_with_its_declared_media_type() {
+        with_isolated_state(|store, state| async move {
+            let author = seed_remote(&store, "https://misskey.test/users/coffee").await;
+            let note_uri = format!("https://misskey.test/notes/{}", Id::new());
+            let note = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>a picture</p>",
+                "attachment": [{
+                    "type": "Document",
+                    "mediaType": "image/webp",
+                    "url": "https://misskey.test/files/abc.webp",
+                    "name": "the picture",
+                    "width": 1280,
+                    "height": 720
+                }]
+            });
+
+            ingest_note(&state, &author, &note)
+                .await
+                .expect("ingest note");
+            let row = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("stored status");
+            let stored = media::by_status(store.pool(), &row.id)
+                .await
+                .expect("read media");
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].content_type, "image/webp");
+            let dto = crate::statuses::dto(&state, &row, None)
+                .await
+                .expect("build status dto");
+            let body = serde_json::to_value(dto).expect("serialize status dto");
+
+            assert_eq!(body["media_attachments"][0]["type"], "image");
+            assert_eq!(
+                body["media_attachments"][0]["url"],
+                "https://misskey.test/files/abc.webp"
+            );
+            assert_eq!(body["media_attachments"][0]["description"], "the picture");
         })
         .await;
     }
