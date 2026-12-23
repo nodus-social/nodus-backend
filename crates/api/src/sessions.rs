@@ -3,7 +3,8 @@
 //!
 //! "Current" is never a flag the client sends. A browser session is current when the
 //! presented login cookie hashes to its stored token; an application is current when the
-//! presented bearer token does.
+//! presented bearer token does. A bearer token never names a browser session, so a
+//! settings page reached with one gets every row unmarked rather than a `401`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -52,23 +53,16 @@ fn cookie_digest(headers: &HeaderMap) -> Option<String> {
         .map(|cookie| token_digest(cookie.value()))
 }
 
-/// The session the caller is speaking through, or `401` when the request carries no
-/// login cookie of this account.
+/// The row the presented login cookie names, when it matches one of `rows`.
 ///
-/// A settings page always has one: it was reached through the login that minted it. An
-/// app token alone cannot name a browser session, so it is told what is missing instead
-/// of being shown a list with every row marked "not current".
+/// `None` — no cookie, or one this list does not hold — is not a refusal. The web
+/// settings page calls with the bearer token it signs in with, which names an app
+/// authorization rather than a browser session; it still has rows to show and revoke.
 fn current_session<'a>(
     rows: &'a [sessions::SessionRow],
     digest: Option<&str>,
-) -> ApiResult<&'a sessions::SessionRow> {
-    digest
-        .and_then(|digest| rows.iter().find(|row| row.token_hash == digest))
-        .ok_or_else(|| {
-            ApiError::unauthorized(
-                "This request carries no browser session for this account; open the settings page in the browser you want to manage",
-            )
-        })
+) -> Option<&'a sessions::SessionRow> {
+    digest.and_then(|digest| rows.iter().find(|row| row.token_hash == digest))
 }
 
 async fn list_sessions(
@@ -78,18 +72,20 @@ async fn list_sessions(
 ) -> ApiResult<Json<Vec<SessionDto>>> {
     auth.require_scope("read:accounts")?;
     let rows = sessions::list(state.store().pool(), &auth.0.account.id).await?;
-    let current = current_session(&rows, cookie_digest(&headers).as_deref())?
-        .id
-        .clone();
+    let current_id =
+        current_session(&rows, cookie_digest(&headers).as_deref()).map(|row| row.id.clone());
     Ok(Json(
         rows.into_iter()
-            .map(|row| SessionDto {
-                current: row.id == current,
-                id: row.id,
-                created_at: row.created_at,
-                last_used_at: row.last_used_at,
-                user_agent: row.user_agent,
-                ip: row.ip,
+            .map(|row| {
+                let marked = current_id.as_deref() == Some(row.id.as_str());
+                SessionDto {
+                    current: marked,
+                    id: row.id,
+                    created_at: row.created_at,
+                    last_used_at: row.last_used_at,
+                    user_agent: row.user_agent,
+                    ip: row.ip,
+                }
             })
             .collect(),
     ))
@@ -112,7 +108,9 @@ async fn revoke_session(
 
 #[derive(Debug, Deserialize)]
 struct RevokeSessionsQuery {
-    /// `others` (the default) keeps the caller's session; `all` must be said explicitly.
+    /// `others` (the default) keeps the session the login cookie names; `all` must be said
+    /// explicitly. A bearer caller names no browser session, so for it `others` is every
+    /// row: the token it revokes with is not one of them.
     #[serde(default)]
     scope: Option<String>,
 }
@@ -127,8 +125,12 @@ async fn revoke_sessions(
     match query.scope.as_deref() {
         None | Some("others") => {
             let rows = sessions::list(state.store().pool(), &auth.0.account.id).await?;
-            let current = current_session(&rows, cookie_digest(&headers).as_deref())?;
-            sessions::revoke_others(state.store().pool(), &auth.0.account.id, &current.id).await?;
+            if let Some(current) = current_session(&rows, cookie_digest(&headers).as_deref()) {
+                sessions::revoke_others(state.store().pool(), &auth.0.account.id, &current.id)
+                    .await?;
+            } else {
+                sessions::revoke_all(state.store().pool(), &auth.0.account.id).await?;
+            }
             Ok(axum::http::StatusCode::NO_CONTENT)
         }
         Some("all") => {

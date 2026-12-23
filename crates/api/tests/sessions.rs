@@ -241,12 +241,38 @@ async fn sessions_list_marks_the_presented_cookie_as_current() {
             "the same list marks a different row for a different cookie"
         );
 
-        let (status, _) = send(&app, "GET", "/api/v1/auth/sessions", Some(&token), None).await;
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "an app token alone cannot name a browser session"
+        // The web settings page calls with the bearer token it signs in with and no
+        // login cookie: the rows are still listed, none of them marked as the caller's.
+        let (status, body) = send(&app, "GET", "/api/v1/auth/sessions", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let unmarked = rows(&body);
+        assert_eq!(unmarked.len(), 2, "{body}");
+        assert!(
+            unmarked
+                .iter()
+                .all(|row| row["current"] == Value::Bool(false)),
+            "a bearer token names no browser session: {body}"
         );
+
+        // A login cookie the list does not hold, as after an expiry or a sign-out,
+        // marks nothing either rather than refusing the request.
+        let unknown = opaque_token();
+        let (status, body) = send(
+            &app,
+            "GET",
+            "/api/v1/auth/sessions",
+            Some(&token),
+            Some(unknown.as_str()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            rows(&body)
+                .iter()
+                .all(|row| row["current"] == Value::Bool(false)),
+            "a cookie that matches no row marks nothing: {body}"
+        );
+
         let (status, _) = send(&app, "GET", "/api/v1/auth/sessions", None, Some(&first)).await;
         assert_eq!(
             status,
@@ -429,6 +455,53 @@ async fn revoke_others_leaves_exactly_the_callers_session() {
             session_status(&app, &mine).await,
             StatusCode::OK,
             "a refused request revokes nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_others_from_a_bearer_caller_revokes_every_session() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let account = create_account(pool, "bearerothers").await;
+        let token =
+            create_token(pool, &account, &["read", "read:accounts", "write:accounts"]).await;
+        let mine = create_browser_session(pool, &account, "Mine").await;
+        let other = create_browser_session(pool, &account, "Other").await;
+
+        let (status, body) = send(
+            &app,
+            "DELETE",
+            "/api/v1/auth/sessions?scope=others",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            session_status(&app, &mine).await,
+            StatusCode::UNAUTHORIZED,
+            "the bearer caller is no listed row, so \"others\" is every row"
+        );
+        assert_eq!(session_status(&app, &other).await, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = send(&app, "GET", "/api/v1/auth/sessions", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(rows(&body).is_empty(), "nothing is left to list: {body}");
+
+        let (status, _) = send(
+            &app,
+            "GET",
+            "/api/v1/accounts/verify_credentials",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the token that asked for the revoke is not one of the revoked rows"
         );
     })
     .await;
