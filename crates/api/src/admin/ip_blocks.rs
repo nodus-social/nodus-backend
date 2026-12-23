@@ -29,6 +29,11 @@ const SEVERITIES: [&str; 3] = [
     ip_block::NO_ACCESS,
 ];
 
+/// The longest lifetime a form may ask for, in seconds: ten years. A block that should
+/// never lapse is spelled by an empty `expires_in`, so a larger number is a mistake rather
+/// than an intention.
+const MAX_EXPIRES_IN_SECONDS: i64 = 10 * 365 * 24 * 60 * 60;
+
 #[derive(Debug, Deserialize)]
 pub struct BlockForm {
     ip: String,
@@ -50,15 +55,25 @@ pub struct EditForm {
     expires_in: Option<String>,
 }
 
+/// The lifetime a create or edit asked for, in seconds; `None` for a block with no end.
+///
+/// Zero or less is refused: it would write a row that is expired before it is ever read, so
+/// the block would never apply while the network's one row was taken. A lifetime past
+/// [`MAX_EXPIRES_IN_SECONDS`] is refused too, because a block that should never lapse is
+/// spelled by an empty field, not by a number too large to survive the clock.
 fn seconds(raw: Option<&str>) -> ApiResult<Option<i64>> {
-    raw.map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| {
-            raw.parse::<i64>().map_err(|_| {
-                ApiError::unprocessable("expires_in must be a whole number of seconds")
-            })
-        })
-        .transpose()
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let seconds = raw
+        .parse::<i64>()
+        .map_err(|_| ApiError::unprocessable("expires_in must be a whole number of seconds"))?;
+    if !(1..=MAX_EXPIRES_IN_SECONDS).contains(&seconds) {
+        return Err(ApiError::unprocessable(format!(
+            "expires_in must be between 1 and {MAX_EXPIRES_IN_SECONDS} seconds"
+        )));
+    }
+    Ok(Some(seconds))
 }
 
 fn severity(raw: &str) -> ApiResult<&str> {
@@ -89,25 +104,19 @@ async fn create(
     let ip = ip_block::normalize(&form.ip).map_err(ApiError::unprocessable)?;
     let severity = severity(&form.severity)?;
     let expires_in = seconds(form.expires_in.as_deref())?;
-    let block = match ip_block::insert(
+    let block = ip_block::insert(
         state.store().pool(),
         &ip,
         severity,
         form.comment.trim(),
         expires_in,
     )
-    .await
-    {
-        Ok(block) => block,
-        // One row per network: a second block on the same prefix is an edit, and telling
-        // the operator that is more useful than silently overwriting the first.
-        Err(error) if is_unique(&error) => {
-            return Err(ApiError::unprocessable(
-                "a block already exists for that address",
-            ));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    .await?
+    // One row per network: a second block on a live prefix is an edit, and telling the
+    // operator that is more useful than silently overwriting the first. A lapsed row is
+    // replaced in place, so re-blocking a network whose block expired lands here with a
+    // block, not with this refusal.
+    .ok_or_else(|| ApiError::unprocessable("a block already exists for that address"))?;
     audit(
         &state,
         &auth,
@@ -186,11 +195,6 @@ fn detail(block: &IpBlock, extra: &serde_json::Value) -> serde_json::Value {
         detail.extend(extra.clone());
     }
     detail
-}
-
-/// A unique violation names the field, not the row; the handler already knows the field.
-fn is_unique(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
 }
 
 pub fn router() -> Router<AppState> {

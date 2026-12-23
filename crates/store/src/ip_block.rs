@@ -95,17 +95,31 @@ fn new_id() -> String {
     ulid::Ulid::new().to_string()
 }
 
+/// Stores a block on `ip`, answering `None` when a live block already covers that network.
+///
+/// One row per network: a second block on a live network is an edit. A lapsed row is the
+/// exception — it stopped applying, so the new block takes its place. Keeping the `UNIQUE`
+/// address for an expired row would brick the network: [`list`] hides the row, so no `id`
+/// exists to edit or delete, and every later block on the same CIDR hits the constraint.
+/// The revived row keeps its `id` — there is only ever one row for a network — and takes the
+/// new block's severity, comment, expiry and `created_at`.
 pub async fn insert(
     pool: &PgPool,
     ip: &str,
     severity: &str,
     comment: &str,
     expires_in: Option<i64>,
-) -> Result<IpBlock, sqlx::Error> {
-    let expires_at = expires_in.map(|seconds| Utc::now() + Duration::seconds(seconds));
+) -> Result<Option<IpBlock>, sqlx::Error> {
+    let expires_at = expiry(expires_in);
     sqlx::query_as::<_, IpBlock>(
         "INSERT INTO ip_block (id, ip, severity, comment, expires_at) \
          VALUES ($1, $2::cidr, $3, $4, $5) \
+         ON CONFLICT (ip) DO UPDATE \
+         SET severity = EXCLUDED.severity, \
+             comment = EXCLUDED.comment, \
+             expires_at = EXCLUDED.expires_at, \
+             created_at = now() \
+         WHERE ip_block.expires_at IS NOT NULL AND ip_block.expires_at <= now() \
          RETURNING id, ip::text AS ip, severity, comment, created_at, expires_at",
     )
     .bind(new_id())
@@ -113,8 +127,30 @@ pub async fn insert(
     .bind(severity)
     .bind(comment)
     .bind(expires_at)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
+}
+
+/// The instant a block asked to last `expires_in` seconds stops applying; `None` for a
+/// block with no end.
+///
+/// `Duration::seconds` and `DateTime + Duration` both panic outside their range, and the
+/// value arrives from an operator's form, so it is saturated rather than trusted. Zero or
+/// less is stored as expiring now: the block is over before it starts, and `now` keeps the
+/// value inside the range the column holds. A lifetime past what the clock can represent is
+/// capped at the last instant it can hold, so a block asked to outlive it is still a live
+/// block rather than a failed request.
+fn expiry(expires_in: Option<i64>) -> Option<DateTime<Utc>> {
+    let seconds = expires_in?;
+    let now = Utc::now();
+    if seconds <= 0 {
+        return Some(now);
+    }
+    Some(
+        Duration::try_seconds(seconds)
+            .and_then(|duration| now.checked_add_signed(duration))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC),
+    )
 }
 
 /// Rewrites a block's severity, comment and expiry.
@@ -129,7 +165,7 @@ pub async fn update(
     comment: &str,
     expires_in: Option<i64>,
 ) -> Result<Option<IpBlock>, sqlx::Error> {
-    let expires_at = expires_in.map(|seconds| Utc::now() + Duration::seconds(seconds));
+    let expires_at = expiry(expires_in);
     sqlx::query_as::<_, IpBlock>(
         "UPDATE ip_block SET severity = $2, comment = $3, expires_at = $4 \
          WHERE id = $1 \
