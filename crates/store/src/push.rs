@@ -221,13 +221,31 @@ pub async fn enqueue(
     Ok(())
 }
 
-/// The oldest unsent rows, up to `limit`.
-pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<OutboxRow>, sqlx::Error> {
+/// Leases up to `limit` unsent rows for one worker.
+///
+/// `FOR UPDATE SKIP LOCKED` plus the lease is what makes two replicas safe: a row another
+/// worker holds is skipped rather than selected twice, and a worker that dies leaves its
+/// rows claimable again once `claimed_until` passes.
+pub async fn claim(
+    pool: &PgPool,
+    limit: i64,
+    lease_seconds: i64,
+) -> Result<Vec<OutboxRow>, sqlx::Error> {
     sqlx::query_as::<_, OutboxRow>(
-        "SELECT id, account_id, notification_id, kind FROM push_outbox \
-          WHERE sent_at IS NULL ORDER BY created_at, id LIMIT $1",
+        "UPDATE push_outbox \
+            SET claimed_until = now() + ($2::bigint * interval '1 second') \
+          WHERE id IN ( \
+              SELECT id FROM push_outbox \
+               WHERE sent_at IS NULL \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+               ORDER BY created_at, id \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $1 \
+          ) \
+         RETURNING id, account_id, notification_id, kind",
     )
     .bind(limit)
+    .bind(lease_seconds)
     .fetch_all(pool)
     .await
 }
@@ -235,21 +253,28 @@ pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<OutboxRow>, sqlx::Erro
 /// Marks one queue row done. Delivery is at-least-once: a crash between the HTTP call and
 /// this update sends the same notification again on the next boot.
 pub async fn mark_sent(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE push_outbox SET sent_at = now() WHERE id = $1 AND sent_at IS NULL")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE push_outbox SET sent_at = now(), claimed_until = NULL \
+          WHERE id = $1 AND sent_at IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 /// Records a queue-level failure (the payload could not be built or every attempt errored)
 /// and leaves the row for a later pass.
 pub async fn mark_attempt_failed(pool: &PgPool, id: &str, error: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE push_outbox SET attempts = attempts + 1, last_error = $2 WHERE id = $1")
-        .bind(id)
-        .bind(error)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE push_outbox \
+            SET attempts = attempts + 1, last_error = $2, claimed_until = NULL \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(error)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

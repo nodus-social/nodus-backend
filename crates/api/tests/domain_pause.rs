@@ -493,7 +493,7 @@ async fn lifting_a_pause_restores_delivery() {
         .await;
         assert_eq!(code, StatusCode::CREATED, "body: {body}");
 
-        let due = delivery::due(pool, 10).await.expect("due");
+        let due = delivery::claim(pool, 10, 60).await.expect("due");
         assert!(
             due.iter()
                 .all(|row| row.inbox_url != "https://remote.test/inbox"),
@@ -510,7 +510,7 @@ async fn lifting_a_pause_restores_delivery() {
         .await;
         assert_eq!(code, StatusCode::NO_CONTENT, "body: {body}");
 
-        let due = delivery::due(pool, 10).await.expect("due");
+        let due = delivery::claim(pool, 10, 60).await.expect("due");
         assert!(
             due.iter()
                 .any(|row| row.inbox_url == "https://remote.test/inbox"),

@@ -22,6 +22,10 @@ pub const MAX_ATTEMPTS: i32 = 5;
 
 const BATCH: i64 = 20;
 const POLL: Duration = Duration::from_secs(5);
+/// How long one worker owns a claimed message. Long enough for an SMTP round trip to
+/// finish, short enough that a worker that crashed between the claim and the send is
+/// retried within a few poll intervals.
+const CLAIM_LEASE_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeliveryReport {
@@ -55,10 +59,12 @@ pub async fn enqueue<'e>(
     Ok(())
 }
 
-/// Sends every message that is still owed and returns what happened.
+/// Claims and sends every message that is still owed, returning what happened.
 ///
-/// One message's failure does not stop the batch: a single bad recipient must not hold
-/// back the confirmations queued behind it.
+/// The claim is the multi-replica lock: a row another worker already holds is skipped
+/// until its lease expires, and the owner clears the lease after the send or the failed
+/// attempt. One message's failure does not stop the batch: a single bad recipient must
+/// not hold back the confirmations queued behind it.
 ///
 /// # Errors
 ///
@@ -68,11 +74,21 @@ pub async fn deliver_due(
     transport: &dyn Transport,
 ) -> Result<DeliveryReport, Error> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, recipient::text, subject, body_text, body_html FROM email_outbox \
-         WHERE sent_at IS NULL AND attempts < $1 ORDER BY created_at LIMIT $2",
+        "UPDATE email_outbox \
+            SET claimed_until = now() + ($3::bigint * interval '1 second') \
+          WHERE id IN ( \
+              SELECT id FROM email_outbox \
+               WHERE sent_at IS NULL AND attempts < $1 \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+               ORDER BY created_at \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $2 \
+          ) \
+         RETURNING id, recipient::text, subject, body_text, body_html",
     )
     .bind(MAX_ATTEMPTS)
     .bind(BATCH)
+    .bind(CLAIM_LEASE_SECS)
     .fetch_all(pool)
     .await?;
 
@@ -86,16 +102,19 @@ pub async fn deliver_due(
         };
         match transport.send(&message).await {
             Ok(()) => {
-                sqlx::query("UPDATE email_outbox SET sent_at = now() WHERE id = $1")
-                    .bind(&id)
-                    .execute(pool)
-                    .await?;
+                sqlx::query(
+                    "UPDATE email_outbox SET sent_at = now(), claimed_until = NULL WHERE id = $1",
+                )
+                .bind(&id)
+                .execute(pool)
+                .await?;
                 report.sent += 1;
             }
             Err(error) => {
                 sqlx::query(
-                    "UPDATE email_outbox SET attempts = attempts + 1, last_error = $2 \
-                     WHERE id = $1",
+                    "UPDATE email_outbox \
+                        SET attempts = attempts + 1, last_error = $2, claimed_until = NULL \
+                      WHERE id = $1",
                 )
                 .bind(&id)
                 .bind(error.to_string())

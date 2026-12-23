@@ -44,6 +44,10 @@ pub const MAX_PAYLOAD_BYTES: usize = RECORD_SIZE as usize - 18;
 const POLL: Duration = Duration::from_secs(5);
 /// How many queue rows one pass takes.
 const BATCH: i64 = 20;
+/// How long one worker owns a claimed notification. A row fans out to every subscription
+/// on the account, each endpoint given up to `TIMEOUT`, so the lease outlives the slowest
+/// batch while still letting a crashed worker's row return on a later pass.
+const CLAIM_LEASE_SECS: i64 = 300;
 /// How long one push service is given before it counts as failed.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -175,11 +179,12 @@ fn seal(
     Ok(body)
 }
 
-/// Sends every queued notification that is still owed.
+/// Claims and sends every queued notification that is still owed.
 ///
-/// A row is marked sent even when every subscription for it failed: the queue is a list of
-/// notifications, not of endpoints, and a retry would repeat the same dead delivery. The
-/// subscription's own failure counter is what remembers a bad endpoint.
+/// The claim keeps another replica from sending the same row while this worker holds its
+/// lease. A row is marked sent even when every subscription for it failed: the queue is a
+/// list of notifications, not of endpoints, and a retry would repeat the same dead
+/// delivery. The subscription's own failure counter is what remembers a bad endpoint.
 ///
 /// # Errors
 ///
@@ -190,7 +195,7 @@ pub async fn deliver_due(
     vapid: &Vapid,
     limit: i64,
 ) -> Result<DeliveryReport, sqlx::Error> {
-    let rows = push::due(pool, limit).await?;
+    let rows = push::claim(pool, limit, CLAIM_LEASE_SECS).await?;
     let mut report = DeliveryReport::default();
 
     for job in rows {

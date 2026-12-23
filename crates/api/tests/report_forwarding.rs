@@ -586,7 +586,7 @@ async fn a_refusing_peer_marks_the_forward_gave_up() {
         assert_eq!(row.attempts, 1);
         assert!(row.last_error.unwrap_or_default().contains("bad request"));
         assert!(
-            delivery::due(pool, 10)
+            delivery::claim(pool, 10, 60)
                 .await
                 .expect("due deliveries")
                 .is_empty(),

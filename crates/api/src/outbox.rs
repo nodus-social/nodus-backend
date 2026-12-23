@@ -32,6 +32,11 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long one inbox is given before it counts as failed.
 const DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long one worker owns a claimed delivery. A single attempt is bounded by
+/// `DELIVERY_TIMEOUT`, so this leaves ample room for one pass and still frees a crashed
+/// worker's row promptly.
+const CLAIM_LEASE_SECS: i64 = 60;
+
 /// The actor document URL of a local account, as peers fetch it.
 pub fn actor_of(state: &AppState, username: &str, uri: Option<&str>) -> String {
     uri.map_or_else(
@@ -577,14 +582,14 @@ impl From<String> for DeliveryFailure {
     }
 }
 
-/// Sends one queued activity.
+/// Claims and sends one queued activity.
 ///
 /// Returns `true` when there was work, so the worker can keep draining the queue without
 /// waiting for the next tick.
 pub async fn deliver_once(state: &AppState) -> ApiResult<bool> {
     let pool = state.store().pool();
-    let due = nodus_server_store::delivery::due(pool, 1).await?;
-    let Some(row) = due.into_iter().next() else {
+    let claimed = nodus_server_store::delivery::claim(pool, 1, CLAIM_LEASE_SECS).await?;
+    let Some(row) = claimed.into_iter().next() else {
         return Ok(false);
     };
     match post(state, &row).await {

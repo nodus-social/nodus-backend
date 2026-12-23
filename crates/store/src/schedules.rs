@@ -58,13 +58,31 @@ pub async fn cancel(pool: &PgPool, account_id: &str, id: &str) -> Result<bool, s
     Ok(done.rows_affected() > 0)
 }
 
-/// The posts whose time has come.
-pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<ScheduledRow>, sqlx::Error> {
+/// Leases up to `limit` posts whose time has come for one worker.
+///
+/// `FOR UPDATE SKIP LOCKED` plus the lease keeps two replicas from publishing the same
+/// scheduled post; a worker that dies leaves its rows claimable when `claimed_until`
+/// passes.
+pub async fn claim(
+    pool: &PgPool,
+    limit: i64,
+    lease_seconds: i64,
+) -> Result<Vec<ScheduledRow>, sqlx::Error> {
     sqlx::query_as::<_, ScheduledRow>(
-        "SELECT id, account_id, scheduled_at, params FROM scheduled_status \
-          WHERE scheduled_at <= now() ORDER BY scheduled_at ASC LIMIT $1",
+        "UPDATE scheduled_status \
+            SET claimed_until = now() + ($2::bigint * interval '1 second') \
+          WHERE id IN ( \
+              SELECT id FROM scheduled_status \
+               WHERE scheduled_at <= now() \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+               ORDER BY scheduled_at ASC \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $1 \
+          ) \
+         RETURNING id, account_id, scheduled_at, params",
     )
     .bind(limit)
+    .bind(lease_seconds)
     .fetch_all(pool)
     .await
 }
@@ -73,6 +91,16 @@ pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<ScheduledRow>, sqlx::E
 /// the same post twice.
 pub async fn remove(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM scheduled_status WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Clears a claim after a pass that could not publish the post, so the next pass retries
+/// it instead of waiting out the lease.
+pub async fn release(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE scheduled_status SET claimed_until = NULL WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await?;

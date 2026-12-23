@@ -19,6 +19,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::statuses::{CreateStatus, PollForm};
 
+/// How long one worker owns a claimed scheduled post. Publishing a row is local work, so
+/// this is generous enough for a full batch while still recovering a crashed worker's row.
+const CLAIM_LEASE_SECS: i64 = 300;
+
 /// The composed post, echoed back exactly as stored.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScheduledParams {
@@ -136,14 +140,24 @@ pub(crate) async fn store(
 
 /// Publishes every post whose time has come. Returns how many went out.
 pub async fn publish_due(state: &AppState) -> ApiResult<usize> {
-    let rows = nodus_server_store::schedules::due(state.store().pool(), 50).await?;
+    let pool = state.store().pool();
+    let rows = nodus_server_store::schedules::claim(pool, 50, CLAIM_LEASE_SECS).await?;
     let mut published = 0;
     for row in &rows {
+        if nodus_server_store::accounts::is_deleted_or_suspended(pool, &row.account_id).await? {
+            tracing::info!(
+                id = %row.id,
+                account = %row.account_id,
+                "dropping a scheduled post for a suspended or deleted account"
+            );
+            nodus_server_store::schedules::remove(pool, &row.id).await?;
+            continue;
+        }
         let Ok(params) = serde_json::from_value::<ScheduledParams>(row.params.clone()) else {
             // A row we cannot read is one we will never publish; drop it rather than fail
             // the same way every half minute forever.
             tracing::warn!(id = %row.id, "dropping an unreadable scheduled post");
-            nodus_server_store::schedules::remove(state.store().pool(), &row.id).await?;
+            nodus_server_store::schedules::remove(pool, &row.id).await?;
             continue;
         };
         let request = CreateStatus {
@@ -166,13 +180,15 @@ pub async fn publish_due(state: &AppState) -> ApiResult<usize> {
         };
         match crate::statuses::publish(state, &row.account_id, request).await {
             Ok(status) => {
-                nodus_server_store::schedules::remove(state.store().pool(), &row.id).await?;
+                nodus_server_store::schedules::remove(pool, &row.id).await?;
                 published += 1;
                 tracing::info!(id = %row.id, status = %status.id, "scheduled post published");
             }
             // Leaving the row means the next pass tries again: the common reason is a
-            // post that becomes valid later, such as media that finished processing.
+            // post that becomes valid later, such as media that finished processing. The
+            // claim is released so the next pass is not held off until the lease expires.
             Err(error) => {
+                nodus_server_store::schedules::release(pool, &row.id).await?;
                 tracing::warn!(id = %row.id, error = %error.message(), "scheduled post not published");
             }
         }

@@ -241,20 +241,35 @@ pub async fn enqueue_actor_update(
 /// The states a delivery row can be in.
 pub const STATES: [&str; 4] = ["pending", "failed", "gave_up", "delivered"];
 
-/// The deliveries that are due, oldest first.
+/// Leases up to `limit` due deliveries for one worker, oldest first.
 ///
 /// A `gave_up` row is never due again: it is an operator's decision whether to retry it,
-/// not the worker's. A `failed` row is still owed and still scheduled.
-pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<DeliveryRow>, sqlx::Error> {
+/// not the worker's. A `failed` row is still owed and still scheduled. The lease plus
+/// `FOR UPDATE SKIP LOCKED` keeps two replicas from posting the same activity, while a
+/// crashed worker's row returns once `claimed_until` passes.
+pub async fn claim(
+    pool: &PgPool,
+    limit: i64,
+    lease_seconds: i64,
+) -> Result<Vec<DeliveryRow>, sqlx::Error> {
     let rows: Vec<(String, String, String, Value, i32)> = sqlx::query_as(
-        "SELECT id, account_id, inbox_url, activity, attempts FROM federation_delivery f \
-          WHERE state IN ('pending', 'failed') AND next_attempt_at <= now() \
-            AND NOT EXISTS (SELECT 1 FROM domain_pause p \
-                             WHERE p.domain = f.host \
-                               AND (p.expires_at IS NULL OR p.expires_at > now())) \
-          ORDER BY next_attempt_at, created_at LIMIT $1",
+        "UPDATE federation_delivery \
+            SET claimed_until = now() + ($2::bigint * interval '1 second') \
+          WHERE id IN ( \
+              SELECT f.id FROM federation_delivery f \
+               WHERE f.state IN ('pending', 'failed') AND f.next_attempt_at <= now() \
+                 AND (f.claimed_until IS NULL OR f.claimed_until < now()) \
+                 AND NOT EXISTS (SELECT 1 FROM domain_pause p \
+                                  WHERE p.domain = f.host \
+                                    AND (p.expires_at IS NULL OR p.expires_at > now())) \
+               ORDER BY f.next_attempt_at, f.created_at \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $1 \
+          ) \
+         RETURNING id, account_id, inbox_url, activity, attempts",
     )
     .bind(limit)
+    .bind(lease_seconds)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -279,7 +294,8 @@ pub async fn delivered(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE federation_delivery \
-            SET state = 'delivered', delivered_at = now(), last_status_code = $2 \
+            SET state = 'delivered', delivered_at = now(), last_status_code = $2, \
+                claimed_until = NULL \
           WHERE id = $1",
     )
     .bind(id)
@@ -310,7 +326,7 @@ pub async fn failed(
         "UPDATE federation_delivery \
             SET attempts = $2, last_error = $3, last_status_code = $4, \
                 state = CASE WHEN $5 AND $2 < $6 THEN 'failed' ELSE 'gave_up' END, \
-                next_attempt_at = $7 \
+                next_attempt_at = $7, claimed_until = NULL \
           WHERE id = $1",
     )
     .bind(id)
@@ -452,7 +468,8 @@ pub async fn list(
 pub async fn requeue(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
     let requeued: Option<String> = sqlx::query_scalar(
         "UPDATE federation_delivery \
-            SET state = 'pending', attempts = 0, next_attempt_at = now(), delivered_at = NULL \
+            SET state = 'pending', attempts = 0, next_attempt_at = now(), delivered_at = NULL, \
+                claimed_until = NULL \
           WHERE id = $1 RETURNING id",
     )
     .bind(id)
@@ -468,7 +485,8 @@ pub async fn requeue(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Er
 pub async fn requeue_failed(pool: &PgPool, host: Option<&str>) -> Result<u64, sqlx::Error> {
     let requeued = sqlx::query(
         "UPDATE federation_delivery \
-            SET state = 'pending', attempts = 0, next_attempt_at = now(), delivered_at = NULL \
+            SET state = 'pending', attempts = 0, next_attempt_at = now(), delivered_at = NULL, \
+                claimed_until = NULL \
           WHERE state IN ('failed', 'gave_up') \
             AND ($1::text IS NULL OR host = $1)",
     )
