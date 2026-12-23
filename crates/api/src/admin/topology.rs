@@ -397,6 +397,34 @@ async fn topology(State(_state): State<AppState>, auth: Auth) -> ApiResult<Json<
     }))
 }
 
+/// Drains `stream` into `entries` until the limit, the end of the stream, or a failure
+/// after at least one entry.
+///
+/// The telemetry stream sends its buffered snapshot and then stays open for live entries,
+/// so it does not end on its own. Writing into the caller's `Vec` is what lets the caller
+/// keep what arrived when its probe budget expires mid-stream.
+async fn collect_logs<S>(stream: &mut S, limit: usize, entries: &mut Vec<LogEntry>) -> ApiResult<()>
+where
+    S: futures_util::Stream<Item = Result<LogEntry, tonic::Status>> + Unpin,
+{
+    while entries.len() < limit {
+        match stream.next().await {
+            Some(Ok(entry)) => entries.push(entry),
+            Some(Err(status)) => {
+                if entries.is_empty() {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        status.message().to_owned(),
+                    ));
+                }
+                break;
+            }
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 async fn logs(
     State(_state): State<AppState>,
     auth: Auth,
@@ -410,7 +438,8 @@ async fn logs(
     let limit = query.limit.unwrap_or(200).min(LOG_LIMIT);
     let min_level = level_value(query.min_level.as_deref().unwrap_or("info"));
 
-    let collected = tokio::time::timeout(PROBE_BUDGET, async {
+    let mut entries: Vec<LogEntry> = Vec::with_capacity(limit);
+    let budget = tokio::time::timeout(PROBE_BUDGET, async {
         let mut client = client(target)
             .await
             .map_err(|error| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, error))?;
@@ -427,31 +456,25 @@ async fn logs(
                 )
             })?
             .into_inner();
-        let mut entries: Vec<LogEntry> = Vec::with_capacity(limit);
-        while entries.len() < limit {
-            match stream.next().await {
-                Some(Ok(entry)) => entries.push(entry),
-                Some(Err(status)) => {
-                    if entries.is_empty() {
-                        return Err(ApiError::new(
-                            axum::http::StatusCode::BAD_GATEWAY,
-                            status.message().to_owned(),
-                        ));
-                    }
-                    break;
-                }
-                None => break,
-            }
-        }
-        Ok::<_, ApiError>(entries)
+        collect_logs(&mut stream, limit, &mut entries).await
     })
-    .await
-    .map_err(|_| {
-        ApiError::new(
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
-            format!("{} did not answer in time", target.name()),
-        )
-    })??;
+    .await;
+
+    let collected = match budget {
+        Ok(result) => {
+            result?;
+            entries
+        }
+        Err(_) => {
+            if entries.is_empty() {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    format!("{} did not answer in time", target.name()),
+                ));
+            }
+            entries
+        }
+    };
 
     Ok(Json(collected.into_iter().map(log_dto).collect()))
 }
@@ -512,6 +535,9 @@ fn log_dto(entry: LogEntry) -> LogDto {
         message: entry.message,
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 pub fn router() -> Router<AppState> {
     Router::new()

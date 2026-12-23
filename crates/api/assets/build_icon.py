@@ -3,7 +3,7 @@
 
 The SVG is the source of truth; this exists because federation and older clients still ask
 for a PNG, and shipping a hand-edited binary with no way to regenerate it is worse than
-shipping the thirty lines that make it. Run from this directory: `python3 build_icon.py`.
+shipping the small script that makes it. Run from this directory: `python3 build_icon.py`.
 """
 
 import struct
@@ -12,11 +12,20 @@ import zlib
 SIZE = 512
 SUPERSAMPLE = 4
 
-PRIMARY = (0x3F, 0x63, 0xC9)
+BACKGROUND = (0x0F, 0x17, 0x2A)
 WHITE = (255, 255, 255)
-ACCENT = (0x8E, 0xF0, 0xC5)
 
-RADIUS = 116
+RADIUS = 128
+STROKE = 48
+HALF_STROKE = STROKE // 2
+
+LEFT_X = 188
+RIGHT_X = 324
+STEM_TOP_Y = 224
+STEM_BOTTOM_Y = 344
+ARCH_CENTER_X = (LEFT_X + RIGHT_X) // 2
+ARCH_CENTER_Y = 292
+ARCH_RADIUS = (RIGHT_X - LEFT_X) // 2
 
 
 def inside_rounded(x, y):
@@ -38,23 +47,34 @@ def on_segment(x, y, x1, y1, x2, y2, half_width):
     return (x - px) ** 2 + (y - py) ** 2 <= half_width**2
 
 
-STEM = ((160, 156), (160, 356))
-DIAGONAL = ((160, 356), (352, 156))
-RIGHT = ((352, 156), (352, 356))
-STROKE = 13
+def on_arch(x, y):
+    if y > ARCH_CENTER_Y:
+        return False
+    dx = x - ARCH_CENTER_X
+    dy = y - ARCH_CENTER_Y
+    distance_squared = dx * dx + dy * dy
+    inner = ARCH_RADIUS - HALF_STROKE
+    outer = ARCH_RADIUS + HALF_STROKE
+    return inner * inner <= distance_squared <= outer * outer
+
+
+def on_n(x, y):
+    if x < LEFT_X - HALF_STROKE or x > RIGHT_X + HALF_STROKE:
+        return False
+    if y < STEM_TOP_Y - HALF_STROKE or y > STEM_BOTTOM_Y + HALF_STROKE:
+        return False
+    if on_segment(x, y, LEFT_X, STEM_TOP_Y, LEFT_X, STEM_BOTTOM_Y, HALF_STROKE):
+        return True
+    if on_segment(x, y, RIGHT_X, ARCH_CENTER_Y, RIGHT_X, STEM_BOTTOM_Y, HALF_STROKE):
+        return True
+    return on_arch(x, y)
 
 
 def colour_at(x, y):
-    if (x - 352) ** 2 + (y - 156) ** 2 <= 46**2:
-        return ACCENT
-    for cx, cy in ((160, 156), (160, 356), (352, 356)):
-        if (x - cx) ** 2 + (y - cy) ** 2 <= 34**2:
-            return WHITE
-    for segment in (STEM, DIAGONAL, RIGHT):
-        if on_segment(x, y, *segment[0], *segment[1], STROKE):
-            return WHITE
+    if on_n(x, y):
+        return WHITE
     if inside_rounded(x, y):
-        return PRIMARY
+        return BACKGROUND
     return None
 
 
