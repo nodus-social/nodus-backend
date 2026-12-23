@@ -1023,6 +1023,7 @@ struct LibraryItem {
     preview_url: String,
     #[serde(rename = "type")]
     kind: String,
+    description: String,
     size: i64,
     width: Option<i32>,
     height: Option<i32>,
@@ -1074,6 +1075,7 @@ async fn library(
                 preview_url: state.instance().url(&format!("/media/{}/preview", row.id)),
                 kind: MediaAttachmentDto::kind_name(&row.content_type).to_owned(),
                 id: row.id,
+                description: row.description,
                 size: row.size,
                 width: row.width,
                 height: row.height,

@@ -505,6 +505,9 @@ async fn a_different_description_on_reuse_is_refused() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(again["id"], id);
         assert_eq!(again["description"], "one");
+
+        let library = library(&app, &token).await;
+        assert_eq!(item(&library, &id)["description"], "one");
     })
     .await;
 }

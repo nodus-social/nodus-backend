@@ -615,6 +615,7 @@ pub struct LibraryRow {
     pub id: String,
     pub digest: String,
     pub content_type: String,
+    pub description: String,
     pub size: i64,
     pub width: Option<i32>,
     pub height: Option<i32>,
@@ -641,8 +642,8 @@ pub async fn library(
     limit: i64,
 ) -> Result<Vec<LibraryRow>, sqlx::Error> {
     sqlx::query_as::<_, LibraryRow>(
-        "SELECT m.id, m.digest, m.content_type, m.size, m.width, m.height, m.created_at, \
-                m.status_id, m.stored_object_id, \
+        "SELECT m.id, m.digest, m.content_type, m.description, m.size, m.width, m.height, \
+                m.created_at, m.status_id, m.stored_object_id, \
                 CASE WHEN count(*) OVER w > 1 \
                      THEN NULLIF(first_value(m.id) OVER w, m.id) END AS duplicate_of \
          FROM media_attachment m \
