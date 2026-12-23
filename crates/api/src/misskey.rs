@@ -116,6 +116,8 @@ async fn note_for(
     };
     // A note's `tags` and `emojis` were hardcoded empty while a status carried them.
     let decorations = note_decorations(state, row, reads).await?;
+    let status_sensitive =
+        crate::dto::effective_sensitive(row.sensitive, account, !attachments.is_empty());
     let reaction_map: BTreeMap<String, u64> = reactions
         .iter()
         .map(|entry| {
@@ -181,7 +183,7 @@ async fn note_for(
         file_ids: attachments.iter().map(|file| file.id.clone()).collect(),
         files: attachments
             .iter()
-            .map(|file| file_for(state, file))
+            .map(|file| file_for(state, file, status_sensitive))
             .collect(),
         tags: decorations.tags,
         poll: None,
@@ -195,7 +197,7 @@ async fn note_for(
     })
 }
 
-fn file_for(state: &AppState, row: &MediaRow) -> File {
+fn file_for(state: &AppState, row: &MediaRow, status_sensitive: bool) -> File {
     let url = state.instance().url(&format!("/media/{}", row.id));
     File {
         id: row.id.clone(),
@@ -205,7 +207,7 @@ fn file_for(state: &AppState, row: &MediaRow) -> File {
         url: url.clone(),
         thumbnail_url: Some(url),
         size: u64::try_from(row.size).unwrap_or_default(),
-        is_sensitive: row.sensitive,
+        is_sensitive: status_sensitive || row.sensitive,
         blurhash: row.blurhash.clone(),
     }
 }
@@ -740,6 +742,11 @@ async fn create_note(
         return Err(ApiError::unprocessable("Unknown file id"));
     }
     let media_sensitive = attachments.iter().any(|attachment| attachment.sensitive);
+    let sensitive = crate::dto::effective_sensitive(
+        body.sensitive || media_sensitive,
+        &auth.0.account,
+        !attachments.is_empty(),
+    );
     let renote_target = match body.renote_id.as_deref() {
         Some(external) => {
             let target = resolve_note_target(
@@ -788,7 +795,7 @@ async fn create_note(
             content_format: "mfm",
             spoiler_text: &cw,
             visibility: visibility_in(body.visibility),
-            sensitive: body.sensitive || media_sensitive,
+            sensitive,
             in_reply_to_id: reply_target.as_ref().map(|reply| reply.id.as_str()),
             in_reply_to_account_id: reply_target.as_ref().map(|reply| reply.account_id.as_str()),
             reblog_of_id: renote_target.as_ref().map(|target| target.id.as_str()),

@@ -19,7 +19,9 @@ use nodus_server_store::social::ViewerFlags;
 use nodus_server_store::statuses::{InteractionAudience, NewStatus, StatusRow};
 
 use crate::auth::{Auth, MaybeAuth};
-use crate::dto::{account_url_parts, accounts_with_pictures, AccountDto, StatusDto};
+use crate::dto::{
+    account_url_parts, accounts_with_pictures, effective_sensitive, AccountDto, StatusDto,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::mastodon::PageQuery;
 use crate::state::AppState;
@@ -249,6 +251,17 @@ pub(crate) async fn publish(
     let poll = validated_poll(&request)?;
     let text = request.status.trim();
     let media_ids = validate_media(state, account_id, &request.media_ids).await?;
+    let requested_sensitive = request.sensitive.unwrap_or(false);
+    let sensitive = if media_ids.is_empty() {
+        requested_sensitive
+    } else {
+        let account = state
+            .store()
+            .account(account_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Record not found"))?;
+        effective_sensitive(requested_sensitive, &account, true)
+    };
     let mention_ids = resolve_mentions(state, text).await?;
     let tags = extract_tags(text);
     // The parent is read under the author's own visibility rule: a reply names its parent
@@ -283,7 +296,7 @@ pub(crate) async fn publish(
             content_format: "html",
             spoiler_text: request.spoiler_text.as_deref().unwrap_or_default(),
             visibility: &visibility,
-            sensitive: request.sensitive.unwrap_or(false),
+            sensitive,
             in_reply_to_id: in_reply_to.as_ref().map(|row| row.id.as_str()),
             in_reply_to_account_id: in_reply_to.as_ref().map(|row| row.account_id.as_str()),
             reblog_of_id: None,

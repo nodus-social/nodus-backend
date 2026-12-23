@@ -536,6 +536,21 @@ pub struct ApplicationDto {
     pub website: Option<String>,
 }
 
+/// Whether a status must be rendered as sensitive.
+///
+/// A moderator marking an account's media sensitive does not rewrite every post the
+/// account already published: the flag lives on the account, so any status carrying
+/// media is shown behind a warning while the account is sensitized. Text-only statuses
+/// have nothing to hide and stay as composed.
+#[must_use]
+pub(crate) fn effective_sensitive(
+    row_sensitive: bool,
+    account: &AccountRow,
+    has_media: bool,
+) -> bool {
+    row_sensitive || (has_media && account.sensitized_at.is_some())
+}
+
 impl StatusDto {
     /// `uri` falls back to our own URL for local statuses, which is what Mastodon does:
     /// clients use `uri` as the stable identity and `url` as the human page.
@@ -569,7 +584,7 @@ impl StatusDto {
             created_at: row.created_at,
             in_reply_to_id: row.in_reply_to_id.clone(),
             in_reply_to_account_id: row.in_reply_to_account_id.clone(),
-            sensitive: row.sensitive,
+            sensitive: effective_sensitive(row.sensitive, account, !media.is_empty()),
             spoiler_text: row.spoiler_text.clone(),
             visibility: row.visibility.clone(),
             language: row.language.clone(),

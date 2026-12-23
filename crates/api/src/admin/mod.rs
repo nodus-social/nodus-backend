@@ -26,6 +26,8 @@ mod settings_transfer;
 pub(crate) mod stats;
 mod topology;
 
+use std::collections::HashSet;
+
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -347,6 +349,12 @@ const DEFAULT_MEASURES: &str = "new_users,statuses,active_user_count,interaction
 
 const MAX_SPAN_DAYS: i64 = 366;
 
+/// The largest number of distinct measure keys one request may ask for.
+///
+/// The built-in set is seven; a request asking for more than this is enumerating the
+/// endpoint rather than drawing a chart, and each key costs two date-series scans.
+const MAX_MEASURE_KEYS: usize = 20;
+
 async fn measures(
     State(state): State<AppState>,
     auth: Auth,
@@ -359,27 +367,57 @@ async fn measures(
         .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
     let days = query.days.unwrap_or(7).clamp(1, MAX_SPAN_DAYS);
-    let start = query
+    let start = match query
         .start_at
         .as_deref()
         .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| end - chrono::Duration::days(days - 1));
+    {
+        Some(start) => start,
+        None => end
+            .checked_sub_signed(chrono::Duration::days(days - 1))
+            .ok_or_else(|| {
+                ApiError::unprocessable("the requested date range starts before the calendar")
+            })?,
+    };
     if start > end {
         return Err(ApiError::unprocessable("start_at is after end_at"));
     }
     let span = (end - start).num_days() + 1;
-    let previous_end = start - chrono::Duration::days(1);
-    let previous_start = previous_end - chrono::Duration::days(span - 1);
+    if span > MAX_SPAN_DAYS {
+        return Err(ApiError::unprocessable(format!(
+            "the requested range spans {span} days; at most {MAX_SPAN_DAYS} are allowed"
+        )));
+    }
+    let previous_end = start
+        .checked_sub_signed(chrono::Duration::days(1))
+        .ok_or_else(|| {
+            ApiError::unprocessable("the requested date range starts before the calendar")
+        })?;
+    let previous_start = previous_end
+        .checked_sub_signed(chrono::Duration::days(span - 1))
+        .ok_or_else(|| {
+            ApiError::unprocessable("the previous date range falls outside the calendar")
+        })?;
 
-    let keys: Vec<String> = query
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    for key in query
         .keys
         .as_deref()
         .unwrap_or(DEFAULT_MEASURES)
         .split(',')
         .map(str::trim)
         .filter(|key| !key.is_empty())
-        .map(str::to_owned)
-        .collect();
+    {
+        if seen.insert(key) {
+            keys.push(key.to_owned());
+        }
+    }
+    if keys.len() > MAX_MEASURE_KEYS {
+        return Err(ApiError::unprocessable(format!(
+            "at most {MAX_MEASURE_KEYS} distinct measure keys may be requested"
+        )));
+    }
 
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {

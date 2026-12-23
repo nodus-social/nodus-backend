@@ -2129,7 +2129,7 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
             .url(&format!("/@{}/{}", account.username, row.id)),
         content: row.content_html.clone(),
         published: row.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-        sensitive: row.sensitive,
+        sensitive: crate::dto::effective_sensitive(row.sensitive, account, !media.is_empty()),
         summary: row.spoiler_text.clone(),
         attachments,
         emojis: Vec::new(),
