@@ -460,20 +460,17 @@ async fn logs(
     })
     .await;
 
-    let collected = match budget {
-        Ok(result) => {
-            result?;
-            entries
+    let collected = if let Ok(result) = budget {
+        result?;
+        entries
+    } else {
+        if entries.is_empty() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                format!("{} did not answer in time", target.name()),
+            ));
         }
-        Err(_) => {
-            if entries.is_empty() {
-                return Err(ApiError::new(
-                    axum::http::StatusCode::GATEWAY_TIMEOUT,
-                    format!("{} did not answer in time", target.name()),
-                ));
-            }
-            entries
-        }
+        entries
     };
 
     Ok(Json(collected.into_iter().map(log_dto).collect()))
