@@ -60,9 +60,12 @@ fn parse_handle(instance: &crate::InstanceConfig, raw: &str) -> Option<(String, 
     Some((username.to_owned(), domain))
 }
 
-/// The local row an alias URI names, including a local row whose actor identity has not
-/// been minted yet (its stored URI is the fallback URL, not the row's `uri`).
-async fn account_for_uri(state: &AppState, uri: &str) -> ApiResult<Option<AccountRow>> {
+/// The row an alias URI names, including a local row whose actor identity has not been
+/// minted yet (its stored URI is the fallback URL, not the row's `uri`).
+///
+/// Shared with the inbound `Move` path so a target on this instance resolves from the
+/// local table instead of being fetched over the network.
+pub(crate) async fn account_for_uri(state: &AppState, uri: &str) -> ApiResult<Option<AccountRow>> {
     if let Some(row) = accounts::by_uri(state.store().pool(), uri).await? {
         return Ok(row.deleted_at.is_none().then_some(row));
     }

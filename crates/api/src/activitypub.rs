@@ -1020,6 +1020,15 @@ async fn move_remote_actor(
     remote: &AccountRow,
     activity: &Activity,
 ) -> ApiResult<()> {
+    // The object names the actor that is moving; an activity claiming another actor is
+    // not about the key that signed it.
+    if activity_target_id(activity) != Some(activity.actor.as_str()) {
+        tracing::info!(
+            actor = %activity.actor,
+            "ignored a move whose object is not its actor"
+        );
+        return Ok(());
+    }
     let Some(target) = activity
         .extra
         .get("target")
@@ -1028,37 +1037,69 @@ async fn move_remote_actor(
     else {
         return Ok(());
     };
-    if target == activity.actor || validate_remote_url(target).is_err() {
+    if target == activity.actor {
         tracing::info!(actor = %activity.actor, target = %target, "ignored a move to an unusable target");
         return Ok(());
     }
-    let pool = state.store().pool();
-    let confirmed = match accounts::by_uri(pool, target).await? {
-        // A target that has already published aliases has answered the question; asking
-        // again would let a transient outage silently drop a consented redirect.
-        Some(row) if !row.also_known_as.is_empty() => {
-            names_actor(&row.also_known_as, &activity.actor)
-        }
-        _ => {
-            let parsed = validate_remote_url(target)?;
-            let domain = parsed
-                .host_str()
-                .ok_or_else(|| ApiError::unprocessable("move target has no host"))?;
-            ensure_domain_allowed(state, domain).await?;
-            match fetch_remote_actor(state, target, domain).await {
-                Ok(row) => names_actor(&row.also_known_as, &activity.actor),
-                Err(error) => {
-                    tracing::info!(actor = %activity.actor, target = %target, error = %error.message(), "could not verify a move");
-                    return Ok(());
-                }
-            }
+    let Ok(parsed) = validate_remote_url(target) else {
+        tracing::info!(actor = %activity.actor, target = %target, "ignored a move to an unusable target");
+        return Ok(());
+    };
+    // A target on this instance may not have minted its actor URI yet, so the local table
+    // is asked before the network: fetching our own domain would always fail verification.
+    if let Some(local) = crate::account_move::account_for_uri(state, target)
+        .await?
+        .filter(|row| row.local)
+    {
+        return confirm_move(state, remote, activity, target, &local.also_known_as).await;
+    }
+    let domain = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::unprocessable("move target has no host"))?;
+    ensure_domain_allowed(state, domain).await?;
+    // A cached remote target's aliases may be stale in both directions: a newly added
+    // alias is absent, and a removed one still reads as consent. Always re-read the
+    // target document before deciding.
+    let actor = match fetch_remote_actor_document(state, target).await {
+        Ok(actor) => actor,
+        Err(error) => {
+            tracing::info!(actor = %activity.actor, target = %target, error = %error.message(), "could not verify a move");
+            return Ok(());
         }
     };
-    if !confirmed {
+    apply_remote_move(state, remote, activity, target, domain, &actor).await
+}
+
+/// Records a `Move` against the target's freshly fetched actor document.
+///
+/// Split out from the inbox handler so the refresh is testable without a peer: the
+/// federation client refuses loopback, so a test cannot stand one up. The handler is the
+/// only production caller.
+async fn apply_remote_move(
+    state: &AppState,
+    remote: &AccountRow,
+    activity: &Activity,
+    target: &str,
+    domain: &str,
+    actor: &Actor,
+) -> ApiResult<()> {
+    let fresh = upsert_remote_actor(state, target, domain, actor).await?;
+    confirm_move(state, remote, activity, target, &fresh.also_known_as).await
+}
+
+/// Records the redirect once the target's current aliases name the mover.
+async fn confirm_move(
+    state: &AppState,
+    remote: &AccountRow,
+    activity: &Activity,
+    target: &str,
+    aliases: &[String],
+) -> ApiResult<()> {
+    if !names_actor(aliases, &activity.actor) {
         tracing::info!(actor = %activity.actor, target = %target, "ignored a move the target does not confirm");
         return Ok(());
     }
-    accounts::set_moved_to(pool, &remote.id, Some(target)).await?;
+    accounts::set_moved_to(state.store().pool(), &remote.id, Some(target)).await?;
     Ok(())
 }
 
@@ -1171,6 +1212,12 @@ async fn fetch_remote_actor(
     actor_url: &str,
     domain: &str,
 ) -> ApiResult<AccountRow> {
+    let actor = fetch_remote_actor_document(state, actor_url).await?;
+    upsert_remote_actor(state, actor_url, domain, &actor).await
+}
+
+/// Reads an actor document and binds its id to the URL it was requested from.
+async fn fetch_remote_actor_document(state: &AppState, actor_url: &str) -> ApiResult<Actor> {
     let actor = state
         .fediverse_client()
         .actor_url(actor_url)
@@ -1181,7 +1228,7 @@ async fn fetch_remote_actor(
             "actor document id does not match requested actor URL",
         ));
     }
-    upsert_remote_actor(state, actor_url, domain, &actor).await
+    Ok(actor)
 }
 
 /// Whether an inbound document may name this URL.
@@ -2673,25 +2720,29 @@ mod tests {
         .expect("seed remote account")
     }
 
-    fn move_activity(actor: &str, target: &str) -> Activity {
+    fn move_activity_naming(actor: &str, object: &str, target: &str) -> Activity {
         let mut extra = Map::new();
         extra.insert("target".to_owned(), serde_json::json!(target));
         Activity {
             id: Some(format!("{actor}#moves/{}", Id::new())),
             kind: ActivityKind::Move,
             actor: actor.to_owned(),
-            object: ActivityObject::Id(actor.to_owned()),
+            object: ActivityObject::Id(object.to_owned()),
             to: Vec::new(),
             cc: Vec::new(),
             extra,
         }
     }
 
+    fn move_activity(actor: &str, target: &str) -> Activity {
+        move_activity_naming(actor, actor, target)
+    }
+
     #[tokio::test]
     async fn an_unverified_move_changes_nothing() {
         with_isolated_state(|store, state| async move {
             let mover_uri = "https://old.test/users/a";
-            let target_uri = "https://new.test/users/a";
+            let target_uri = "https://missing.invalid/users/a";
             seed_remote(&store, mover_uri).await;
             seed_remote(&store, target_uri).await;
             let stranger = "https://stranger.test/users/b".to_owned();
@@ -2721,12 +2772,23 @@ mod tests {
     async fn a_move_the_target_acknowledges_is_recorded_without_deleting_anything() {
         with_isolated_state(|store, state| async move {
             let mover_uri = "https://old.test/users/a";
-            let target_uri = "https://new.test/users/a";
             let mover = seed_remote(&store, mover_uri).await;
-            seed_remote(&store, target_uri).await;
-            accounts::set_also_known_as(store.pool(), target_uri, &[mover_uri.to_owned()])
+            let heir = accounts::insert(
+                store.pool(),
+                &accounts::NewAccount {
+                    username: "heir",
+                    display_name: "Heir",
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert local heir");
+            accounts::add_alias(store.pool(), &heir.id, mover_uri)
                 .await
                 .expect("seed target aliases");
+            let target_uri = format!("https://social.test/users/{}", heir.username);
             let status_uri = format!("https://old.test/notes/{}", Id::new());
             statuses::upsert_remote(
                 store.pool(),
@@ -2747,7 +2809,7 @@ mod tests {
             .await
             .expect("seed status");
 
-            ingest_activity(&state, &move_activity(mover_uri, target_uri))
+            ingest_activity(&state, &move_activity(mover_uri, &target_uri))
                 .await
                 .expect("ingest move");
 
@@ -2755,7 +2817,7 @@ mod tests {
                 .await
                 .expect("read mover")
                 .expect("mover row");
-            assert_eq!(stored.moved_to.as_deref(), Some(target_uri));
+            assert_eq!(stored.moved_to.as_deref(), Some(target_uri.as_str()));
             assert!(statuses::by_uri(store.pool(), &status_uri)
                 .await
                 .expect("read status")
@@ -2798,6 +2860,174 @@ mod tests {
             .await
             .expect_err("an actor we cannot fetch cannot move");
             assert!(!error.message().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_remote_target_cache_does_not_confirm_a_move() {
+        with_isolated_state(|store, state| async move {
+            let mover_uri = "https://old.test/users/a";
+            let target_uri = "https://missing.invalid/users/a";
+            seed_remote(&store, mover_uri).await;
+            seed_remote(&store, target_uri).await;
+            // The cache still names the mover, but the target cannot be re-read: a stale
+            // alias must not stand in for the target's current document.
+            accounts::set_also_known_as(store.pool(), target_uri, &[mover_uri.to_owned()])
+                .await
+                .expect("seed stale consent");
+
+            ingest_activity(&state, &move_activity(mover_uri, target_uri))
+                .await
+                .expect("a move that cannot be verified is ignored");
+
+            let stored = accounts::by_uri(store.pool(), mover_uri)
+                .await
+                .expect("read mover")
+                .expect("mover row");
+            assert!(stored.moved_to.is_none());
+            let target = accounts::by_uri(store.pool(), target_uri)
+                .await
+                .expect("read target")
+                .expect("target row");
+            assert_eq!(target.also_known_as, vec![mover_uri.to_owned()]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_remote_target_document_replaces_the_stale_alias_cache() {
+        with_isolated_state(|store, state| async move {
+            let mover_uri = "https://old.test/users/a";
+            let target_uri = "https://new.test/users/a";
+            let mover = seed_remote(&store, mover_uri).await;
+            seed_remote(&store, target_uri).await;
+            accounts::set_also_known_as(store.pool(), target_uri, &[mover_uri.to_owned()])
+                .await
+                .expect("seed stale consent");
+            let activity = move_activity(mover_uri, target_uri);
+
+            // A removed alias in the fresh document wins over a cached alias naming the
+            // mover: an unconsented move must be ignored and the cache updated.
+            let stranger = "https://stranger.test/users/b";
+            let removed = serde_json::json!({
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": target_uri,
+                "type": "Person",
+                "preferredUsername": "a",
+                "alsoKnownAs": [stranger],
+            });
+            let actor = Actor::from_json(&removed).expect("parse removed alias document");
+            super::apply_remote_move(&state, &mover, &activity, target_uri, "new.test", &actor)
+                .await
+                .expect("apply removed alias document");
+            let stored = accounts::by_uri(store.pool(), mover_uri)
+                .await
+                .expect("read mover")
+                .expect("mover row");
+            assert!(stored.moved_to.is_none());
+            let target = accounts::by_uri(store.pool(), target_uri)
+                .await
+                .expect("read target")
+                .expect("target row");
+            assert_eq!(target.also_known_as, vec![stranger.to_owned()]);
+
+            // A newly added alias in the fresh document wins over a cache that omits it.
+            let named = serde_json::json!({
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": target_uri,
+                "type": "Person",
+                "preferredUsername": "a",
+                "alsoKnownAs": [mover_uri],
+            });
+            let actor = Actor::from_json(&named).expect("parse named alias document");
+            super::apply_remote_move(&state, &mover, &activity, target_uri, "new.test", &actor)
+                .await
+                .expect("apply named alias document");
+            let stored = accounts::by_uri(store.pool(), mover_uri)
+                .await
+                .expect("read mover")
+                .expect("mover row");
+            assert_eq!(stored.moved_to.as_deref(), Some(target_uri));
+            let target = accounts::by_uri(store.pool(), target_uri)
+                .await
+                .expect("read target")
+                .expect("target row");
+            assert_eq!(target.also_known_as, vec![mover_uri.to_owned()]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_move_to_a_local_account_without_a_minted_uri_is_recorded() {
+        with_isolated_state(|store, state| async move {
+            let mover_uri = "https://old.test/users/a";
+            seed_remote(&store, mover_uri).await;
+            let heir = accounts::insert(
+                store.pool(),
+                &accounts::NewAccount {
+                    username: "unminted_heir",
+                    display_name: "Unminted Heir",
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert local heir");
+            assert!(heir.uri.is_none(), "the local account has no minted uri");
+            accounts::add_alias(store.pool(), &heir.id, mover_uri)
+                .await
+                .expect("seed target aliases");
+            let target_uri = format!("https://social.test/users/{}", heir.username);
+
+            ingest_activity(&state, &move_activity(mover_uri, &target_uri))
+                .await
+                .expect("ingest move to a local target");
+
+            let stored = accounts::by_uri(store.pool(), mover_uri)
+                .await
+                .expect("read mover")
+                .expect("mover row");
+            assert_eq!(stored.moved_to.as_deref(), Some(target_uri.as_str()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_object_is_not_its_actor_is_ignored() {
+        with_isolated_state(|store, state| async move {
+            let mover_uri = "https://old.test/users/a";
+            seed_remote(&store, mover_uri).await;
+            let heir = accounts::insert(
+                store.pool(),
+                &accounts::NewAccount {
+                    username: "object_heir",
+                    display_name: "Object Heir",
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert local heir");
+            accounts::add_alias(store.pool(), &heir.id, mover_uri)
+                .await
+                .expect("seed target aliases");
+            let target_uri = format!("https://social.test/users/{}", heir.username);
+
+            ingest_activity(
+                &state,
+                &move_activity_naming(mover_uri, "https://other.test/users/b", &target_uri),
+            )
+            .await
+            .expect("a move for another object is ignored");
+
+            let stored = accounts::by_uri(store.pool(), mover_uri)
+                .await
+                .expect("read mover")
+                .expect("mover row");
+            assert!(stored.moved_to.is_none());
         })
         .await;
     }
