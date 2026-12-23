@@ -346,6 +346,27 @@ test set `NODUS_AUTH_SECURE_COOKIES=false`.
 The `--roles` flag and split topology below are the target design; the current
 binary starts the monolith surface only.
 
+## Container image
+
+`ghcr.io/nodus-social/nodus-backend` is a `linux/amd64` Debian bookworm image carrying
+all six server binaries (`nodus-api`, `nodus-media`, `nodus-feed`, `nodus-scan`,
+`nodus-prune`, `nodus-calc`). The entrypoint is `tini`, so the role is the command:
+
+```bash
+docker run -d --env-file nodus.env ghcr.io/nodus-social/nodus-backend nodus-api
+```
+
+`latest` and `main` follow the main branch and `sha-<short>` pins a commit; a `v*` tag
+publishes the semver tags (`1.2`, `1.2.3`) beside the literal tag. The `nodus.pins`
+label names the trees the image was built from, in the order
+`nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>`.
+
+Every role reads `NODUS_DATABASE_URL`; the API also needs `NODUS_DOMAIN` and
+`NODUS_BASE_URL`, and `nodus-feed` and `nodus-calc` need `TOKEN_ENC_KEY` (see
+`docs/entrypoints.md`). The container runs as uid 10001 and keeps its state under
+`/var/lib/nodus` (media defaults to `/var/lib/nodus/media`), so mount a volume there
+whenever the container's state should outlive it.
+
 ## Kubernetes shape
 
 When the monolith is no longer enough:

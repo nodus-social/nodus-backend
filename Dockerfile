@@ -41,9 +41,11 @@ COPY . /src
 RUN find /src -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
       -exec touch {} +
 WORKDIR /src/nodus-backend
-# The cargo registry and the target directory are cache mounts: the first build pays for
-# the dependency graph, later builds only recompile what changed. The binaries are copied
-# into the stage afterwards, because a cache mount itself is not part of the image.
+# The cargo registry and the target directory are cache mounts: with a warm persistent
+# builder the first build pays for the dependency graph and later builds only recompile
+# what changed. CI has no such builder to reuse — its GHA cache carries layers, not cache
+# mounts — so a build of a tree it has not seen compiles from scratch. The binaries are
+# copied into the stage afterwards, because a cache mount itself is not part of the image.
 # --locked is deliberately absent: the sibling checkouts are whatever the context carries
 # (in CI, the default branches beside this commit), which may differ from the committed
 # Cargo.lock. Cargo resolves inside the image layer instead, so the checkout is untouched
@@ -60,9 +62,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nodus-cargo-registry 
 
 FROM debian:bookworm-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
-# The nodus-backend commit this image was built from, passed by the workflow as
-# `NODUS_PINS=<sha>` (default `unknown` for local builds). The label is the only
-# evidence a running container carries about the code inside it.
+# The commits of the four trees this runtime was built from, stamped by the workflow as
+# `nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>` in that order (default
+# `unknown` for local builds). The label is the only evidence a running container carries
+# about the code inside it.
 ARG NODUS_PINS=unknown
 LABEL nodus.pins=$NODUS_PINS
 # ffmpeg/ffprobe are how the API renders image and video variants in-process; the media

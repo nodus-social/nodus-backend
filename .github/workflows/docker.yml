@@ -3,8 +3,15 @@
 # nodus-backend/, sdk/, server-sdk/ and recommender/, so the workflow checks
 # the three sibling repositories out beside this checkout.
 #
-# Pull requests build the image but do not log in or push; only pushes to main
-# and v* tags (and dispatched runs on those refs) publish.
+# CI has no warm builder to reuse: the workflow's GHA cache carries layers, not
+# the Dockerfile's cache mounts, so a run on a new commit compiles the whole
+# dependency graph cold. The timeout is sized for that, not for an incremental
+# build.
+#
+# Pull requests build the image but do not log in or push. Only a main ref or a
+# v* tag publishes (a push, or a dispatched run on one of those refs): a
+# dispatched run from a feature branch builds and stops. `latest` tracks main
+# alone; a v* tag publishes its literal tag alongside the semver tags.
 
 name: docker
 
@@ -21,12 +28,22 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
+  # A pull request's build is disposable, so a new push to the same PR replaces
+  # it. A main or tag build publishes, so let it finish instead of cancelling
+  # a half-pushed tag.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   image:
     name: nodus-backend image
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
+    env:
+      # `workflow_dispatch` runs from any branch, so the ref decides publication
+      # rather than the event: only main and v* tags push, and a PR never does.
+      PUBLISH: >-
+        ${{ github.ref == 'refs/heads/main' ||
+        startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - name: Checkout nodus-backend
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -51,10 +68,34 @@ jobs:
           repository: nodus-social/nodus-recommender
           path: recommender
 
+      - name: Free disk space
+        # The cold release build of four Rust trees plus the rust:1-bookworm
+        # image needs more than the runner's free space holds; these toolchains
+        # are the largest unused thing the image ships.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Stamp the pins label
+        id: pins
+        # The Dockerfile's `nodus.pins` label records every tree the image was
+        # built from, read from the checkouts rather than github.sha: the three
+        # siblings are their default branches, and on a pull request this
+        # repository's HEAD is the merge commit that is actually compiled. The
+        # order is fixed: nodus-backend, sdk, server-sdk, recommender.
+        run: |
+          pins="nodus-backend@$(git -C nodus-backend rev-parse HEAD)"
+          pins="$pins,sdk@$(git -C sdk rev-parse HEAD)"
+          pins="$pins,server-sdk@$(git -C server-sdk rev-parse HEAD)"
+          pins="$pins,recommender@$(git -C recommender rev-parse HEAD)"
+          printf 'NODUS_PINS=%s\n' "$pins" >> "$GITHUB_OUTPUT"
+          printf 'NODUS_PINS=%s\n' "$pins"
+
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        if: github.event_name != 'pull_request'
+        if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -67,6 +108,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=pr
+            type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
@@ -76,9 +118,10 @@ jobs:
         with:
           context: .
           file: nodus-backend/Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          platforms: linux/amd64
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: NODUS_PINS=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: NODUS_PINS=${{ steps.pins.outputs.NODUS_PINS }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
