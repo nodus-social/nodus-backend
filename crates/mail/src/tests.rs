@@ -29,11 +29,8 @@ fn config(port: u16) -> SmtpConfig {
     }
 }
 
-/// `rustls` is compiled with both crypto providers here: the workspace selects `ring`,
-/// while `tokio-rustls` defaults to `aws-lc-rs`, so the process default must be named.
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
+// `SmtpTransport::new` names its `rustls` provider, so these tests install no process
+// default and would panic in a two-provider build if it fell back to feature detection.
 
 /// Binds a listener on an ephemeral loopback port and returns it with that port.
 async fn listener() -> (TcpListener, u16) {
@@ -135,7 +132,6 @@ async fn expect_rejects_a_different_code() {
 
 #[tokio::test]
 async fn deliver_completes_against_bare_three_digit_replies() {
-    install_crypto_provider();
     let (listener, port) = listener().await;
     let server = tokio::spawn(bare_reply_server(listener));
     let transport = SmtpTransport::new(config(port));
@@ -149,7 +145,6 @@ async fn deliver_completes_against_bare_three_digit_replies() {
 
 #[tokio::test]
 async fn deliver_times_out_when_the_server_never_answers() {
-    install_crypto_provider();
     let (listener, port) = listener().await;
     let server = tokio::spawn(async move {
         let (_stream, _) = listener.accept().await.expect("accept");

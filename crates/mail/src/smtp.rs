@@ -104,8 +104,20 @@ impl SmtpConfig {
 
 /// Bound on one whole delivery, connect and TLS handshake included. The outbox drains
 /// messages one at a time in a single loop, so a server that stops answering has to fail
-/// its message instead of holding every confirmation queued behind it.
+/// its message instead of holding every confirmation queued behind it. The outbox batch
+/// and claim lease (`crates/auth/src/outbox.rs`) keep `BATCH * this < CLAIM_LEASE_SECS`.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The workspace builds `rustls` with `ring`, while `tokio-rustls`'s default features
+/// also link `aws-lc-rs`, so the crate-feature database has no unambiguous process
+/// default. Naming the provider keeps construction independent of it.
+///
+/// `rustls` 0.23.48 deprecates this constructor because `ring` has no post-quantum key
+/// exchange; it stays the provider the workspace explicitly selects.
+#[allow(deprecated)]
+fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
 
 /// The real sender: every call opens one connection, sends one message and closes it.
 #[derive(Debug, Clone)]
@@ -120,7 +132,11 @@ impl SmtpTransport {
     pub fn new(config: SmtpConfig) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder()
+        // Name the provider explicitly instead of relying on the process default: in a
+        // two-provider build `ClientConfig::builder()` panics at startup.
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         Self {

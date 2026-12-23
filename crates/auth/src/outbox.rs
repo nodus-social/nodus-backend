@@ -20,10 +20,13 @@ use nodus_mail::{Message, Transport};
 /// How often a message is tried before it is left failed for an operator to inspect.
 pub const MAX_ATTEMPTS: i32 = 5;
 
-const BATCH: i64 = 20;
+/// Messages one pass claims under a single lease. Small enough that a full batch of
+/// stalled SMTP deliveries (`BATCH * 30 s`) still finishes inside `CLAIM_LEASE_SECS`.
+const BATCH: i64 = 8;
 const POLL: Duration = Duration::from_secs(5);
-/// How long one worker owns a claimed message. Long enough for an SMTP round trip to
-/// finish, short enough that a worker that crashed between the claim and the send is
+/// How long one worker owns a claimed message. One delivery is bounded at 30 s
+/// (`DELIVERY_TIMEOUT` in `nodus-mail`), so `BATCH * 30 s = 240 s` stays below this
+/// lease; short enough that a worker that crashed between the claim and the send is
 /// retried within a few poll intervals.
 const CLAIM_LEASE_SECS: i64 = 300;
 
