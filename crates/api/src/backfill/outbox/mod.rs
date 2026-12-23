@@ -24,8 +24,24 @@ use crate::state::AppState;
 use ingest::{ingest_page, Fetches};
 use page::{actor_outbox, outbox_next as next_page, read_page};
 
-/// The most outbox pages one request walks, so one cold profile cannot pull a whole history.
-const PAGES_PER_REQUEST: usize = 3;
+/// The most outbox pages one request walks, so one cold profile renders its first page
+/// quickly and leaves the rest of the history for "load older".
+const PAGES_PER_REQUEST: usize = 1;
+
+/// One extra page is walked when the page read stored nothing and the outbox names a next
+/// page: an outbox whose first page is only unsupported or failed activities must not read
+/// as an empty profile while there is content behind it.
+const EMPTY_PAGE_FALLBACK_MAX: usize = 1;
+
+/// Whether the walk may read another page after `walked` pages stored `stored` rows.
+///
+/// One page ends the request once it stored statuses: the caller's page query reads them
+/// back and `remote_outbox_next` offers "load older". A page that stored nothing gets at
+/// most one fallback page, never a crawl through an unroutable history.
+pub(super) fn may_read_next(walked: usize, stored: usize) -> bool {
+    walked < PAGES_PER_REQUEST
+        || (stored == 0 && walked < PAGES_PER_REQUEST + EMPTY_PAGE_FALLBACK_MAX)
+}
 
 /// Walks `account`'s outbox when the stored copy is missing or stale.
 pub(super) async fn refresh(
@@ -72,7 +88,7 @@ pub(super) async fn walk(
     let mut stored = 0usize;
     let mut fetches = Fetches::default();
     while let Some(page_url) = cursor.clone() {
-        if walked >= PAGES_PER_REQUEST || stored >= limit || budget.left().is_none() {
+        if !may_read_next(walked, stored) || stored >= limit || budget.left().is_none() {
             break;
         }
         if let Some(document) =

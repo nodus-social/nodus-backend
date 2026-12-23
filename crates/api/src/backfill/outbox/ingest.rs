@@ -4,6 +4,8 @@
 //! note, `reblog_remote_status` for a boost. One bad item is skipped and logged; it never
 //! fails the page it came on.
 
+use std::time::Duration as StdDuration;
+
 use chrono::Utc;
 use serde_json::Value;
 
@@ -12,7 +14,7 @@ use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::statuses::{self, StatusRow};
 
 use super::page::{page_items, OutboxItem};
-use crate::backfill::{fetchable_url, get_json, Budget};
+use crate::backfill::{fetchable_url, get_json, within, Budget};
 use crate::error::ApiResult;
 use crate::remote::Signer;
 use crate::state::AppState;
@@ -20,10 +22,15 @@ use crate::state::AppState;
 /// How deep a reply chain is followed into the local store.
 const REPLY_DEPTH_MAX: usize = 3;
 /// How many parent objects one request may fetch to keep a thread readable.
-const REPLY_FETCHES_MAX: usize = 5;
+const REPLY_FETCHES_MAX: usize = 2;
 /// How many boosted notes one request may fetch: an outbox page of boosts by strangers
 /// would otherwise be a page of outbound requests.
-const BOOST_FETCHES_MAX: usize = 5;
+const BOOST_FETCHES_MAX: usize = 2;
+/// How much of the request budget optional side fetches (boosts, reply parents) may spend.
+const ENRICHMENT_BUDGET: StdDuration = StdDuration::from_secs(2);
+/// How much of the request budget must be left after the page read before optional side
+/// fetches are attempted at all: a slow page replies with the inline posts it has.
+const ENRICHMENT_RESERVE: StdDuration = StdDuration::from_secs(3);
 /// How far ahead of this instance's clock a peer's publication time may be before a fresh
 /// id is minted instead. Minutes of skew are normal; a date far in the future would pin a
 /// post to the top of the account's profile for good.
@@ -34,6 +41,14 @@ const FUTURE_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 pub(super) struct Fetches {
     boosts: usize,
     replies: usize,
+}
+
+/// One `Announce` reduced to the fields storing a boost needs.
+#[derive(Clone, Copy)]
+struct BoostParts<'a> {
+    target: &'a str,
+    embedded: Option<&'a Value>,
+    published: Option<&'a str>,
 }
 
 /// Stores every item of one page, ignoring the items that fail, and counts what was new.
@@ -48,6 +63,9 @@ pub(super) async fn ingest_page(
     budget: &Budget,
     fetches: &mut Fetches,
 ) -> ApiResult<usize> {
+    // Inline notes are stored regardless; only boost targets and reply parents leave this
+    // instance, and that optional work runs inside a small share of what the page left.
+    let enrichment = budget.optional(ENRICHMENT_BUDGET, ENRICHMENT_RESERVE);
     let mut stored = 0usize;
     for item in page_items(document) {
         if budget.left().is_none() {
@@ -55,19 +73,19 @@ pub(super) async fn ingest_page(
         }
         let row = match &item {
             OutboxItem::Note(note) => {
-                store_note(state, account, note, signer, budget, fetches).await?
+                store_note(state, account, note, signer, &enrichment, fetches).await?
             }
-            OutboxItem::Boost { target, published } => {
-                store_boost(
-                    state,
-                    account,
+            OutboxItem::Boost {
+                target,
+                published,
+                embedded,
+            } => {
+                let boost = BoostParts {
                     target,
-                    published.as_deref(),
-                    signer,
-                    budget,
-                    fetches,
-                )
-                .await?
+                    embedded: embedded.as_ref(),
+                    published: published.as_deref(),
+                };
+                store_boost(state, account, boost, signer, &enrichment, fetches).await?
             }
         };
         if row.is_some() {
@@ -153,23 +171,31 @@ fn future_limit_ms() -> u64 {
     now.saturating_add(u64::try_from(FUTURE_SKEW_MS).unwrap_or(0))
 }
 
-/// Stores one boost: fetches the announced note when it is not here yet, then wraps it.
+/// Stores one boost: stores the announced note when it is not here yet, from the embedded
+/// object or by fetching it, then wraps it.
 ///
 /// `None` when the target cannot be stored — a blocked domain, an author whose actor
 /// document does not answer — and when the boost is already stored.
 async fn store_boost(
     state: &AppState,
     account: &AccountRow,
-    target: &str,
-    published: Option<&str>,
+    boost: BoostParts<'_>,
     signer: Option<&Signer>,
     budget: &Budget,
     fetches: &mut Fetches,
 ) -> ApiResult<Option<StatusRow>> {
+    let BoostParts {
+        target,
+        embedded,
+        published,
+    } = boost;
     let pool = state.store().pool();
     let original = match statuses::by_uri(pool, target).await? {
         Some(row) => Some(row),
-        None => fetch_boosted(state, target, signer, budget, fetches).await?,
+        None => match embedded {
+            Some(note) => store_boosted_note(state, target, note, signer, budget, fetches).await?,
+            None => fetch_boosted(state, target, signer, budget, fetches).await?,
+        },
     };
     let Some(original) = original else {
         return Ok(None);
@@ -183,7 +209,7 @@ async fn store_boost(
     Ok(created.then_some(row))
 }
 
-/// Fetches a boosted note and its author, and stores the note.
+/// Fetches a boosted note and stores it and its author.
 async fn fetch_boosted(
     state: &AppState,
     target: &str,
@@ -204,22 +230,33 @@ async fn fetch_boosted(
     let Some(document) = get_json(&url, &host, signer, budget).await else {
         return Ok(None);
     };
-    let Some(author_uri) = attributed_to(&document) else {
+    store_boosted_note(state, target, &document, signer, budget, fetches).await
+}
+
+/// Stores a boosted note whose document the `Announce` already carried, so the note itself
+/// costs no fetch; only an author this instance has never seen is still resolved.
+async fn store_boosted_note(
+    state: &AppState,
+    target: &str,
+    document: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<Option<StatusRow>> {
+    let Some(author_uri) = attributed_to(document) else {
         return Ok(None);
     };
-    let author = match crate::activitypub::ensure_remote_actor(state, author_uri).await {
-        Ok(row) => row,
-        Err(error) => {
-            tracing::debug!(
-                target,
-                message = error.message(),
-                "skipped a boost whose author could not be resolved"
-            );
-            return Ok(None);
-        }
+    let Some(author) = within(
+        budget,
+        crate::activitypub::ensure_remote_actor(state, author_uri),
+    )
+    .await
+    else {
+        tracing::debug!(target, "skipped a boost whose author could not be resolved");
+        return Ok(None);
     };
-    ensure_replies(state, &document, signer, budget, fetches).await;
-    if let Err(error) = ingest_published(state, &author, &document).await {
+    ensure_replies(state, document, signer, budget, fetches).await;
+    if let Err(error) = ingest_published(state, &author, document).await {
         tracing::debug!(target, message = error.message(), "skipped a boosted note");
         return Ok(None);
     }
@@ -269,7 +306,12 @@ async fn ensure_replies(
         let Some(author_uri) = attributed_to(&document) else {
             break;
         };
-        let Ok(author) = crate::activitypub::ensure_remote_actor(state, author_uri).await else {
+        let Some(author) = within(
+            budget,
+            crate::activitypub::ensure_remote_actor(state, author_uri),
+        )
+        .await
+        else {
             break;
         };
         parent = document

@@ -13,17 +13,23 @@
 
 mod support;
 
+#[path = "remote_backfill/outbox_peer.rs"]
+mod outbox_peer;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::Utc;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
+use nodus_server_store::statuses::{self, NewRemoteStatus};
+use outbox_peer::{announce, announce_embedded, start_outbox_peer};
 use support::{json_of, run_db_test, send_anon};
 
 /// The peer name the tests allow: a dot, a name, and an `/etc/hosts` alias for loopback.
@@ -113,6 +119,29 @@ async fn outbox(State(peer): State<Peer>) -> Json<Value> {
         "type": "OrderedCollection",
         "totalItems": 1_006
     }))
+}
+
+/// A boosted note this instance already holds, so the boost needs no outbound fetch.
+async fn seed_original(pool: &PgPool, uri: &str) {
+    let author = seed_remote(pool, "https://origin.test/users/bob", "origin.test", "bob").await;
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: uri,
+            account_id: &author,
+            uri,
+            content: "original",
+            content_html: "<p>original</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("store the boosted note");
 }
 
 async fn seed_remote(pool: &PgPool, uri: &str, domain: &str, username: &str) -> String {
@@ -228,6 +257,142 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
         assert!(
             body.contains("42"),
             "the message names what could not be loaded: {body}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_first_profile_load_walks_one_outbox_page_and_leaves_the_next_cursor() {
+    allow_peer();
+    let first = "https://origin.test/notes/1";
+    let older = "https://origin.test/notes/2";
+    let (base, page_two_reads) = start_outbox_peer(
+        vec![announce(first, "2026-01-02T00:00:00Z")],
+        vec![announce(older, "2026-01-01T00:00:00Z")],
+    )
+    .await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
+        seed_original(pool, first).await;
+        seed_original(pool, older).await;
+
+        let (status, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        assert_eq!(
+            json_of(&body).as_array().map(Vec::len),
+            Some(1),
+            "the first outbox page's status: {body}"
+        );
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            0,
+            "one page that stored statuses ends the request"
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert_eq!(
+            stored.remote_outbox_next,
+            Some(format!("{base}/users/alice/outbox/page2"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn load_older_with_a_cursor_walks_the_next_outbox_page() {
+    allow_peer();
+    let first = "https://origin.test/notes/1";
+    let older = "https://origin.test/notes/2";
+    let (base, page_two_reads) = start_outbox_peer(
+        vec![announce(first, "2026-01-02T00:00:00Z")],
+        vec![announce(older, "2026-01-01T00:00:00Z")],
+    )
+    .await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
+        seed_original(pool, first).await;
+        seed_original(pool, older).await;
+
+        let (status, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        let first_page = json_of(&body);
+        let cursor = first_page[0]["id"]
+            .as_str()
+            .expect("first status id")
+            .to_owned();
+
+        let (status, body) = send_anon(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?max_id={cursor}"),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "older page: {body}");
+        assert_eq!(
+            json_of(&body).as_array().map(Vec::len),
+            Some(1),
+            "the next outbox page's status: {body}"
+        );
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            1,
+            "load older walks one next outbox page"
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert_eq!(stored.remote_outbox_next, None, "the outbox ended");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
+    allow_peer();
+    let first = "https://origin.test/notes/1";
+    let bob = "https://origin.test/users/bob";
+    let (base, page_two_reads) = start_outbox_peer(
+        vec![json!({ "type": "Like", "object": first })],
+        vec![announce_embedded(first, bob, "2026-01-02T00:00:00Z")],
+    )
+    .await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
+        seed_remote(pool, bob, "origin.test", "bob").await;
+
+        let (status, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        assert_eq!(status.as_u16(), 200, "fallback statuses page: {body}");
+        assert_eq!(
+            json_of(&body).as_array().map(Vec::len),
+            Some(1),
+            "the fallback page's status: {body}"
+        );
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            1,
+            "a first page that stored nothing walks one fallback page"
+        );
+        assert_eq!(
+            store
+                .account(&id)
+                .await
+                .expect("read account")
+                .expect("row")
+                .remote_outbox_next,
+            None,
+            "the embedded boost was stored without fetching its target"
         );
     })
     .await;

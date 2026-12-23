@@ -84,10 +84,12 @@ pub(crate) fn outbox_next(document: &Value, actor_uri: &str) -> Option<String> {
 pub(crate) enum OutboxItem {
     /// A note the account published: a `Create` with the object inline, or the note itself.
     Note(Value),
-    /// A boost: the URL of the note being announced, and when it was announced.
+    /// A boost: the URL of the note being announced, when it was announced, and the note
+    /// itself when the `Announce` embedded it.
     Boost {
         target: String,
         published: Option<String>,
+        embedded: Option<Value>,
     },
 }
 
@@ -116,13 +118,17 @@ fn item_of(member: &Value) -> Option<OutboxItem> {
             object @ Value::Object(_) => Some(OutboxItem::Note(object.clone())),
             _ => None,
         },
-        Some("Announce") => Some(OutboxItem::Boost {
-            target: announce_target(member.get("object")?)?,
-            published: member
-                .get("published")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        }),
+        Some("Announce") => {
+            let object = member.get("object")?;
+            Some(OutboxItem::Boost {
+                target: announce_target(object)?,
+                published: member
+                    .get("published")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                embedded: matches!(object, Value::Object(_)).then(|| object.clone()),
+            })
+        }
         Some("Note" | "Question") => Some(OutboxItem::Note(member.clone())),
         _ => None,
     }

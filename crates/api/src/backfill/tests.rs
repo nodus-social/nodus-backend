@@ -12,6 +12,7 @@ use super::actor::{
 };
 use super::misskey::{actor_is_misskey, shown_user};
 use super::outbox::ingest::published_id;
+use super::outbox::may_read_next;
 use super::outbox::page::{outbox_next, page_items, OutboxItem};
 use super::{fetchable_url, same_origin_url};
 
@@ -241,6 +242,7 @@ fn an_outbox_page_yields_the_notes_and_boosts_it_publishes() {
         OutboxItem::Boost {
             target: "https://other.test/notes/2".to_owned(),
             published: Some("2026-01-02T00:00:00Z".to_owned()),
+            embedded: None,
         }
     );
     assert_eq!(
@@ -248,10 +250,33 @@ fn an_outbox_page_yields_the_notes_and_boosts_it_publishes() {
         OutboxItem::Boost {
             target: "https://other.test/notes/3".to_owned(),
             published: None,
-        }
+            embedded: Some(json!({ "id": "https://other.test/notes/3", "type": "Note" })),
+        },
+        "an embedded boost object is kept so storing it costs no fetch"
     );
     assert!(
         matches!(&items[3], OutboxItem::Note(value) if value["id"] == "https://misskey.io/notes/4")
+    );
+}
+
+#[test]
+fn one_request_walks_one_outbox_page_unless_it_stored_nothing() {
+    assert!(may_read_next(0, 0), "the first page is always read");
+    assert!(
+        !may_read_next(1, 12),
+        "a page that stored statuses ends the request and leaves the next cursor"
+    );
+    assert!(
+        !may_read_next(1, 4),
+        "partial pages return immediately instead of filling to the page limit"
+    );
+    assert!(
+        may_read_next(1, 0),
+        "a page that stored nothing gets one fallback page while the outbox has more"
+    );
+    assert!(
+        !may_read_next(2, 0),
+        "the fallback is one page, not a loop through the rest of the outbox"
     );
 }
 

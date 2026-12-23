@@ -293,6 +293,20 @@ impl Budget {
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|left| !left.is_zero())
     }
+
+    /// A share of this budget for optional side fetches: at most `limit`, and nothing at
+    /// all unless `reserve` is still unspent.
+    ///
+    /// A page read runs first; enrichment (a boost target, a reply parent) only gets this
+    /// share, so a slow page serves what it already holds instead of spending the rest of
+    /// the request budget on optional work.
+    fn optional(&self, limit: StdDuration, reserve: StdDuration) -> Self {
+        let share = self
+            .left()
+            .filter(|left| *left >= reserve)
+            .map_or(StdDuration::ZERO, |left| left.min(limit));
+        Self::start(share)
+    }
 }
 
 /// A document the backfill may fetch: a URL on the account's own origin, without
