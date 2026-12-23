@@ -1,0 +1,16 @@
+---
+extends: default
+
+rules:
+  # Workflow lines run past 80 columns: a pinned `uses: action@<sha> # vX` line
+  # cannot be wrapped, and 120 is the widest a workflow line needs to read.
+  line-length:
+    max: 120
+  # GitHub's workflow `on:` key reads as a YAML 1.1 boolean. It is not a mistake.
+  truthy: disable
+  # A workflow file is one implicit document; nothing in this repo opens with
+  # `---`.
+  document-start: disable
+  # Pin comments (`# v4`) sit one space after the action's SHA.
+  comments:
+    min-spaces-from-content: 1

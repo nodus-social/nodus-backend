@@ -1,0 +1,88 @@
+# syntax=docker/dockerfile:1
+
+# Per-role nodus-backend images, layered on the binaries `Dockerfile` compiles.
+#
+# This file never compiles anything: it takes the six role binaries from the
+# `binaries` build context, which `docker buildx build --target binaries
+# --output type=local,dest=dist -f nodus-backend/Dockerfile .` writes into
+# dist/ (see the header of Dockerfile). Build one role from the same
+# superproject-style context root, pointing the `binaries` context at that
+# directory:
+#
+#     docker buildx build -f nodus-backend/Dockerfile.runtime \
+#       --build-context binaries=dist --target runtime-api \
+#       -t nodus-backend-api:dev .
+#
+# The build stage compiles every binary once; each `runtime-<role>` stage then
+# installs only its runtime packages (ffmpeg/ffprobe are in the api and media
+# images alone) and copies only that role's binary, so the six images are built
+# from one compile. The six published images are
+# ghcr.io/nodus-social/nodus-backend-{api,media,feed,scan,prune,calc}.
+
+# Common runtime for every role: bookworm to match the build stage's glibc, CA roots for
+# outbound TLS, tini as PID 1, and the shared non-root user. Labels/ENV declared here are
+# inherited by each role stage.
+FROM debian:bookworm-slim AS runtime-base
+ENV DEBIAN_FRONTEND=noninteractive
+# The commits of the four trees this runtime was built from, stamped by the workflow as
+# `nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>` in that order (default
+# `unknown` for local builds). The label is the only evidence a running container carries
+# about the code inside it.
+ARG NODUS_PINS=unknown
+LABEL nodus.pins=$NODUS_PINS
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tini \
+ && rm -rf /var/lib/apt/lists/*
+
+# Every role that listens binds `NODUS_BIND`, default `0.0.0.0:3000` (the systemd units
+# move api to 3001 and media to 3003; `scan`, `prune` and `calc` listen only when a
+# telemetry socket or bind is configured).
+EXPOSE 3000
+
+RUN useradd --system --uid 10001 --create-home --home-dir /var/lib/nodus nodus \
+ && mkdir -p /var/lib/nodus/media/variants \
+ && chown -R nodus:nodus /var/lib/nodus
+
+USER nodus
+WORKDIR /var/lib/nodus
+ENTRYPOINT ["/usr/bin/tini", "--"]
+
+# ffmpeg and its ffprobe turn uploads into variants: ffmpeg re-encodes video and
+# animated images, ffprobe reads video dimensions (`nodus_server_media::process`).
+# `nodus-api` spawns both in-process while it handles an upload
+# (`crates/api/src/media.rs`), so the API image needs them as much as the media image
+# does. `feed`, `scan`, `prune` and `calc` never spawn them and stay on `runtime-base`.
+# `runtime-base` runs as the unprivileged user, so the install takes root back for that
+# layer alone.
+FROM runtime-base AS runtime-with-ffmpeg
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg \
+ && rm -rf /var/lib/apt/lists/*
+USER nodus
+
+# The binaries arrive from the `binaries` build context, not from this directory:
+# the artifact carries no mode bits, so each COPY sets them itself.
+FROM runtime-with-ffmpeg AS runtime-api
+COPY --chmod=0755 --from=binaries /nodus-api /usr/local/bin/nodus-api
+CMD ["nodus-api"]
+
+FROM runtime-with-ffmpeg AS runtime-media
+COPY --chmod=0755 --from=binaries /nodus-media /usr/local/bin/nodus-media
+CMD ["nodus-media"]
+
+FROM runtime-base AS runtime-feed
+COPY --chmod=0755 --from=binaries /nodus-feed /usr/local/bin/nodus-feed
+CMD ["nodus-feed"]
+
+FROM runtime-base AS runtime-scan
+COPY --chmod=0755 --from=binaries /nodus-scan /usr/local/bin/nodus-scan
+CMD ["nodus-scan"]
+
+FROM runtime-base AS runtime-prune
+COPY --chmod=0755 --from=binaries /nodus-prune /usr/local/bin/nodus-prune
+CMD ["nodus-prune"]
+
+FROM runtime-base AS runtime-calc
+COPY --chmod=0755 --from=binaries /nodus-calc /usr/local/bin/nodus-calc
+CMD ["nodus-calc"]

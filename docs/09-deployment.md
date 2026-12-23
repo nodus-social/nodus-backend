@@ -376,6 +376,26 @@ publishes the semver tags (`1.2`, `1.2.3`) beside the literal tag on every role 
 The `nodus.pins` label names the trees the image was built from, in the order
 `nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>`.
 
+### Building the images
+
+The compile and the runtime layer are two Dockerfiles. `Dockerfile` compiles the whole
+Cargo workspace once and exports all six binaries from its `binaries` target;
+`Dockerfile.runtime` holds every runtime stage and reads its binary from a `binaries`
+build context, so a runtime package change never recompiles Rust. Build one role from
+the context root that holds the four trees:
+
+```bash
+docker buildx build --target binaries --output type=local,dest=dist \
+  -f nodus-backend/Dockerfile .
+docker buildx build --build-context binaries=dist -f nodus-backend/Dockerfile.runtime \
+  --target runtime-api -t nodus-backend-api:dev .
+```
+
+CI runs those two phases as two jobs: `binaries` compiles once, exports `dist/` and
+uploads it as an artifact under the `backend` GHA cache scope; one `images` job per role
+then builds its runtime image in parallel from that artifact and pushes only on `main`
+or a `v*` tag.
+
 Every role reads `NODUS_DATABASE_URL`; the API also needs `NODUS_DOMAIN` and
 `NODUS_BASE_URL`, and `nodus-feed` and `nodus-calc` need `TOKEN_ENC_KEY` (see
 `docs/entrypoints.md`). The container runs as uid 10001 and keeps its state under

@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Per-role nodus-backend images, built from one shared workspace build.
+# nodus-backend binaries: one shared workspace build of all six role binaries.
 #
-# The images are built from a multi-repo, superproject-style context root, not
-# from this repository alone. Every tree is one Cargo dependency graph:
-# nodus-backend reaches sdk/, server-sdk/ and recommender/ by path, so all four
-# must sit next to each other under the context root:
+# The build runs from a multi-repo, superproject-style context root, not from
+# this repository alone. Every tree is one Cargo dependency graph: nodus-backend
+# reaches sdk/, server-sdk/ and recommender/ by path, so all four must sit next
+# to each other under the context root:
 #
 #     <context>/
 #       nodus-backend/   this repository (the Cargo workspace)
@@ -13,19 +13,27 @@
 #       server-sdk/      nodus-social/nodus-server-sdk
 #       recommender/     nodus-social/nodus-recommender
 #
-# Build one role from the directory that holds those four trees:
+# This file compiles the binaries and exports them; `Dockerfile.runtime` beside
+# it layers each role's runtime image on top of them, so a change to a runtime
+# package never recompiles Rust and the six binaries compile once for all six
+# images. Build the binaries from the directory that holds those four trees:
 #
-#     docker build -f nodus-backend/Dockerfile --target runtime-api \
+#     docker buildx build --target binaries \
+#       --output type=local,dest=dist -f nodus-backend/Dockerfile .
+#
+# That writes nodus-{api,media,feed,scan,prune,calc} into dist/. Then build a
+# role against that directory as the `binaries` build context:
+#
+#     docker buildx build -f nodus-backend/Dockerfile.runtime \
+#       --build-context binaries=dist --target runtime-api \
 #       -t nodus-backend-api:dev .
 #
-# The build stage compiles every binary once; each `runtime-<role>` stage then
-# copies only that role's binary and installs only its runtime packages
-# (ffmpeg/ffprobe are in the api and media images alone). The six published
-# images are ghcr.io/nodus-social/nodus-backend-{api,media,feed,scan,prune,calc}.
+# The six published images are ghcr.io/nodus-social/nodus-backend-{api,media,
+# feed,scan,prune,calc}.
 #
 # Dockerfile.dockerignore beside this file keeps that context to the four trees
 # (no target/, dist/, .git/, docs or local .env files). The workflow checks the
-# three sibling repositories out beside nodus-backend and builds each target
+# three sibling repositories out beside nodus-backend and builds this target
 # from the root directory as the context.
 
 ARG RUST_VERSION=1-bookworm
@@ -61,68 +69,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nodus-cargo-registry 
  && cp target/release/nodus-api target/release/nodus-media target/release/nodus-feed \
        target/release/nodus-scan target/release/nodus-prune target/release/nodus-calc /out/
 
-# Common runtime for every role: bookworm to match the build stage's glibc, CA roots for
-# outbound TLS, tini as PID 1, and the shared non-root user. Labels/ENV declared here are
-# inherited by each role stage.
-FROM debian:bookworm-slim AS runtime-base
-ENV DEBIAN_FRONTEND=noninteractive
-# The commits of the four trees this runtime was built from, stamped by the workflow as
-# `nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>` in that order (default
-# `unknown` for local builds). The label is the only evidence a running container carries
-# about the code inside it.
-ARG NODUS_PINS=unknown
-LABEL nodus.pins=$NODUS_PINS
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tini \
- && rm -rf /var/lib/apt/lists/*
-
-# Every role that listens binds `NODUS_BIND`, default `0.0.0.0:3000` (the systemd units
-# move api to 3001 and media to 3003; `scan`, `prune` and `calc` listen only when a
-# telemetry socket or bind is configured).
-EXPOSE 3000
-
-RUN useradd --system --uid 10001 --create-home --home-dir /var/lib/nodus nodus \
- && mkdir -p /var/lib/nodus/media/variants \
- && chown -R nodus:nodus /var/lib/nodus
-
-USER nodus
-WORKDIR /var/lib/nodus
-ENTRYPOINT ["/usr/bin/tini", "--"]
-
-# ffmpeg and its ffprobe turn uploads into variants: ffmpeg re-encodes video and
-# animated images, ffprobe reads video dimensions (`nodus_server_media::process`).
-# `nodus-api` spawns both in-process while it handles an upload
-# (`crates/api/src/media.rs`), so the API image needs them as much as the media image
-# does. `feed`, `scan`, `prune` and `calc` never spawn them and stay on `runtime-base`.
-# `runtime-base` runs as the unprivileged user, so the install takes root back for that
-# layer alone.
-FROM runtime-base AS runtime-with-ffmpeg
-USER root
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg \
- && rm -rf /var/lib/apt/lists/*
-USER nodus
-
-FROM runtime-with-ffmpeg AS runtime-api
-COPY --from=build /out/nodus-api /usr/local/bin/nodus-api
-CMD ["nodus-api"]
-
-FROM runtime-with-ffmpeg AS runtime-media
-COPY --from=build /out/nodus-media /usr/local/bin/nodus-media
-CMD ["nodus-media"]
-
-FROM runtime-base AS runtime-feed
-COPY --from=build /out/nodus-feed /usr/local/bin/nodus-feed
-CMD ["nodus-feed"]
-
-FROM runtime-base AS runtime-scan
-COPY --from=build /out/nodus-scan /usr/local/bin/nodus-scan
-CMD ["nodus-scan"]
-
-FROM runtime-base AS runtime-prune
-COPY --from=build /out/nodus-prune /usr/local/bin/nodus-prune
-CMD ["nodus-prune"]
-
-FROM runtime-base AS runtime-calc
-COPY --from=build /out/nodus-calc /usr/local/bin/nodus-calc
-CMD ["nodus-calc"]
+# The exported artifact of this file: every role binary at the root of a scratch
+# image, so `--output type=local,dest=dist` writes `dist/nodus-api` and its five
+# siblings and `--from=binaries` in Dockerfile.runtime reads them back. Runtime
+# stages live in Dockerfile.runtime so the six images can be built (and rebuilt)
+# without touching the workspace compile above.
+FROM scratch AS binaries
+COPY --from=build /out/ /
