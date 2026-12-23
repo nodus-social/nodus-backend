@@ -1491,19 +1491,24 @@ pub async fn reblog_status(
 }
 
 /// Removes `account_id`'s boost of `original_id`, refreshes `reblogs_count`, and returns
-/// the updated original status if it still exists.
+/// the updated original status if it still exists, together with the ids of the boost rows
+/// that were removed.
+///
+/// The removed ids are what the caller needs to evict the boost from a cached home
+/// timeline: the rows are gone, so nothing else names them any more.
 pub async fn unreblog(
     pool: &PgPool,
     account_id: &str,
     original_id: &str,
-) -> Result<Option<StatusRow>, sqlx::Error> {
+) -> Result<Option<(StatusRow, Vec<String>)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "DELETE FROM status WHERE reblog_of_id = $1 AND account_id = $2 AND deleted_at IS NULL",
+    let removed: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM status WHERE reblog_of_id = $1 AND account_id = $2 AND deleted_at IS NULL \
+         RETURNING id",
     )
     .bind(original_id)
     .bind(account_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     let sql = format!(
         "UPDATE status SET reblogs_count = \
@@ -1516,7 +1521,7 @@ pub async fn unreblog(
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(row)
+    Ok(row.map(|row| (row, removed)))
 }
 
 /// Returns whether `account_id` is mentioned in `status_id`.

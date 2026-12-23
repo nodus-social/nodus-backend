@@ -24,6 +24,8 @@ use crate::state::AppState;
 /// Why a reply that named an option did not become a vote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoteRefusal {
+    /// The voter cannot see the post the poll belongs to, so it has no vote to count.
+    NotVisible,
     /// The poll was federated in; only the instance that owns it counts its votes.
     RemotePoll,
     /// The option was named after `endTime`.
@@ -38,6 +40,7 @@ impl VoteRefusal {
     /// A stable phrase for logs and for telling the refusals apart.
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            Self::NotVisible => "the voter cannot see the poll",
             Self::RemotePoll => "the poll belongs to another instance",
             Self::PollEnded => "the poll has ended",
             Self::UnknownOption => "the option index does not exist",
@@ -88,6 +91,15 @@ pub(crate) async fn consume_reply(
     let Some(status) = status_for_uri(state, status_uri).await? else {
         return Ok(VoteReply::NotAVote);
     };
+    // A vote is an act on a post, so it is bounded by the same rule that decides whether
+    // the voter could open it: an actor who cannot see a private or direct poll must not
+    // count a vote on it, and the check runs before the poll lookup so a refusal says
+    // nothing about what the post holds. The reply is consumed rather than left to fall
+    // through as an ordinary note, which would store a reply naming a post the voter was
+    // never shown.
+    if !crate::statuses::can_view_for_viewer(state, Some(&voter.id), &status).await? {
+        return Ok(VoteReply::Refused(VoteRefusal::NotVisible));
+    }
     let Some(poll) = polls::by_status(state.store().pool(), &status.id).await? else {
         return Ok(VoteReply::Refused(VoteRefusal::NoPoll));
     };

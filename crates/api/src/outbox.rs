@@ -153,14 +153,33 @@ async fn mention_inboxes(
     inboxes
 }
 
+/// The inboxes a post's activity is addressed to.
+///
+/// A direct post is delivered to the accounts it names and to nobody else; everything
+/// else also reaches the followers the peer knows about. `Create`, `Update` and `Delete`
+/// share this list, so a peer told about a post is also told when it changes or goes away.
+async fn audience_inboxes(
+    state: &AppState,
+    account_id: &str,
+    row: &nodus_server_store::statuses::StatusRow,
+) -> Vec<String> {
+    let mut inboxes = if row.visibility == "direct" {
+        Vec::new()
+    } else {
+        follower_inboxes(state, account_id).await
+    };
+    inboxes.extend(mention_inboxes(state, row).await);
+    inboxes.sort_unstable();
+    inboxes.dedup();
+    inboxes
+}
+
 /// Announces a new post to the author's followers.
 pub async fn deliver_create(
     state: &AppState,
     account_id: &str,
     row: &nodus_server_store::statuses::StatusRow,
 ) {
-    // A direct post is delivered to the accounts it names and to nobody else; everything
-    // else also reaches the followers the peer knows about.
     let account = match state.store().account(account_id).await {
         Ok(Some(account)) => account,
         Ok(None) => return,
@@ -187,14 +206,7 @@ pub async fn deliver_create(
             return;
         }
     };
-    let mut inboxes = if row.visibility == "direct" {
-        Vec::new()
-    } else {
-        follower_inboxes(state, account_id).await
-    };
-    inboxes.extend(mention_inboxes(state, row).await);
-    inboxes.sort_unstable();
-    inboxes.dedup();
+    let inboxes = audience_inboxes(state, account_id, row).await;
     enqueue(state, account_id, value, inboxes).await;
 }
 
@@ -297,26 +309,20 @@ pub async fn deliver_update(
             return;
         }
     };
-    let mut inboxes = if row.visibility == "direct" {
-        Vec::new()
-    } else {
-        follower_inboxes(state, account_id).await
-    };
-    inboxes.extend(mention_inboxes(state, row).await);
-    inboxes.sort_unstable();
-    inboxes.dedup();
+    let inboxes = audience_inboxes(state, account_id, row).await;
     enqueue(state, account_id, value, inboxes).await;
 }
 
-/// Tells the followers that a post is gone.
+/// Tells the audience of a post that it is gone.
+///
+/// The recipients are the ones the `Create` went to: a peer holding a private post or a
+/// direct message has to hear that it was withdrawn, or its copy outlives ours. Only the
+/// audience is told — a peer that never received the post learns nothing from a delete.
 pub async fn deliver_delete(
     state: &AppState,
     account_id: &str,
     row: &nodus_server_store::statuses::StatusRow,
 ) {
-    if !matches!(row.visibility.as_str(), "public" | "unlisted") {
-        return;
-    }
     let Ok(Some(account)) = state.store().account(account_id).await else {
         return;
     };
@@ -337,7 +343,7 @@ pub async fn deliver_delete(
             return;
         }
     };
-    let inboxes = follower_inboxes(state, account_id).await;
+    let inboxes = audience_inboxes(state, account_id, row).await;
     enqueue(state, account_id, value, inboxes).await;
 }
 

@@ -251,13 +251,11 @@ pub(crate) async fn publish(
     let media_ids = validate_media(state, account_id, &request.media_ids).await?;
     let mention_ids = resolve_mentions(state, text).await?;
     let tags = extract_tags(text);
+    // The parent is read under the author's own visibility rule: a reply names its parent
+    // and its author, so answering an id the author cannot open would confirm that the
+    // post exists and who wrote it.
     let in_reply_to = match request.in_reply_to_id.as_deref() {
-        Some(id) => {
-            let parent = nodus_server_store::statuses::by_id(state.store().pool(), id)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Record not found"))?;
-            Some(parent)
-        }
+        Some(id) => Some(visible_status_for_viewer(state, Some(account_id), id).await?),
         None => None,
     };
     let id = Id::new().to_string();
@@ -695,10 +693,15 @@ pub async fn unreblog(
 ) -> ApiResult<Json<StatusDto>> {
     auth.require_scope("write:statuses")?;
     let _ = visible_status(&state, Some(&auth), &id).await?;
-    let original =
+    let (original, boosts) =
         nodus_server_store::statuses::unreblog(state.store().pool(), &auth.0.account.id, &id)
             .await?
             .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    // The boost rows are gone, so hydration would drop them, but their ids are still in
+    // every follower's cached home timeline: evict them exactly as a delete does.
+    for boost in &boosts {
+        crate::home::hide(&state, &auth.0.account.id, boost).await;
+    }
     crate::outbox::deliver_reaction(
         &state,
         &auth.0.account.id,
