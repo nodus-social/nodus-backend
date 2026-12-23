@@ -64,6 +64,17 @@ pub(crate) fn escape_text(text: &str) -> String {
     out
 }
 
+/// Undoes the entity escapes [`escape_text`] and the sanitizer introduce in stored plain
+/// text. `&amp;` is replaced last so an escaped entity such as `&amp;lt;` decodes once to
+/// `&lt;`, not all the way to `<`.
+pub(crate) fn unescape_text(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +144,19 @@ mod tests {
         assert_eq!(
             escape_text(r#"<script>alert("1")</script> & 'bob'"#),
             "&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt; &amp; &#39;bob&#39;"
+        );
+    }
+
+    #[test]
+    fn unescapes_stored_plain_text_once() {
+        assert_eq!(
+            unescape_text("Cats &amp; dogs, Don&#39;t spoil, 1 &lt; 2 &gt; 0 &quot;ok&quot;"),
+            "Cats & dogs, Don't spoil, 1 < 2 > 0 \"ok\""
+        );
+        assert_eq!(
+            unescape_text("&amp;lt;"),
+            "&lt;",
+            "an escaped entity decodes one level, not twice"
         );
     }
 }

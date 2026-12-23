@@ -629,6 +629,25 @@ async fn a_stale_peer_key_triggers_a_refresh_before_refusing() {
                 Some(stale.pem.as_str()),
                 "a failed refresh must not overwrite the stored key"
             );
+
+            // The failure is suppressed for a short window, so repeating the bad request
+            // does not dial the peer again.
+            let (status, body) = get(
+                &app,
+                "/actor",
+                &[("date", &signed.date), ("signature", &signed.signature)],
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "suppressed refresh: {body}"
+            );
+            let error = error_of(&body);
+            assert!(
+                error.contains("recently"),
+                "the second attempt is suppressed: {error}"
+            );
         },
     )
     .await;

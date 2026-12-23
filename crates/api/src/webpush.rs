@@ -323,21 +323,76 @@ fn status_body(notice: &push::NoticeRow) -> Option<String> {
         })
 }
 
-/// One line of plain text for a notification banner: markup removed and runs of
-/// whitespace collapsed, because a push service shows the body verbatim and a stored
-/// status may still carry the HTML it was rendered from.
+/// One line of plain text for a notification banner: markup removed, stored entities
+/// decoded and runs of whitespace collapsed, because a push service shows the body
+/// verbatim and a stored status may still carry the HTML it was rendered from or the
+/// escapes written into plain-text fields.
 fn plain_text(raw: &str) -> String {
+    let stripped = strip_markup(raw);
+    let decoded = crate::html::unescape_text(&stripped);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Removes spans that are HTML markup, leaving a bare `<` in text such as `1 < 2` alone.
+fn strip_markup(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
+    let mut rest = raw;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(len) = markup_len(after) {
+            rest = &after[len..];
+        } else {
+            text.push('<');
+            rest = after;
         }
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.push_str(rest);
+    text
+}
+
+/// The bytes of an HTML tag at the start of `rest` (just after `<`), through its closing
+/// `>`, or `None` when the `<` is ordinary text.
+fn markup_len(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?')) {
+        return None;
+    }
+    if first == b'/' && !bytes.get(1).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    if first.is_ascii_alphabetic() || first == b'/' {
+        let mut index = usize::from(first == b'/');
+        let name_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_alphanumeric) {
+            index += 1;
+        }
+        if index == name_start {
+            return None;
+        }
+        // A tag name ends at whitespace, a self-closing slash, or the closing `>`.
+        if !bytes
+            .get(index)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'))
+        {
+            return None;
+        }
+    } else {
+        let next = *bytes.get(1)?;
+        let declaration = match first {
+            b'!' => next.is_ascii_alphabetic() || next == b'-',
+            _ => next.is_ascii_alphabetic(),
+        };
+        if !declaration {
+            return None;
+        }
+    }
+    let end = rest.find('>')?;
+    if rest[..end].contains('<') {
+        return None;
+    }
+    Some(end + 1)
 }
 
 /// Serializes one payload, shortening its `body` text when a long note would push the
@@ -557,6 +612,31 @@ mod tests {
         notice.status_spoiler = Some("   ".to_owned());
         let payload = payload_for("mention", &notice);
         assert_eq!(payload["body"], "Hello world");
+    }
+
+    /// Stored status text and content warnings are plain text that the federation path
+    /// escaped: push decodes the entities once and leaves a bare `<` alone.
+    #[test]
+    fn stored_plain_text_is_unescaped_without_eating_bare_angle_brackets() {
+        let mut notice = bare_notice();
+        notice.status_id = Some("status-1".to_owned());
+        notice.status_author = Some("alice".to_owned());
+
+        notice.status_text = Some("Cats &amp; dogs".to_owned());
+        assert_eq!(payload_for("mention", &notice)["body"], "Cats & dogs");
+
+        notice.status_spoiler = Some("Don&#39;t spoil".to_owned());
+        assert_eq!(payload_for("mention", &notice)["body"], "Don't spoil");
+
+        notice.status_spoiler = None;
+        notice.status_text = Some("1 < 2, me <3 you, and </3> too".to_owned());
+        assert_eq!(
+            payload_for("mention", &notice)["body"],
+            "1 < 2, me <3 you, and </3> too"
+        );
+
+        notice.status_text = Some("&lt;b&gt;literal&lt;/b&gt;".to_owned());
+        assert_eq!(payload_for("mention", &notice)["body"], "<b>literal</b>");
     }
 
     /// A remote account has to be named with its domain or the click lands on a local

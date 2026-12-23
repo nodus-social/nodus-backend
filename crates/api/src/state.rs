@@ -38,6 +38,14 @@ pub const DEFAULT_ACCOUNT_DELETE_GRACE_DAYS: i64 = 30;
 /// attempt must try again, not verify against an empty key.
 pub(crate) const ACTOR_KEY_TTL: Duration = Duration::from_secs(300);
 
+/// How long a failed signing-key refresh suppresses another outbound fetch for that
+/// actor.
+///
+/// Long enough that an unauthenticated request carrying a held peer's `keyId` and a bad
+/// signature cannot force one actor fetch per request; short enough that a peer which
+/// fixes its actor document converges on its own.
+pub(crate) const ACTOR_KEY_REFRESH_FAILURE_TTL: Duration = Duration::from_secs(30);
+
 /// Upper bound on cached actor keys, so a hostile peer cannot grow the map without
 /// limit by inventing key ids. Well above the number of peers one instance talks to.
 const ACTOR_KEY_CACHE_MAX: usize = 1024;
@@ -73,6 +81,9 @@ struct Inner {
     actor_keys: Mutex<HashMap<String, (Instant, String)>>,
     /// One gate per actor URL, so concurrent cold requests do one fetch, not one each.
     key_fetches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Signing actor URL → when its last key refresh failed, so a burst of bad requests
+    /// cannot turn into one outbound fetch each.
+    key_refresh_failures: Mutex<HashMap<String, Instant>>,
     /// Days between a deletion request and the erasure of the tombstone's fields.
     account_delete_grace_days: i64,
     /// The single writer every drive mutation goes through.
@@ -215,6 +226,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: DEFAULT_ACCOUNT_DELETE_GRACE_DAYS,
                 writer,
                 home: None,
@@ -241,6 +253,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
                 writer: self.inner.writer.clone(),
                 home,
@@ -267,6 +280,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
                 writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
@@ -294,6 +308,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
                 writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
@@ -320,6 +335,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
                 writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
@@ -343,6 +359,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: days.max(0),
                 writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
@@ -386,6 +403,7 @@ impl AppState {
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
                 writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
@@ -484,6 +502,49 @@ impl AppState {
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         gates.insert(actor.to_owned(), Arc::clone(&gate));
         gate
+    }
+
+    /// Whether a recent key refresh for `actor` failed and another fetch is suppressed.
+    pub(crate) fn actor_key_refresh_suppressed(&self, actor: &str) -> bool {
+        let Ok(mut failures) = self.inner.key_refresh_failures.lock() else {
+            return false;
+        };
+        match failures.get(actor) {
+            Some(at) if at.elapsed() < ACTOR_KEY_REFRESH_FAILURE_TTL => true,
+            Some(_) => {
+                failures.remove(actor);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Records a failed key refresh for `actor`. Repeated failures inside the window keep
+    /// the first timestamp so a stream of bad requests cannot extend the suppression.
+    pub(crate) fn suppress_actor_key_refresh(&self, actor: &str) {
+        let Ok(mut failures) = self.inner.key_refresh_failures.lock() else {
+            return;
+        };
+        if failures
+            .get(actor)
+            .is_some_and(|at| at.elapsed() < ACTOR_KEY_REFRESH_FAILURE_TTL)
+        {
+            return;
+        }
+        if failures.len() >= ACTOR_KEY_CACHE_MAX {
+            failures.retain(|_, at| at.elapsed() < ACTOR_KEY_REFRESH_FAILURE_TTL);
+            if failures.len() >= ACTOR_KEY_CACHE_MAX {
+                failures.clear();
+            }
+        }
+        failures.insert(actor.to_owned(), Instant::now());
+    }
+
+    /// Clears a refresh-failure suppression once a key verifies.
+    pub(crate) fn clear_actor_key_refresh_suppression(&self, actor: &str) {
+        if let Ok(mut failures) = self.inner.key_refresh_failures.lock() {
+            failures.remove(actor);
+        }
     }
 
     /// A stats answer younger than [`STATS_CACHE_TTL`], or `None` when it must be rebuilt.

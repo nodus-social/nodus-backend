@@ -211,10 +211,15 @@ async fn verify(
         params,
         signing_string: signing,
     };
-    verify_with_refresh(&prepared, resolved, || {
-        refresh_actor_key(state, &actor, &key_id)
+    let verified = verify_with_refresh(&prepared, &resolved, || {
+        refresh_actor_key(state, &actor, &key_id, &resolved.pem, &prepared)
     })
-    .await
+    .await?;
+    if verified.adopt {
+        adopt_actor_key(state, &actor, &verified.pem).await;
+    }
+    state.clear_actor_key_refresh_suppression(&actor);
+    Ok(())
 }
 
 /// Verifies `prepared` against `resolved`, re-reading the peer's key once when the key we
@@ -226,26 +231,24 @@ async fn verify(
 /// refreshed again: it is already what the document published.
 async fn verify_with_refresh<F, Fut>(
     prepared: &PreparedRequest,
-    resolved: ResolvedKey,
+    resolved: &ResolvedKey,
     refresh: F,
-) -> Result<(), ApiError>
+) -> Result<VerifiedKey, ApiError>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<String, ApiError>>,
+    Fut: std::future::Future<Output = Result<VerifiedKey, ApiError>>,
 {
     match verify_prepared(prepared, &resolved.pem) {
-        Ok(()) => Ok(()),
-        Err(_error) if matches!(resolved.origin, KeyOrigin::Held) => {
-            let pem = refresh().await.map_err(|refresh| {
-                ApiError::unauthorized(format!(
-                    "signature does not verify with the stored key and the signing key could not be refreshed: {}",
-                    refresh.message()
-                ))
-            })?;
-            verify_prepared(prepared, &pem).map_err(|error| {
-                ApiError::unauthorized(format!("signature does not verify: {error}"))
-            })
-        }
+        Ok(()) => Ok(VerifiedKey {
+            pem: resolved.pem.clone(),
+            adopt: matches!(resolved.origin, KeyOrigin::Fetched),
+        }),
+        Err(_error) if matches!(resolved.origin, KeyOrigin::Held) => refresh().await.map_err(|refresh| {
+            ApiError::unauthorized(format!(
+                "signature does not verify with the stored key and the signing key could not be refreshed: {}",
+                refresh.message()
+            ))
+        }),
         Err(error) => Err(ApiError::unauthorized(format!(
             "signature does not verify: {error}"
         ))),
@@ -405,6 +408,13 @@ struct ResolvedKey {
     origin: KeyOrigin,
 }
 
+/// A key that verified a request, and whether the caller must adopt it now.
+#[derive(Debug)]
+struct VerifiedKey {
+    pem: String,
+    adopt: bool,
+}
+
 enum KeyOrigin {
     /// Our own instance's actor: answered from local data, never refreshed over HTTP.
     Local,
@@ -419,7 +429,8 @@ enum KeyOrigin {
 ///
 /// Reaching the document costs one fetch. The fetch goes through the signing client
 /// (`fediverse_client`), so a peer that also enforces secure mode accepts it. A fetch
-/// that fails is an error and is never cached.
+/// that fails is an error and is never cached; a fetched key is adopted only after it
+/// verifies the request.
 async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<ResolvedKey, ApiError> {
     if let Some(pem) = local_actor_key(state, actor, key_id).await? {
         return Ok(ResolvedKey {
@@ -434,31 +445,83 @@ async fn key_for(state: &AppState, actor: &str, key_id: &str) -> Result<Resolved
         });
     }
     let pem = fetch_actor_key(state, actor, key_id).await?;
-    adopt_actor_key(state, actor, &pem).await?;
     Ok(ResolvedKey {
         pem,
         origin: KeyOrigin::Fetched,
     })
 }
 
-/// Re-reads a peer's actor document after the key we held failed to verify, and records
-/// the key it publishes now.
+/// Re-reads a peer's actor document after the key we held failed to verify, verifies the
+/// request against the key it publishes now, and records that key only on success.
+///
+/// The per-actor gate serialises refreshes and a short failure suppression keeps a burst
+/// of bad signatures from turning into one outbound fetch per request.
 async fn refresh_actor_key(
     state: &AppState,
     actor: &str,
     key_id: &str,
-) -> Result<String, ApiError> {
-    let pem = fetch_actor_key(state, actor, key_id).await?;
-    adopt_actor_key(state, actor, &pem).await?;
-    Ok(pem)
+    stale_pem: &str,
+    prepared: &PreparedRequest,
+) -> Result<VerifiedKey, ApiError> {
+    refresh_actor_key_with(state, actor, stale_pem, prepared, || {
+        fetch_actor_key(state, actor, key_id)
+    })
+    .await
 }
 
-/// Records a key just read from a peer's actor document: in memory so the next read is
-/// answered without a query, and on the account row when we already hold one.
-async fn adopt_actor_key(state: &AppState, actor: &str, pem: &str) -> Result<(), ApiError> {
+/// The refresh body, with the actor fetch supplied by the caller so tests can exercise
+/// the gate, re-check and failure suppression without a socket.
+async fn refresh_actor_key_with<F, Fut>(
+    state: &AppState,
+    actor: &str,
+    stale_pem: &str,
+    prepared: &PreparedRequest,
+    fetch: F,
+) -> Result<VerifiedKey, ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, ApiError>>,
+{
+    let gate = state.key_fetch_gate(actor);
+    let _guard = gate.lock().await;
+
+    // Another request may have adopted a key while this one waited for the gate.
+    if let Some(pem) = state.cached_actor_key(actor) {
+        if pem != stale_pem && verify_prepared(prepared, &pem).is_ok() {
+            return Ok(VerifiedKey { pem, adopt: false });
+        }
+    }
+    if state.actor_key_refresh_suppressed(actor) {
+        return Err(ApiError::unauthorized(
+            "the signing key refresh failed recently; not fetching again yet",
+        ));
+    }
+    let pem = match fetch().await {
+        Ok(pem) => pem,
+        Err(error) => {
+            state.suppress_actor_key_refresh(actor);
+            return Err(error);
+        }
+    };
+    if let Err(error) = verify_prepared(prepared, &pem) {
+        state.suppress_actor_key_refresh(actor);
+        return Err(ApiError::unauthorized(format!(
+            "the refreshed signing key does not verify: {error}"
+        )));
+    }
+    state.cache_actor_key(actor, pem.clone());
+    state.clear_actor_key_refresh_suppression(actor);
+    Ok(VerifiedKey { pem, adopt: true })
+}
+
+/// Records a verified key: in memory so the next read is answered without a query, and
+/// on the account row when we already hold one. A database error is logged, not returned:
+/// the key is valid and refusing the request would turn a transient outage into a 401.
+async fn adopt_actor_key(state: &AppState, actor: &str, pem: &str) {
     state.cache_actor_key(actor, pem.to_owned());
-    let _ = accounts::set_public_key(state.store().pool(), actor, pem).await?;
-    Ok(())
+    if let Err(error) = accounts::set_public_key(state.store().pool(), actor, pem).await {
+        tracing::warn!(%actor, %error, "could not store the peer signing key");
+    }
 }
 
 /// Reads the peer's actor document and returns the public key its `keyId` names.
@@ -665,6 +728,25 @@ mod tests {
         }
     }
 
+    /// A lazy state for tests that need the key cache and gate but no database.
+    fn test_state() -> AppState {
+        let store =
+            nodus_server_store::Store::connect_lazy("postgres://nodus:nodus@127.0.0.1:1/nodus", 1);
+        AppState::new(
+            store,
+            crate::InstanceConfig {
+                domain: "social.test".to_owned(),
+                base_url: "https://social.test".to_owned(),
+                title: "Nodus test".to_owned(),
+                description: "A test instance".to_owned(),
+                contact_email: None,
+                api_version: "4.3.0".to_owned(),
+                version: "0.1.0".to_owned(),
+                registrations_open: false,
+            },
+        )
+    }
+
     /// The regression this issue names: a signature made with the peer's rotated key used
     /// to fail forever against the key we held. One refresh from the actor document makes
     /// the same request verify.
@@ -678,13 +760,14 @@ mod tests {
             pem: stale.pem,
             origin: KeyOrigin::Held,
         };
-        verify_with_refresh(&prepared, resolved, || {
+        let verified = verify_with_refresh(&prepared, &resolved, || {
             let pem = rotated.pem.clone();
             refreshes.set(refreshes.get() + 1);
-            async move { Ok(pem) }
+            async move { Ok(VerifiedKey { pem, adopt: true }) }
         })
         .await
         .expect("the rotated key verifies");
+        assert!(verified.adopt, "the refreshed key is adopted");
         assert_eq!(refreshes.get(), 1, "the actor document is read once");
     }
 
@@ -700,9 +783,14 @@ mod tests {
             pem: wrong.pem,
             origin: KeyOrigin::Fetched,
         };
-        let error = verify_with_refresh(&prepared, resolved, || {
+        let error = verify_with_refresh(&prepared, &resolved, || {
             refreshes.set(refreshes.get() + 1);
-            async { Ok(String::new()) }
+            async {
+                Ok(VerifiedKey {
+                    pem: String::new(),
+                    adopt: true,
+                })
+            }
         })
         .await
         .expect_err("the wrong key must fail");
@@ -711,5 +799,146 @@ mod tests {
             error.message().contains("signature does not verify"),
             "{error:?}"
         );
+    }
+
+    /// A refresh that returns a key which does not verify must not overwrite the key we
+    /// already hold.
+    #[tokio::test]
+    async fn a_non_verifying_refresh_leaves_the_stored_key_unchanged() {
+        let state = test_state();
+        let actor = "https://peer.test/users/bob";
+        let held = rsa_key();
+        let rotated = rsa_key();
+        let wrong = rsa_key();
+        state.cache_actor_key(actor, held.pem.clone());
+        let prepared = signed_prepared(&rotated);
+        let error = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            let pem = wrong.pem.clone();
+            async move { Ok(pem) }
+        })
+        .await
+        .expect_err("the refreshed key does not verify");
+        assert!(error.message().contains("does not verify"), "{error:?}");
+        assert_eq!(
+            state.cached_actor_key(actor).as_deref(),
+            Some(held.pem.as_str()),
+            "a failed refresh must leave the stored key alone"
+        );
+        assert!(state.actor_key_refresh_suppressed(actor));
+    }
+
+    /// The rotated key is cached under the gate after it verifies, and the caller is told
+    /// to persist it.
+    #[tokio::test]
+    async fn a_rotated_key_is_cached_after_it_verifies() {
+        let state = test_state();
+        let actor = "https://peer.test/users/bob";
+        let held = rsa_key();
+        let rotated = rsa_key();
+        state.cache_actor_key(actor, held.pem.clone());
+        let prepared = signed_prepared(&rotated);
+        let fetches = std::cell::Cell::new(0);
+        let verified = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            fetches.set(fetches.get() + 1);
+            let pem = rotated.pem.clone();
+            async move { Ok(pem) }
+        })
+        .await
+        .expect("the rotated key verifies");
+        assert!(verified.adopt, "the freshly fetched key is persisted");
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(
+            state.cached_actor_key(actor).as_deref(),
+            Some(rotated.pem.as_str())
+        );
+    }
+
+    /// A request that waited for the gate reuses the key another request adopted instead
+    /// of fetching the actor document again.
+    #[tokio::test]
+    async fn a_refresh_reuses_a_key_adopted_while_waiting_for_the_gate() {
+        let state = test_state();
+        let actor = "https://peer.test/users/bob";
+        let held = rsa_key();
+        let rotated = rsa_key();
+        state.cache_actor_key(actor, rotated.pem.clone());
+        let prepared = signed_prepared(&rotated);
+        let fetches = std::cell::Cell::new(0);
+        let verified = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            fetches.set(fetches.get() + 1);
+            async { Ok(String::new()) }
+        })
+        .await
+        .expect("the cached rotated key verifies");
+        assert!(!verified.adopt, "the cached key needs no adoption");
+        assert_eq!(fetches.get(), 0, "the re-check avoids a second fetch");
+    }
+
+    /// A failed refresh suppresses the next attempt for the same actor, so an
+    /// unauthenticated bad signature cannot force one outbound fetch per request.
+    #[tokio::test]
+    async fn a_failed_refresh_is_suppressed_for_the_same_actor() {
+        let state = test_state();
+        let actor = "https://peer.test/users/bob";
+        let held = rsa_key();
+        let rotated = rsa_key();
+        state.cache_actor_key(actor, held.pem.clone());
+        let prepared = signed_prepared(&rotated);
+        let fetches = std::cell::Cell::new(0);
+        let error = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            fetches.set(fetches.get() + 1);
+            async { Err(ApiError::unauthorized("peer unreachable")) }
+        })
+        .await
+        .expect_err("the fetch fails");
+        assert!(error.message().contains("unreachable"), "{error:?}");
+        assert!(state.actor_key_refresh_suppressed(actor));
+
+        let suppressed = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            fetches.set(fetches.get() + 1);
+            let pem = rotated.pem.clone();
+            async move { Ok(pem) }
+        })
+        .await
+        .expect_err("the suppressed refresh does not fetch");
+        assert!(suppressed.message().contains("recently"), "{suppressed:?}");
+        assert_eq!(fetches.get(), 1, "the second attempt did not dial the peer");
+    }
+
+    /// Concurrent failures for one actor share a single fetch under the per-actor gate.
+    #[tokio::test]
+    async fn concurrent_refreshes_for_one_actor_fetch_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let state = test_state();
+        let actor = "https://peer.test/users/bob";
+        let held = rsa_key();
+        let rotated = rsa_key();
+        state.cache_actor_key(actor, held.pem.clone());
+        let prepared = signed_prepared(&rotated);
+        let fetches = Arc::new(AtomicUsize::new(0));
+
+        let first = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            let fetches = Arc::clone(&fetches);
+            let pem = rotated.pem.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(pem)
+            }
+        });
+        let second = refresh_actor_key_with(&state, actor, &held.pem, &prepared, || {
+            let fetches = Arc::clone(&fetches);
+            let pem = rotated.pem.clone();
+            async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(pem)
+            }
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "one fetch for both");
     }
 }

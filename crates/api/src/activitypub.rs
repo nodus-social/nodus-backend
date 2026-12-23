@@ -1946,12 +1946,7 @@ fn html_to_text(html: &str) -> String {
 
 /// The text of an HTML fragment with the entities the sanitizer introduced undone.
 fn html_to_plain(html: &str) -> String {
-    html_to_text(html)
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
+    crate::html::unescape_text(&html_to_text(html))
 }
 
 pub(crate) async fn status_activity(
