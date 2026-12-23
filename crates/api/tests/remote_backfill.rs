@@ -84,14 +84,17 @@ async fn actor(State(peer): State<Peer>) -> Json<Value> {
         "id": format!("{}/users/alice", peer.base),
         "type": "Person",
         "preferredUsername": "alice",
-        "name": "Alice",
-        "summary": "<p>Hello from the peer</p>",
+        "name": "Alice :nsfw:",
+        "summary": "<p>Hello from the peer :nsfw:</p>",
         "inbox": format!("{}/users/alice/inbox", peer.base),
         "followers": format!("{}/users/alice/followers", peer.base),
         "following": format!("{}/users/alice/following", peer.base),
         "outbox": format!("{}/users/alice/outbox", peer.base),
         "attachment": [
             { "type": "PropertyValue", "name": "FANBOX", "value": "https://example.test/fanbox" }
+        ],
+        "tag": [
+            { "type": "Emoji", "name": ":nsfw:", "icon": { "type": "Image", "url": "https://cdn.remote.test/emoji/nsfw.png" } }
         ],
         "publicKey": { "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" }
     }))
@@ -187,11 +190,29 @@ async fn a_remote_profile_is_filled_in_from_its_own_instance() {
         );
         assert_eq!(account["fields"][0]["name"], "FANBOX");
         assert_eq!(account["fields"][0]["verified_at"], Value::Null);
+        assert_eq!(account["display_name"], "Alice :nsfw:");
+        assert_eq!(account["emojis"][0]["shortcode"], "nsfw");
+        assert_eq!(
+            account["emojis"][0]["url"],
+            "https://cdn.remote.test/emoji/nsfw.png"
+        );
+        assert_eq!(
+            account["emojis"][0]["static_url"],
+            "https://cdn.remote.test/emoji/nsfw.png"
+        );
+        assert_eq!(account["emojis"][0]["visible_in_picker"], true);
         assert!(
             account["note"]
                 .as_str()
                 .is_some_and(|note| note.contains("Hello from the peer")),
             "bio: {}",
+            account["note"]
+        );
+        assert!(
+            account["note"]
+                .as_str()
+                .is_some_and(|note| note.contains(":nsfw:")),
+            "the bio keeps the shortcode alongside the emoji list: {}",
             account["note"]
         );
         let stored = store

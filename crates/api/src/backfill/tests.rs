@@ -200,6 +200,38 @@ fn a_misskey_users_show_answer_maps_to_the_profile_columns() {
 }
 
 #[test]
+fn an_actor_document_maps_its_emoji_tags() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "preferredUsername": "coffee_oishii",
+        "tag": [
+            { "type": "Emoji", "name": ":nsfw:", "icon": { "url": "https://misskey.io/emoji/nsfw.png" } },
+            { "type": "Emoji", "name": "bad", "icon": { "url": "javascript:alert(1)" } }
+        ]
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    assert_eq!(facts.emojis.len(), 1);
+    assert_eq!(facts.emojis[0].shortcode, "nsfw");
+    assert_eq!(facts.emojis[0].url, "https://misskey.io/emoji/nsfw.png");
+}
+
+#[test]
+fn a_misskey_users_show_answer_maps_its_emoji_map() {
+    let answer = json!({
+        "username": "coffee_oishii",
+        "emojis": {
+            "nsfw": "https://misskey.io/emoji/nsfw.png",
+            "bad": "data:image/png;base64,AAAA"
+        }
+    });
+    let shown = shown_user(&answer);
+    assert_eq!(shown.emojis.len(), 1);
+    assert_eq!(shown.emojis[0].shortcode, "nsfw");
+    assert_eq!(shown.emojis[0].url, "https://misskey.io/emoji/nsfw.png");
+}
+
+#[test]
 fn a_misskey_answer_without_counts_leaves_them_unknown() {
     let shown = shown_user(&json!({ "username": "coffee_oishii", "notesCount": -1 }));
     assert_eq!(shown.followers_count, None);

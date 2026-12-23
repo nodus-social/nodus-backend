@@ -88,6 +88,9 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
     let fields = serde_json::json!([
         { "name": "FANBOX", "value": "https://example.test/fanbox", "verified_at": null }
     ]);
+    let emojis = serde_json::json!([
+        { "shortcode": "nsfw", "url": "https://remote.test/emoji/nsfw.png" }
+    ]);
     let row = accounts::save_remote_backfill(
         &pool,
         &id,
@@ -102,6 +105,7 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
             header_url: None,
             locked: Some(true),
             bot: Some(false),
+            emojis: Some(&emojis),
         },
     )
     .await
@@ -112,6 +116,7 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
     assert_eq!(row.remote_following_count, Some(34));
     assert_eq!(row.remote_statuses_count, Some(1_006));
     assert_eq!(row.fields, fields);
+    assert_eq!(row.emojis, emojis);
     assert_eq!(row.display_name, "Café");
     assert_eq!(row.note, "<p>hi</p>");
     assert_eq!(
@@ -294,4 +299,45 @@ async fn a_remote_boost_is_stored_once_and_is_not_local_content(pool: PgPool) {
     .await
     .expect("count boosts");
     assert_eq!(boosts, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_profile_update_replaces_emojis_and_leaves_them_alone_when_omitted(pool: PgPool) {
+    let id = seed_remote(&pool, ACTOR).await;
+    let emojis = serde_json::json!([
+        { "shortcode": "nsfw", "url": "https://remote.test/emoji/nsfw.png" }
+    ]);
+    let row = accounts::update_remote_profile(
+        &pool,
+        ACTOR,
+        &accounts::RemoteProfile {
+            emojis: Some(&emojis),
+            ..accounts::RemoteProfile::default()
+        },
+    )
+    .await
+    .expect("update profile")
+    .expect("remote account");
+    assert_eq!(row.emojis, emojis);
+    assert_eq!(row.id, id);
+
+    let kept = accounts::update_remote_profile(&pool, ACTOR, &accounts::RemoteProfile::default())
+        .await
+        .expect("update profile without emojis")
+        .expect("remote account");
+    assert_eq!(kept.emojis, emojis, "an omitted emoji list is not cleared");
+
+    let cleared_emojis = serde_json::json!([]);
+    let cleared = accounts::update_remote_profile(
+        &pool,
+        ACTOR,
+        &accounts::RemoteProfile {
+            emojis: Some(&cleared_emojis),
+            ..accounts::RemoteProfile::default()
+        },
+    )
+    .await
+    .expect("clear emojis")
+    .expect("remote account");
+    assert_eq!(cleared.emojis, cleared_emojis);
 }

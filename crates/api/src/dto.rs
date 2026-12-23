@@ -320,7 +320,7 @@ impl AccountDto {
                 .last_status_at
                 .map(|at| at.format("%Y-%m-%d").to_string()),
             noindex: !row.indexable,
-            emojis: Vec::new(),
+            emojis: crate::emoji::dto_list(&row.emojis),
             fields: row.fields.as_array().cloned().unwrap_or_default(),
             moved: row.moved_to.as_deref().map(moved_account),
             moved_to: row.moved_to.as_deref().map(moved_account),

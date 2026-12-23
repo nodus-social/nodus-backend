@@ -924,12 +924,16 @@ pub async fn apply_actor_refresh(
         .header
         .as_deref()
         .filter(|url| validate_remote_url(url).is_ok());
+    let emojis = crate::emoji::stored(&crate::emoji::from_tags(actor.extra.get("tag")));
     let mut changed = Vec::new();
     if existing.display_name != display_name {
         changed.push("display_name".to_owned());
     }
     if existing.note != note {
         changed.push("note".to_owned());
+    }
+    if existing.emojis != emojis {
+        changed.push("emojis".to_owned());
     }
     if let Some(url) = avatar_url {
         if existing.avatar_url.as_deref() != Some(url) {
@@ -949,6 +953,7 @@ pub async fn apply_actor_refresh(
             note: Some(&note),
             avatar_url,
             header_url,
+            emojis: Some(&emojis),
         },
     )
     .await?
@@ -986,6 +991,7 @@ async fn update_remote_actor_document(
         .get("summary")
         .and_then(Value::as_str)
         .map(crate::html::sanitize_html);
+    let emojis = crate::emoji::stored(&crate::emoji::from_tags(value.get("tag")));
     let updated = accounts::update_remote_profile(
         state.store().pool(),
         &actor.id,
@@ -1000,6 +1006,7 @@ async fn update_remote_actor_document(
                 .header
                 .as_deref()
                 .filter(|url| validate_remote_url(url).is_ok()),
+            emojis: Some(&emojis),
         },
     )
     .await?;
@@ -1403,6 +1410,10 @@ async fn upsert_remote_actor(
         },
     )
     .await?;
+    let emojis = crate::emoji::stored(&crate::emoji::from_tags(actor.extra.get("tag")));
+    let row = accounts::set_emojis(state.store().pool(), actor_url, &emojis)
+        .await?
+        .unwrap_or(row);
     Ok(
         accounts::set_also_known_as(state.store().pool(), actor_url, &also_known_as(actor))
             .await?
@@ -1835,18 +1846,17 @@ fn hashtags_of(note: &Note) -> Vec<String> {
 }
 
 fn emojis_of(note: &Note) -> Vec<statuses::StatusEmoji> {
-    let mut seen = std::collections::HashSet::new();
-    note.emojis
-        .iter()
-        .filter(|emoji| validate_remote_url(&emoji.url).is_ok())
-        .filter_map(|emoji| {
-            let shortcode = emoji.shortcode.trim_matches(':').to_owned();
-            (!shortcode.is_empty() && seen.insert(shortcode.clone())).then_some(
-                statuses::StatusEmoji {
-                    shortcode,
-                    url: emoji.url.clone(),
-                },
-            )
+    let from_tags = crate::emoji::from_pairs(
+        note.emojis
+            .iter()
+            .map(|emoji| (emoji.shortcode.as_str(), emoji.url.as_str())),
+    );
+    let from_map = crate::emoji::from_misskey_map(note.extra.get("emojis"));
+    crate::emoji::merge(&from_tags, &from_map)
+        .into_iter()
+        .map(|emoji| statuses::StatusEmoji {
+            shortcode: emoji.shortcode,
+            url: emoji.url,
         })
         .collect()
 }
@@ -3511,6 +3521,163 @@ mod tests {
                 "https://remote.test/media/1.png"
             );
             assert_eq!(body["media_attachments"][0]["type"], "image");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_misskey_note_emoji_is_stored_and_served_in_the_status_dto() {
+        with_isolated_state(|store, state| async move {
+            let author = seed_remote(&store, "https://misskey.test/users/mallory").await;
+            let note_uri = format!("https://misskey.test/notes/{}", Id::new());
+            let note = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "content": "<p>:role_nsfw: spoilered</p>",
+                "tag": [
+                    {"type": "Emoji", "name": ":role_nsfw:", "icon": {"url": "https://misskey.test/emoji/role_nsfw.png"}},
+                    {"type": "Emoji", "name": "bad_one", "icon": {"url": "javascript:alert(1)"}}
+                ]
+            });
+
+            ingest_note(&state, &author, &note)
+                .await
+                .expect("ingest misskey note");
+            let row = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("stored status");
+            assert!(
+                row.content.contains(":role_nsfw:"),
+                "the body keeps its shortcode for the client to replace, got: {}",
+                row.content
+            );
+            assert_eq!(
+                statuses::emojis_of(store.pool(), &row.id)
+                    .await
+                    .expect("read emojis"),
+                vec![statuses::StatusEmoji {
+                    shortcode: "role_nsfw".to_owned(),
+                    url: "https://misskey.test/emoji/role_nsfw.png".to_owned(),
+                }]
+            );
+            let dto = crate::statuses::dto(&state, &row, None)
+                .await
+                .expect("build status dto");
+            let body = serde_json::to_value(dto).expect("serialize status dto");
+            assert_eq!(body["emojis"][0]["shortcode"], "role_nsfw");
+            assert_eq!(
+                body["emojis"][0]["url"],
+                "https://misskey.test/emoji/role_nsfw.png"
+            );
+            assert_eq!(
+                body["emojis"][0]["static_url"],
+                "https://misskey.test/emoji/role_nsfw.png"
+            );
+            assert_eq!(body["emojis"][0]["visible_in_picker"], true);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_actor_tag_emoji_is_stored_when_the_actor_is_upserted() {
+        with_isolated_state(|_store, state| async move {
+            let actor_url = format!("https://remote.test/users/emoji-{}", Id::new());
+            let document = serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "emoji_fan",
+                "name": "Emoji :nsfw: Fan",
+                "summary": "<p>my emoji :nsfw:</p>",
+                "tag": [
+                    {"type": "Emoji", "name": ":nsfw:", "icon": {"type": "Image", "url": "https://remote.test/emoji/nsfw.png"}}
+                ]
+            });
+            let actor = Actor::from_json(&document).expect("parse actor document");
+            let row = upsert_remote_actor(&state, &actor_url, "remote.test", &actor)
+                .await
+                .expect("upsert remote actor");
+            assert_eq!(
+                row.emojis,
+                serde_json::json!([{
+                    "shortcode": "nsfw",
+                    "url": "https://remote.test/emoji/nsfw.png"
+                }])
+            );
+            let dto = crate::dto::AccountDto::from_row(&row, state.instance());
+            let body = serde_json::to_value(dto).expect("serialize account dto");
+            assert_eq!(body["display_name"], "Emoji :nsfw: Fan");
+            assert_eq!(body["emojis"][0]["shortcode"], "nsfw");
+            assert_eq!(
+                body["emojis"][0]["url"],
+                "https://remote.test/emoji/nsfw.png"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_actor_update_replaces_the_account_emoji_in_its_dto() {
+        with_isolated_state(|store, state| async move {
+            let actor_url = "https://remote.test/users/emoji_editor";
+            let existing = seed_remote(&store, actor_url).await;
+            let document = serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "emoji_editor",
+                "name": "Editor :nsfw:",
+                "summary": "<p>bio :nsfw:</p>",
+                "tag": [
+                    {"type": "Emoji", "name": "nsfw", "icon": {"type": "Image", "url": "https://remote.test/emoji/nsfw.png"}}
+                ]
+            });
+            let activity = Activity::new(ActivityKind::Update, actor_url.to_owned(), document);
+
+            ingest_activity(&state, &activity)
+                .await
+                .expect("ingest actor update");
+            let row = accounts::by_uri(store.pool(), actor_url)
+                .await
+                .expect("lookup")
+                .expect("stored account");
+            assert_eq!(row.id, existing.id, "the seeded account is updated in place");
+            assert_eq!(
+                row.emojis,
+                serde_json::json!([{
+                    "shortcode": "nsfw",
+                    "url": "https://remote.test/emoji/nsfw.png"
+                }])
+            );
+            let body = serde_json::to_value(crate::dto::AccountDto::from_row(
+                &row,
+                state.instance(),
+            ))
+            .expect("serialize account dto");
+            assert_eq!(body["display_name"], "Editor :nsfw:");
+            assert_eq!(
+                body["note"].as_str(),
+                Some("<p>bio :nsfw:</p>"),
+                "the bio keeps its shortcode for the client to replace"
+            );
+            assert_eq!(body["emojis"][0]["shortcode"], "nsfw");
+            assert_eq!(
+                body["emojis"][0]["url"],
+                "https://remote.test/emoji/nsfw.png"
+            );
+
+            let actor = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "emoji_editor",
+                "name": "Editor",
+                "summary": "<p>bio</p>"
+            }))
+            .expect("parse refreshed actor");
+            let (changed, refreshed) = apply_actor_refresh(&state, &row, &actor)
+                .await
+                .expect("apply actor refresh");
+            assert!(changed.contains(&"emojis".to_owned()));
+            assert_eq!(refreshed.emojis, serde_json::json!([]));
         })
         .await;
     }

@@ -23,6 +23,7 @@ pub mod collections;
 pub mod conversations;
 pub mod discovery;
 pub mod dto;
+mod emoji;
 pub mod error;
 pub mod filters;
 pub mod follow_requests;

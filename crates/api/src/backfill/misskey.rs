@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::actor::{plain_row, ProfileRow};
 use super::Budget;
+use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
 use crate::remote::{self, Signer};
 
@@ -23,6 +24,8 @@ pub(super) struct ShownUser {
     pub following_count: Option<i64>,
     pub statuses_count: Option<i64>,
     pub fields: Vec<ProfileRow>,
+    /// Custom emoji from the answer's `emojis` map, when it carried one.
+    pub emojis: Vec<CustomEmoji>,
     /// The bio as sanitised HTML, when the answer carried one.
     pub note: Option<String>,
     pub avatar_url: Option<String>,
@@ -115,6 +118,7 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         following_count: count(answer, "followingCount"),
         statuses_count: count(answer, "notesCount"),
         fields: shown_fields(answer.get("fields")),
+        emojis: emoji::from_misskey_map(answer.get("emojis")),
         note: note_of(answer),
         avatar_url: picture(answer, "avatarUrl"),
         header_url: picture(answer, "bannerUrl"),

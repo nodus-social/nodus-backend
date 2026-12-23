@@ -1026,14 +1026,7 @@ pub(crate) fn apply_decorations(
     dto.emojis = decorations
         .emojis
         .iter()
-        .map(|emoji| {
-            serde_json::json!({
-                "shortcode": emoji.shortcode,
-                "url": emoji.url,
-                "static_url": emoji.url,
-                "visible_in_picker": true,
-            })
-        })
+        .map(|emoji| crate::emoji::dto_entry(&emoji.shortcode, &emoji.url))
         .collect();
     dto.mentions = decorations
         .mentions
