@@ -9,6 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 
@@ -101,11 +102,17 @@ impl SmtpConfig {
     }
 }
 
+/// Bound on one whole delivery, connect and TLS handshake included. The outbox drains
+/// messages one at a time in a single loop, so a server that stops answering has to fail
+/// its message instead of holding every confirmation queued behind it.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The real sender: every call opens one connection, sends one message and closes it.
 #[derive(Debug, Clone)]
 pub struct SmtpTransport {
     config: SmtpConfig,
     tls: Arc<rustls::ClientConfig>,
+    timeout: Duration,
 }
 
 impl SmtpTransport {
@@ -119,7 +126,14 @@ impl SmtpTransport {
         Self {
             config,
             tls: Arc::new(tls),
+            timeout: DELIVERY_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -133,6 +147,18 @@ impl SmtpTransport {
     async fn deliver(&self, message: &Message) -> Result<(), Error> {
         check_header("recipient", &message.to)?;
         check_header("subject", &message.subject)?;
+        // One deadline over the whole dialogue bounds connect, the TLS handshake, every
+        // read and write, and a server that keeps a reply open with continuation lines.
+        match tokio::time::timeout(self.timeout, self.dialogue(message)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::Transport(format!(
+                "SMTP delivery timed out after {:?}",
+                self.timeout
+            ))),
+        }
+    }
+
+    async fn dialogue(&self, message: &Message) -> Result<(), Error> {
         let tcp = TcpStream::connect((self.config.host.as_str(), self.config.port))
             .await
             .map_err(transport)?;

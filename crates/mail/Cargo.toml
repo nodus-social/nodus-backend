@@ -13,7 +13,7 @@ chrono = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "time"] }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true }

@@ -13,6 +13,9 @@ use std::sync::Arc;
 mod connection;
 mod smtp;
 
+#[cfg(test)]
+mod tests;
+
 pub use smtp::{SmtpConfig, TlsMode};
 
 /// A plain-text message with an optional HTML alternative.

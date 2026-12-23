@@ -96,7 +96,9 @@ impl Connection {
                     "SMTP expected {code}, got {line}"
                 )));
             }
-            if line.as_bytes().get(3) == Some(&b' ') {
+            // RFC 5321 §4.2.1 allows a bare three-digit final line with no text, so a
+            // missing fourth byte ends the reply just like a space does.
+            if matches!(line.as_bytes().get(3), Some(&b' ') | None) {
                 return Ok(());
             }
         }
