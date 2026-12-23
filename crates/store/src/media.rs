@@ -6,7 +6,10 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
-use uuid::Uuid;
+
+pub use crate::media_refs::{
+    delete_expired_orphans, references, references_for, MediaReferences, PrunedMedia,
+};
 
 /// A row of `media_attachment`.
 /// The flags are a row's state, not a bag of options: whether the bytes stayed on the
@@ -21,9 +24,6 @@ pub struct MediaRow {
     pub id: String,
     pub account_id: String,
     pub status_id: Option<String>,
-    /// The drive object this attachment was made from, when it was attached rather than
-    /// uploaded. Null for an upload, whose bytes have a projection but no source object.
-    pub stored_object_id: Option<Uuid>,
     pub digest: String,
     pub content_type: String,
     pub size: i64,
@@ -53,8 +53,7 @@ pub struct MediaRow {
     pub created_at: DateTime<Utc>,
 }
 
-const MEDIA_COLUMNS: &str =
-    "id, account_id, status_id, stored_object_id, digest, content_type, size, width, \
+const MEDIA_COLUMNS: &str = "id, account_id, status_id, digest, content_type, size, width, \
      height, blurhash, description, sensitive, lossless, processing_state, processing_progress, \
      processing_error, original_pruned, remote, NULLIF(meta->>'url', '') AS remote_url, \
      content_hash, perceptual_hash, quarantine_state, quarantine_set, created_at";
@@ -424,53 +423,6 @@ pub async fn expired_originals(pool: &PgPool) -> Result<Vec<String>, sqlx::Error
     Ok(rows.into_iter().map(|(digest,)| digest).collect())
 }
 
-/// Digests removed when pruning expired unattached media uploads.
-#[derive(Debug, Clone, Default)]
-pub struct PrunedUnattached {
-    pub original_digests: Vec<String>,
-    pub variant_digests: Vec<String>,
-}
-
-/// Deletes unattached media uploads older than 24 hours along with their variants,
-/// returning the original and variant digests that may now be unreferenced on disk.
-///
-/// An avatar or a header has no status either, so "unattached" cannot mean "no status":
-/// a profile references its picture as `<media id>/<layer>` in `account.avatar_ref` and
-/// `header_ref`, and pruning the row removes a face the account still points at.
-pub async fn delete_expired_unattached(pool: &PgPool) -> Result<PrunedUnattached, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT m.id FROM media_attachment m \
-         WHERE m.status_id IS NULL AND m.created_at < now() - interval '24 hours' \
-           AND NOT EXISTS (SELECT 1 FROM account a \
-                            WHERE split_part(a.avatar_ref, '/', 1) = m.id \
-                               OR split_part(a.header_ref, '/', 1) = m.id) \
-         LIMIT 200 \
-         FOR UPDATE SKIP LOCKED",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    if ids.is_empty() {
-        tx.commit().await?;
-        return Ok(PrunedUnattached::default());
-    }
-    let variant_digests: Vec<String> =
-        sqlx::query_scalar("DELETE FROM media_variant WHERE media_id = ANY($1) RETURNING digest")
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-    let original_digests: Vec<String> =
-        sqlx::query_scalar("DELETE FROM media_attachment WHERE id = ANY($1) RETURNING digest")
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    Ok(PrunedUnattached {
-        original_digests,
-        variant_digests,
-    })
-}
-
 /// One page of catalogue digests, ordered by id, strictly after the previous page's last
 /// id.
 ///
@@ -547,69 +499,8 @@ pub async fn reusable(
         .await
 }
 
-/// The drive object an upload created as its listing projection.
-///
-/// The projection is not a second reference to the bytes: it is the same upload seen
-/// through the drive. Keeping its id on the attachment, in the row's existing `meta` bag
-/// beside a remote URL, is what lets the library delete the projection with the picture
-/// instead of orphaning it.
-///
-/// # Errors
-///
-/// When `meta` holds something that is not a UUID, or when the lookup fails.
-pub async fn projected_object(pool: &PgPool, media_id: &str) -> Result<Option<Uuid>, sqlx::Error> {
-    let projected = sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT NULLIF(meta->>'projected_object_id', '')::uuid \
-         FROM media_attachment WHERE id = $1",
-    )
-    .bind(media_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(projected.flatten())
-}
-
-/// Records the drive projection of an upload, so deleting the attachment can delete it too.
-///
-/// # Errors
-///
-/// When the update fails; the upload still succeeds, it just cannot clean up its projection.
-pub async fn set_projected_object(
-    pool: &PgPool,
-    media_id: &str,
-    object_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE media_attachment \
-         SET meta = jsonb_set(meta, '{projected_object_id}', to_jsonb($2::text)) \
-         WHERE id = $1",
-    )
-    .bind(media_id)
-    .bind(object_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// The attachment made from a drive object, if any.
-///
-/// Used before deleting a projection: another attachment may have been attached to the
-/// same drive object, and then the object is not the upload's to remove.
-///
-/// # Errors
-///
-/// When the lookup fails.
-pub async fn attachment_using_object(
-    pool: &PgPool,
-    object_id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM media_attachment WHERE stored_object_id = $1 LIMIT 1")
-        .bind(object_id)
-        .fetch_optional(pool)
-        .await
-}
-
 /// One row of the media library, with the facts the page needs that [`MediaRow`] does not
-/// carry: where the picture is used and which earlier copy it duplicates.
+/// carry: which earlier copy it duplicates.
 #[derive(Debug, Clone, FromRow)]
 pub struct LibraryRow {
     pub id: String,
@@ -621,7 +512,6 @@ pub struct LibraryRow {
     pub height: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub status_id: Option<String>,
-    pub stored_object_id: Option<Uuid>,
     /// The oldest row of the same account with this digest, when this row is a later copy.
     pub duplicate_of: Option<String>,
 }
@@ -643,7 +533,7 @@ pub async fn library(
 ) -> Result<Vec<LibraryRow>, sqlx::Error> {
     sqlx::query_as::<_, LibraryRow>(
         "SELECT m.id, m.digest, m.content_type, m.description, m.size, m.width, m.height, \
-                m.created_at, m.status_id, m.stored_object_id, \
+                m.created_at, m.status_id, \
                 CASE WHEN count(*) OVER w > 1 \
                      THEN NULLIF(first_value(m.id) OVER w, m.id) END AS duplicate_of \
          FROM media_attachment m \
@@ -743,224 +633,4 @@ pub async fn delete(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::accounts::{self, NewAccount};
-    use nodus_server_core::Id;
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn replace_variants_supports_multiple_compressed_video_renditions(pool: PgPool) {
-        let pool = &pool;
-
-        let username = format!("media_test_{}", Id::new());
-        let account = accounts::insert(
-            pool,
-            &NewAccount {
-                username: &username,
-                display_name: "Media Test",
-                note: "",
-                bot: false,
-                locked: false,
-            },
-        )
-        .await
-        .expect("insert account");
-
-        let media_id = Id::new().to_string();
-        let now = Utc::now();
-        insert(
-            pool,
-            &MediaRow {
-                id: media_id.clone(),
-                account_id: account.id.clone(),
-                status_id: None,
-                stored_object_id: None,
-                digest: format!("digest-{media_id}"),
-                content_type: "video/mp4".to_owned(),
-                size: 1024,
-                width: Some(1280),
-                height: Some(720),
-                blurhash: None,
-                description: String::new(),
-                sensitive: false,
-                lossless: false,
-                processing_state: "processing".to_owned(),
-                processing_progress: 50,
-                processing_error: None,
-                original_pruned: false,
-                remote: false,
-                content_hash: None,
-                perceptual_hash: None,
-                quarantine_state: "none".to_owned(),
-                quarantine_set: None,
-                remote_url: None,
-                created_at: now,
-            },
-        )
-        .await
-        .expect("insert media");
-
-        let rows = vec![
-            VariantRow {
-                media_id: media_id.clone(),
-                layer: "preview".to_owned(),
-                max_edge: 1280,
-                object_key: format!("media/{media_id}/preview/p"),
-                content_type: "video/webm".to_owned(),
-                digest: "digest-preview".to_owned(),
-                size: 100,
-                width: None,
-                height: None,
-                expires_at: None,
-                created_at: now,
-            },
-            VariantRow {
-                media_id: media_id.clone(),
-                layer: "compressed".to_owned(),
-                max_edge: 360,
-                object_key: format!("media/{media_id}/compressed/360"),
-                content_type: "video/webm".to_owned(),
-                digest: "digest-360".to_owned(),
-                size: 200,
-                width: None,
-                height: None,
-                expires_at: Some(now + chrono::Duration::hours(72)),
-                created_at: now,
-            },
-            VariantRow {
-                media_id: media_id.clone(),
-                layer: "compressed".to_owned(),
-                max_edge: 720,
-                object_key: format!("media/{media_id}/compressed/720"),
-                content_type: "video/webm".to_owned(),
-                digest: "digest-720".to_owned(),
-                size: 400,
-                width: None,
-                height: None,
-                expires_at: Some(now + chrono::Duration::hours(72)),
-                created_at: now,
-            },
-            VariantRow {
-                media_id: media_id.clone(),
-                layer: "compressed".to_owned(),
-                max_edge: 1080,
-                object_key: format!("media/{media_id}/compressed/1080"),
-                content_type: "video/webm".to_owned(),
-                digest: "digest-1080".to_owned(),
-                size: 800,
-                width: None,
-                height: None,
-                expires_at: Some(now + chrono::Duration::hours(72)),
-                created_at: now,
-            },
-            VariantRow {
-                media_id: media_id.clone(),
-                layer: "lossless".to_owned(),
-                max_edge: i64::from(u32::MAX),
-                object_key: format!("media/{media_id}/lossless/orig"),
-                content_type: "video/mp4".to_owned(),
-                digest: "digest-lossless".to_owned(),
-                size: 1024,
-                width: None,
-                height: None,
-                expires_at: None,
-                created_at: now,
-            },
-        ];
-
-        replace_variants(pool, &media_id, &rows)
-            .await
-            .expect("replace_variants should allow multiple compressed renditions");
-
-        let stored = variants(pool, &media_id).await.expect("variants");
-        assert_eq!(stored.len(), 5);
-        let best_compressed = variant(pool, &media_id, "compressed")
-            .await
-            .expect("variant")
-            .expect("compressed variant");
-        assert_eq!(best_compressed.max_edge, 1080);
-        assert_eq!(best_compressed.digest, "digest-1080");
-
-        let _ = sqlx::query("DELETE FROM account WHERE id = $1")
-            .bind(&account.id)
-            .execute(pool)
-            .await;
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_profile_picture_is_not_an_unattached_upload(pool: PgPool) {
-        let pool = &pool;
-
-        let username = format!("media_face_{}", Id::new());
-        let account = accounts::insert(
-            pool,
-            &NewAccount {
-                username: &username,
-                display_name: "Face Test",
-                note: "",
-                bot: false,
-                locked: false,
-            },
-        )
-        .await
-        .expect("insert account");
-
-        let face = Id::new().to_string();
-        let upload = Id::new().to_string();
-        let old = Utc::now() - chrono::Duration::hours(48);
-        for id in [&face, &upload] {
-            insert(
-                pool,
-                &MediaRow {
-                    id: id.clone(),
-                    account_id: account.id.clone(),
-                    status_id: None,
-                    stored_object_id: None,
-                    digest: format!("digest-{id}"),
-                    content_type: "image/png".to_owned(),
-                    size: 512,
-                    width: Some(400),
-                    height: Some(400),
-                    blurhash: None,
-                    description: String::new(),
-                    sensitive: false,
-                    lossless: false,
-                    processing_state: "ready".to_owned(),
-                    processing_progress: 100,
-                    processing_error: None,
-                    original_pruned: false,
-                    remote: false,
-                    content_hash: None,
-                    perceptual_hash: None,
-                    quarantine_state: "none".to_owned(),
-                    quarantine_set: None,
-                    remote_url: None,
-                    created_at: old,
-                },
-            )
-            .await
-            .expect("insert media");
-        }
-        sqlx::query("UPDATE account SET avatar_ref = $1 WHERE id = $2")
-            .bind(format!("{face}/preview"))
-            .bind(&account.id)
-            .execute(pool)
-            .await
-            .expect("set the avatar");
-
-        let pruned = delete_expired_unattached(pool)
-            .await
-            .expect("delete_expired_unattached");
-
-        assert_eq!(pruned.original_digests, vec![format!("digest-{upload}")]);
-        assert!(
-            by_id(pool, &face).await.expect("by_id").is_some(),
-            "the picture the profile points at must survive the prune"
-        );
-
-        let _ = sqlx::query("DELETE FROM account WHERE id = $1")
-            .bind(&account.id)
-            .execute(pool)
-            .await;
-    }
-}
+mod tests;

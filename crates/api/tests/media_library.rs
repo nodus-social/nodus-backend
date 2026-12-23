@@ -2,8 +2,8 @@
 //!
 //! The operator's case is the same picture uploaded twice for a side banner. The library
 //! is the repair view that makes the duplicate and its users visible without collapsing
-//! existing rows; deletion is safe because it refuses anything a status, a drive object or
-//! a published style still names.
+//! existing rows; deletion is safe because it refuses anything a status, profile, published
+//! style, library cover or scheduled post still names.
 
 mod support;
 
@@ -19,7 +19,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
-use uuid::Uuid;
 
 use nodus_server_core::Id;
 use nodus_server_store::media::{self, MediaRow};
@@ -93,25 +92,6 @@ fn upload_request(token: &str, description: Option<&str>) -> Request<Body> {
         )
         .body(Body::from(body))
         .expect("upload request")
-}
-
-fn stored_object_request(token: &str, object_id: &str) -> Request<Body> {
-    let boundary = format!("----nodus-media-library-{}", Id::new());
-    let body = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"stored_object_id\"\r\n\r\n\
-         {object_id}\r\n--{boundary}--\r\n"
-    );
-    Request::builder()
-        .method("POST")
-        .uri("/api/v1/media")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(Body::from(body))
-        .expect("stored object request")
 }
 
 async fn answer(app: &Router, request: Request<Body>) -> (StatusCode, Bytes) {
@@ -206,7 +186,7 @@ async fn delete(app: &Router, token: &str, id: &str) -> (StatusCode, String) {
 }
 
 /// Inserts a row directly, for states the upload route never leaves behind (a stuck
-/// `pending` row) and for an orphan whose blob has no drive projection.
+/// `pending` row) and for an orphan whose blob has no live reference.
 async fn insert_row(pool: &PgPool, account: &str, digest: &str, state: &str) -> String {
     let id = Id::new().to_string();
     media::insert(
@@ -215,7 +195,6 @@ async fn insert_row(pool: &PgPool, account: &str, digest: &str, state: &str) -> 
             id: id.clone(),
             account_id: account.to_owned(),
             status_id: None,
-            stored_object_id: None,
             digest: digest.to_owned(),
             content_type: "image/png".to_owned(),
             size: i64::try_from(TINY_PNG.len()).expect("size"),
@@ -389,60 +368,6 @@ async fn an_unpublished_attachment_is_reused() {
 }
 
 #[tokio::test]
-async fn a_reuse_files_the_bytes_in_the_drive_again() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "refile").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-
-        let (_, first) = upload(&app, &token, None).await;
-        let id = first["id"].as_str().expect("id").to_owned();
-        wait_until_processed(&pool, &id).await;
-
-        // Deleting from the drive removes the listing and keeps the picture: the bytes are
-        // still named by the attachment, so `release_digest` leaves the blob in place.
-        let object_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM drive_object WHERE account_id = $1 AND sha256 = $2")
-                .bind(&account)
-                .bind(hex(TINY_PNG))
-                .fetch_one(&pool)
-                .await
-                .expect("drive projection");
-        let (deleted, _) = answer(
-            &app,
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/drive/files/{object_id}"))
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::empty())
-                .expect("delete request"),
-        )
-        .await;
-        assert_eq!(deleted, StatusCode::NO_CONTENT);
-
-        // The second upload answers the same attachment, and the drive lists it again: an
-        // upload that is not findable in the drive is what this pins.
-        let (second_status, second) = upload(&app, &token, None).await;
-        assert_eq!(second_status, StatusCode::OK);
-        assert_eq!(second["id"], id);
-
-        let (state, filename): (String, String) = sqlx::query_as(
-            "SELECT processing_state, filename FROM drive_object \
-             WHERE account_id = $1 AND sha256 = $2",
-        )
-        .bind(&account)
-        .bind(hex(TINY_PNG))
-        .fetch_one(&pool)
-        .await
-        .expect("the re-upload is filed in the drive");
-        assert_eq!(state, "ready");
-        assert_eq!(filename, "tiny.png");
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn the_same_bytes_from_two_accounts_are_not_reused() {
     init_media_env();
     run_db_test(|store, app| async move {
@@ -591,45 +516,32 @@ async fn the_library_reports_a_status_as_the_user() {
 }
 
 #[tokio::test]
-async fn the_library_reports_a_drive_attachment_and_refuses_to_delete_it() {
+async fn the_library_reports_a_library_cover_and_refuses_to_delete_it() {
     init_media_env();
     run_db_test(|store, app| async move {
         let pool = store.pool().clone();
-        let account = create_account(&pool, "drive").await;
+        let account = create_account(&pool, "cover").await;
         let token = create_token(&pool, &account, &["write", "read"]).await;
-        let (_, uploaded) = upload(&app, &token, None).await;
-        let upload_id = uploaded["id"].as_str().expect("id").to_owned();
-
-        // The upload's drive projection is the object a zero-copy attach can name.
-        let object_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM drive_object WHERE account_id = $1 AND sha256 = $2")
-                .bind(&account)
-                .bind(hex(TINY_PNG))
-                .fetch_one(&pool)
-                .await
-                .expect("drive projection");
-        let (status, attached) =
-            answer(&app, stored_object_request(&token, &object_id.to_string())).await;
-        assert_eq!(status, StatusCode::OK);
-        let attached: Value = serde_json::from_slice(&attached).expect("json");
-        let attached_id = attached["id"].as_str().expect("id").to_owned();
+        let id = insert_row(&pool, &account, &hex(TINY_PNG), "ready").await;
+        let library_id = Id::new().to_string();
+        sqlx::query(
+            "INSERT INTO library (id, account_id, slug, name, format, cover_media_id) \
+             VALUES ($1, $2, 'reads', 'Reads', 'comic', $3)",
+        )
+        .bind(&library_id)
+        .bind(&account)
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("insert library cover");
 
         let library = library(&app, &token).await;
-        assert_eq!(item(&library, &attached_id)["usage"], "drive");
-        assert_eq!(
-            item(&library, &attached_id)["usage_id"],
-            object_id.to_string()
-        );
+        assert_eq!(item(&library, &id)["usage"], "library");
+        assert_eq!(item(&library, &id)["usage_id"], library_id);
 
-        let (status, body) = delete(&app, &token, &attached_id).await;
+        let (status, body) = delete(&app, &token, &id).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains(&object_id.to_string()), "{body}");
-
-        // The original upload's own row is not used by a status or a style, but its
-        // projection is now the attached row's source, so it is not an orphan either.
-        let (status, body) = delete(&app, &token, &upload_id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains(&object_id.to_string()), "{body}");
+        assert!(body.contains(&library_id), "{body}");
     })
     .await;
 }

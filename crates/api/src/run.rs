@@ -61,9 +61,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     // Mail is optional by construction: no SMTP means no sender, no worker and no
-    // confirmation tokens, exactly as `NODUS_DRIVE_SHARE_SECRET` gates share links.
-    // Enforcement cannot work without that sender, so a half-configured instance stops
-    // here instead of accepting a switch that would refuse every new account forever.
+    // confirmation tokens. Enforcement cannot work without that sender, so a
+    // half-configured instance stops here instead of accepting a switch that would refuse
+    // every new account forever.
     let mail = nodus_mail::sender_from_env();
     // A migrations-only run never serves requests, so it must not be blocked by a
     // switch that only matters to the serving path.
@@ -111,7 +111,6 @@ where
     )
     .with_authorized_fetch(config.authorized_fetch)
     .with_require_email_confirmation(config.require_email_confirmation)
-    .with_drive_share(crate::drive::share_links_configured())
     .with_account_delete_grace_days(config.account_delete_grace_days)
     .with_home(home.clone())
     .with_vapid(config.vapid.clone().map(Arc::new));
@@ -209,7 +208,6 @@ fn router(
         )
         .with_authorized_fetch(config.authorized_fetch)
         .with_require_email_confirmation(config.require_email_confirmation)
-        .with_drive_share(crate::drive::share_links_configured())
         .with_account_delete_grace_days(config.account_delete_grace_days)
         .with_home(home)
         .with_vapid(config.vapid.clone().map(Arc::new)),

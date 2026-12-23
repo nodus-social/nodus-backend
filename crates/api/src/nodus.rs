@@ -113,7 +113,7 @@ async fn events_gone() -> ApiError {
 /// The capability vocabulary, as `GET /api/v1/meta` publishes it.
 ///
 /// This document is a view of that one list, not a second one: `features` here is
-/// [`crate::meta::features`] called with the same switch as `/api/v1/meta`, so
+/// [`crate::meta::features`], the same list `/api/v1/meta` answers, so
 /// `/api/v1/nodus/capabilities` is a subset of the same set with the same meaning — in
 /// practice, equal to it. The earlier
 /// `["batch", "events", "state_sync"]` was a second vocabulary for the same idea:
@@ -127,10 +127,10 @@ struct CapabilitiesDto {
     features: Vec<String>,
 }
 
-async fn capabilities(State(state): State<AppState>) -> Json<CapabilitiesDto> {
+async fn capabilities() -> Json<CapabilitiesDto> {
     Json(CapabilitiesDto {
         contract: CONTRACT.to_owned(),
-        features: crate::meta::features(state.drive_share()),
+        features: crate::meta::features(),
     })
 }
 

@@ -14,7 +14,6 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use nodus_server_core::Id;
@@ -45,10 +44,6 @@ fn init_media_env() {
         std::env::remove_var("NODUS_MEDIA_CLUSTER_URL");
         std::env::remove_var("NODUS_MEDIA_CLUSTER_TOKEN");
     });
-}
-
-fn hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn upload_request(
@@ -173,7 +168,7 @@ async fn a_v2_upload_is_accepted_then_finishes_in_the_background() {
     init_media_env();
     run_db_test(|store, app| async move {
         let account = create_account(store.pool(), "media_v2").await;
-        let token = create_token(store.pool(), &account, &["read", "write", "read:drive"]).await;
+        let token = create_token(store.pool(), &account, &["read", "write"]).await;
 
         let (status, accepted) = post_upload(
             &app,
@@ -203,19 +198,6 @@ async fn a_v2_upload_is_accepted_then_finishes_in_the_background() {
         );
         assert_eq!(ready["meta"]["original"]["width"], 1);
         assert_eq!(ready["meta"]["original"]["height"], 1);
-
-        // The upload is also a drive file, and its state followed the pipeline.
-        let (status, files) = json_get(&app, "/api/v1/drive/files", &token).await;
-        assert_eq!(status, StatusCode::OK, "{files}");
-        let filed = files
-            .as_array()
-            .expect("a listing")
-            .iter()
-            .find(|row| row["sha256"] == hex(TINY_PNG).as_str())
-            .unwrap_or_else(|| panic!("no drive row for the upload: {files}"));
-        assert_eq!(s(filed, "processing_state"), "ready", "{filed}");
-        assert_eq!(s(filed, "filename"), "tiny.png");
-        assert_eq!(s(filed, "mime_type"), "image/png");
     })
     .await;
 }

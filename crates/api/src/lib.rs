@@ -22,7 +22,6 @@ pub mod client_metadata;
 pub mod collections;
 pub mod conversations;
 pub mod discovery;
-pub mod drive;
 pub mod dto;
 pub mod error;
 pub mod filters;
@@ -206,7 +205,6 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(push::router())
         .merge(style_public::router())
         .merge(markers::router())
-        .merge(drive::router())
         .merge(polls::router())
         .merge(follow_requests::router())
         .merge(user_blocks::router())

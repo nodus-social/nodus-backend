@@ -4,7 +4,6 @@
 //! digest. Re-uploading bytes the account already holds therefore reuses its attachment,
 //! so a retry leaves one catalogue row rather than two.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,7 +16,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use nodus_server_core::id::Id;
 use nodus_server_core::limits::{IMAGE_SIZE_LIMIT, PAGE_MAX, VIDEO_SIZE_LIMIT};
@@ -26,7 +24,6 @@ use nodus_server_core::PageSize;
 use nodus_server_media::{
     expires_in, plan_with_permissions, CachePolicy, Kind, Layer, LosslessPermissions, VariantSpec,
 };
-use nodus_server_store::drive::{self, ProcessingState};
 use nodus_server_store::media::{self, MediaRow, VariantRow};
 
 use crate::auth::Auth;
@@ -245,9 +242,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// `POST /api/v1/media` — multipart `file`, `description`, `sensitive`.
-///
-/// Also accepts `stored_object_id` instead of `file`, which attaches bytes the drive
-/// already holds: no second copy is written and the quota does not move.
 pub async fn upload(
     State(state): State<AppState>,
     auth: Auth,
@@ -282,8 +276,6 @@ async fn receive(
     let mut description = String::new();
     let mut sensitive = false;
     let mut lossless = false;
-    let mut filename = String::new();
-    let mut stored_object_id: Option<String> = None;
 
     while let Some(field) = multipart
         .next_field()
@@ -296,23 +288,12 @@ async fn receive(
                 if let Some(value) = field.content_type() {
                     content_type = value.to_owned();
                 }
-                if let Some(name) = field.file_name() {
-                    filename = name.to_owned();
-                }
                 bytes = Some(
                     field
                         .bytes()
                         .await
                         .map_err(|_| ApiError::unprocessable("Could not read the upload"))?
                         .to_vec(),
-                );
-            }
-            "stored_object_id" => {
-                stored_object_id = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|_| ApiError::unprocessable("Invalid stored_object_id"))?,
                 );
             }
             "description" => {
@@ -341,11 +322,6 @@ async fn receive(
         }
     }
 
-    // The zero-copy path: the bytes are already stored, so only the attachment is minted.
-    if let Some(object_id) = stored_object_id {
-        return attach_stored(&state, &auth, &object_id, &description, deferred).await;
-    }
-
     let bytes = bytes.ok_or_else(|| ApiError::unprocessable("A file is required"))?;
     let row = ingest_upload(
         &state,
@@ -353,7 +329,6 @@ async fn receive(
         UploadFile {
             bytes: &bytes,
             content_type: &content_type,
-            filename: &filename,
             description: &description,
             sensitive,
             lossless,
@@ -367,7 +342,6 @@ async fn receive(
 pub(crate) struct UploadFile<'a> {
     pub bytes: &'a [u8],
     pub content_type: &'a str,
-    pub filename: &'a str,
     pub description: &'a str,
     pub sensitive: bool,
     pub lossless: bool,
@@ -389,7 +363,6 @@ pub(crate) async fn ingest_upload(
     let UploadFile {
         bytes,
         content_type,
-        filename,
         description,
         sensitive,
         lossless,
@@ -441,30 +414,6 @@ pub(crate) async fn ingest_upload(
                 "This picture is already in your library with a different description",
             ));
         }
-        // The drive lists an attachment through a projection, not a copy, so a reuse that
-        // finds no drive row for these bytes files them again: an owner who deleted the
-        // file from the drive and re-uploads it would otherwise be handed an id its drive
-        // does not list. The reusable row is `ready`, so the object filed here is the one
-        // the finished render owns.
-        if drive::object_by_sha(state.store().pool(), &auth.0.account.id, &existing.digest)
-            .await?
-            .is_none()
-        {
-            if let Some(object_id) =
-                file_in_drive(state, &auth.0.account.id, filename, &existing).await
-            {
-                if let Err(error) = drive::set_state(
-                    state.store().pool(),
-                    &auth.0.account.id,
-                    object_id,
-                    ProcessingState::Ready,
-                )
-                .await
-                {
-                    tracing::warn!(%error, %object_id, "could not mirror a media state onto the drive");
-                }
-            }
-        }
         return Ok(existing);
     }
 
@@ -483,7 +432,6 @@ pub(crate) async fn ingest_upload(
         id: id.clone(),
         account_id: auth.0.account.id.clone(),
         status_id: None,
-        stored_object_id: None,
         digest,
         content_type: content_type.to_owned(),
         size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
@@ -525,10 +473,6 @@ pub(crate) async fn ingest_upload(
 
     media::insert(state.store().pool(), &row).await?;
 
-    // The same bytes now have a drive row too, so an upload can be listed, renamed, or
-    // shared like any other file.
-    let object_id = file_in_drive(state, &auth.0.account.id, filename, &row).await;
-
     let plan = plan_with_permissions(
         kind,
         u32::try_from(row.width.unwrap_or(1280)).unwrap_or(1280),
@@ -541,7 +485,6 @@ pub(crate) async fn ingest_upload(
     let media_id = id.clone();
     let source_digest = row.digest.clone();
     let content_type = row.content_type.clone();
-    let account = auth.0.account.id.clone();
     tokio::spawn(async move {
         let outcome = process_upload(
             pool.clone(),
@@ -554,10 +497,6 @@ pub(crate) async fn ingest_upload(
             lossless,
         )
         .await;
-        // The drive row is a projection of the media row, so it has to be written before
-        // the media row publishes its verdict: a client that polls the attachment until
-        // it is `ready` and then lists the drive must never see the older state.
-        mirror_drive_state(&pool, &account, object_id, &outcome).await;
         publish_outcome(&pool, &media_id, &outcome).await;
         if let Some(path) = scratch {
             if let Err(error) = tokio::fs::remove_file(&path).await {
@@ -567,69 +506,6 @@ pub(crate) async fn ingest_upload(
     });
 
     Ok(row)
-}
-
-/// Files one catalogue row in the account's drive, answering the object it created.
-///
-/// The drive row is a projection, not a copy: it names the digest the store already holds.
-/// A failure here must not fail the upload — the bytes and the catalogue row are already
-/// stored, and the attachment does not depend on the listing.
-async fn file_in_drive(
-    state: &AppState,
-    account: &str,
-    filename: &str,
-    row: &MediaRow,
-) -> Option<Uuid> {
-    let name = crate::drive::clean_filename(filename);
-    let name = if name.is_empty() {
-        "upload".to_owned()
-    } else {
-        name
-    };
-    match drive::create_object(
-        state.store().pool(),
-        account,
-        None,
-        &name,
-        &row.content_type,
-        &row.digest,
-        row.size,
-    )
-    .await
-    {
-        Ok(object) => {
-            if let Err(error) =
-                media::set_projected_object(state.store().pool(), &row.id, object.id).await
-            {
-                tracing::warn!(%error, id = %row.id, "could not record an upload's drive projection");
-            }
-            Some(object.id)
-        }
-        Err(error) => {
-            tracing::warn!(%error, id = %row.id, "could not file an upload in the drive");
-            None
-        }
-    }
-}
-
-/// Copies the pipeline's verdict onto the drive row, so a listing does not show a file
-/// that will be "pending" forever.
-async fn mirror_drive_state(
-    pool: &PgPool,
-    account: &str,
-    object_id: Option<Uuid>,
-    outcome: &UploadOutcome,
-) {
-    let Some(object_id) = object_id else {
-        return;
-    };
-    let state = match outcome {
-        UploadOutcome::Ready => ProcessingState::Ready,
-        UploadOutcome::Failed(_) => ProcessingState::Failed,
-    };
-    if let Err(error) = drive::set_state(pool, account, object_id, state).await {
-        tracing::warn!(%error, %object_id, "could not mirror a media state onto the drive");
-    }
 }
 
 /// What a media route answers for a row.
@@ -679,53 +555,10 @@ impl AcceptedMedia {
     }
 }
 
-/// Attaches bytes the drive already holds, without reading or writing a single byte.
-///
-/// TODO(3c): a drive object has no rendered variants, so the returned `url` and
-/// `preview_url` point at `/media/{id}/compressed` and `/media/{id}/preview`, which the
-/// media service answers with 404 until the attach path renders them. Naming the gap is
-/// better than pretending: generating variants here would copy the file this route exists
-/// to avoid copying.
-async fn attach_stored(
-    state: &AppState,
-    auth: &Auth,
-    object_id: &str,
-    description: &str,
-    deferred: bool,
-) -> ApiResult<Response> {
-    let Ok(object_id) = Uuid::parse_str(object_id.trim()) else {
-        return Err(ApiError::unprocessable("stored_object_id is not an id"));
-    };
-    if description.chars().count() > MAX_DESCRIPTION {
-        return Err(ApiError::unprocessable("The description is too long"));
-    }
-    let account = &auth.0.account.id;
-    let pool = state.store().pool();
-    let Some(object) = drive::object(pool, account, object_id).await? else {
-        return Err(ApiError::not_found("Record not found"));
-    };
-    if !is_attachable_media_type(&object.mime_type) {
-        return Err(ApiError::unprocessable("Unsupported media type"));
-    }
-    let Some(attachment_id) =
-        drive::attach_object(pool, account, object_id, None, description, None, None).await?
-    else {
-        return Err(ApiError::not_found("Record not found"));
-    };
-    let Some(row) = media::by_id(pool, &attachment_id).await? else {
-        return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not read the attachment back",
-        ));
-    };
-    Ok(media_response(&row, state.instance(), deferred))
-}
-
 /// What the render step concluded, before anything publishes it.
 ///
-/// The verdict is returned rather than written so the caller can project it onto the
-/// drive row first: [`publish_outcome`] is then the only writer of the terminal media
-/// state, which is what makes the projection causal.
+/// [`publish_outcome`] is the only writer of the terminal media state, so a poller sees
+/// the same verdict the pipeline reached.
 #[derive(Debug)]
 enum UploadOutcome {
     Ready,
@@ -1055,18 +888,17 @@ async fn library(
     let account = &auth.0.account.id;
     let limit = PageSize::clamp(query.limit, PAGE_MAX);
     let rows = media::library(state.store().pool(), account, limit.as_i64()).await?;
-    let style_ids = style_media_ids(state.store().pool(), account).await?;
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let references = media::references_for(state.store().pool(), &ids).await?;
     let media = rows
         .into_iter()
         .map(|row| {
-            let (usage, usage_id) = if let Some(status_id) = &row.status_id {
-                ("status", Some(status_id.clone()))
-            } else if let Some(object_id) = row.stored_object_id {
-                ("drive", Some(object_id.to_string()))
-            } else if style_ids.contains(&row.id) {
-                ("style", None)
-            } else {
-                ("none", None)
+            let (usage, usage_id) = match references.get(&row.id) {
+                Some(refs) if refs.status_id.is_some() => ("status", refs.status_id.clone()),
+                Some(refs) if refs.published_style || refs.private_style => ("style", None),
+                Some(refs) if refs.library_id.is_some() => ("library", refs.library_id.clone()),
+                Some(refs) if refs.scheduled_id.is_some() => ("status", refs.scheduled_id.clone()),
+                _ => ("none", None),
             };
             LibraryItem {
                 url: state
@@ -1093,38 +925,13 @@ async fn library(
     }))
 }
 
-/// Every media id the account's published style names, across all three banners.
-///
-/// A hidden banner still counts: it is stored and can be shown again, so deleting its
-/// picture would leave the document pointing at nothing.
-async fn style_media_ids(pool: &PgPool, account: &str) -> ApiResult<HashSet<String>> {
-    let Some(style) = nodus_server_store::style_public::load(pool, account).await? else {
-        return Ok(HashSet::new());
-    };
-    let mut ids = HashSet::new();
-    for region in [&style.top, &style.left, &style.right] {
-        for slot in &region.slots {
-            if let Some(media_id) = &slot.media_id {
-                ids.insert(media_id.clone());
-            }
-        }
-    }
-    Ok(ids)
-}
-
-/// Whether a profile slot names this attachment, stored as `<media id>/<layer>`.
-fn is_profile_ref(reference: Option<&str>, media_id: &str) -> bool {
-    reference
-        .and_then(|reference| reference.split('/').next())
-        .is_some_and(|head| head == media_id)
-}
-
 /// `DELETE /api/v1/media/library/{id}` — removes an upload nothing uses.
 ///
-/// A picture a status, a drive attachment or a published style still names is refused with
-/// what names it; deleting it would leave that visible thing broken. The refusal is a
-/// `422`, not a `404`: the row exists and the caller can see it in the library. An id from
-/// another account is not in this account's library, so it is a `404`.
+/// A picture a live status, profile, published style, library cover or scheduled post
+/// still names is refused with what names it; deleting it would leave that visible thing
+/// broken. The refusal is a `422`, not a `404`: the row exists and the caller can see it in
+/// the library. An id from another account is not in this account's library, so it is a
+/// `404`.
 async fn delete_library(
     State(state): State<AppState>,
     auth: Auth,
@@ -1139,56 +946,64 @@ async fn delete_library(
     if row.account_id != *account || row.remote {
         return Err(ApiError::not_found("Record not found"));
     }
-    if let Some(status_id) = &row.status_id {
+    let refs = media::references(pool, &row.id).await?.unwrap_or_default();
+    if let Some(status_id) = refs.status_id {
         return Err(ApiError::unprocessable(format!(
             "This picture is used by status {status_id}"
         )));
     }
-    if let Some(object_id) = row.stored_object_id {
-        return Err(ApiError::unprocessable(format!(
-            "This picture is used by drive file {object_id}"
-        )));
-    }
-    if style_media_ids(pool, account).await?.contains(&row.id) {
+    if refs.published_style {
         return Err(ApiError::unprocessable(
             "This picture is used by your published style",
         ));
     }
-    // A profile picture is the fourth kind of user: it has no status, but the account
-    // names it as `<media id>/<layer>` and deleting it would remove the face the profile
-    // still points at. It is not one of the library's four `usage` values because a
-    // profile is not a thing with its own id; it is only a refusal here.
-    if is_profile_ref(auth.0.account.avatar_ref.as_deref(), &row.id) {
+    if refs.private_style {
+        return Err(ApiError::unprocessable(
+            "This picture is used by your profile style",
+        ));
+    }
+    if let Some(scheduled_id) = refs.scheduled_id {
+        return Err(ApiError::unprocessable(format!(
+            "This picture is used by scheduled post {scheduled_id}"
+        )));
+    }
+    if let Some(library_id) = refs.library_id {
+        return Err(ApiError::unprocessable(format!(
+            "This picture is used as the cover of library {library_id}"
+        )));
+    }
+    // A profile picture has no status, but the account names it as `<media id>/<layer>`
+    // and deleting it would remove the face the profile still points at. It is not one of
+    // the library's `usage` values because a profile is not a thing with its own id; it is
+    // only a refusal here.
+    if refs.avatar {
         return Err(ApiError::unprocessable(
             "This picture is used by your avatar",
         ));
     }
-    if is_profile_ref(auth.0.account.header_ref.as_deref(), &row.id) {
+    if refs.header {
         return Err(ApiError::unprocessable(
             "This picture is used by your header",
         ));
     }
-    let projection = media::projected_object(pool, &row.id).await?;
-    if let Some(object_id) = projection {
-        if media::attachment_using_object(pool, object_id)
-            .await?
-            .is_some()
-        {
-            return Err(ApiError::unprocessable(format!(
-                "This picture is used by drive file {object_id}"
-            )));
-        }
-    }
     if !media::delete(pool, &row.id).await? {
         return Err(ApiError::not_found("Record not found"));
     }
-    if let Some(object_id) = projection {
-        if let Err(error) = drive::delete_object(pool, account, object_id).await {
-            tracing::warn!(%error, %object_id, "could not delete an upload's drive projection");
-        }
-    }
-    crate::drive::release_digest(&state, account, &row.digest).await?;
+    release_digest(&state, &row.digest).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the bytes behind a digest nobody references any more.
+///
+/// The unlink is the cluster-aware one, so every media node loses its copy. A digest still
+/// named by another attachment (a duplicate upload, or one whose original was not pruned)
+/// stays on disk.
+async fn release_digest(state: &AppState, digest: &str) -> ApiResult<()> {
+    if media::original_digest_referenced(state.store().pool(), digest).await? {
+        return Ok(());
+    }
+    delete_original(digest).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1248,7 +1063,6 @@ mod tests {
                 id: media_id.clone(),
                 account_id: account.id.clone(),
                 status_id: None,
-                stored_object_id: None,
                 digest: source_digest.clone(),
                 content_type: "video/mp4".to_owned(),
                 size: i64::try_from(bytes.len()).unwrap(),

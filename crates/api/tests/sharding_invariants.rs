@@ -49,7 +49,8 @@ struct Table {
 
 /// What the migrations ship, bucketed as `docs/18-sharding.md` §2.1-§2.3 buckets it.
 ///
-/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 87: migrations `0062` to
+/// The note's roster is 72 tables (28 / 26 / 18). The parse finds 85: the roster's two
+/// drive tables were dropped by `0076_drop_cloud_drive.sql`, and migrations `0062` to
 /// `0072` landed after §2 was written and add fifteen tables, each marked `QUESTION` below.
 /// This is the discrepancy the test reports rather than hides — see the counts assertion in
 /// `every_shipped_table_has_a_bucket`.
@@ -62,8 +63,6 @@ const TABLES: &[Table] = &[
     Table { name: "account_preference", bucket: Bucket::ShardAffine, why: "One row per account, read on every request." },
     Table { name: "account_style_public", bucket: Bucket::ShardAffine, why: "Owner's page layout; served only to that account's token." },
     Table { name: "auth_session", bucket: Bucket::ShardAffine, why: "Browser session for one account." },
-    Table { name: "drive_folder", bucket: Bucket::ShardAffine, why: "Owner's namespace; `PRIMARY KEY (account_id, id)`." },
-    Table { name: "drive_object", bucket: Bucket::ShardAffine, why: "Same; `0051` states the design intent in its header." },
     Table { name: "featured_tag", bucket: Bucket::ShardAffine, why: "Owner's pinned tags." },
     Table { name: "federation_delivery", bucket: Bucket::ShardAffine, why: "One local actor's outbound work queue. Caveat §3.4." },
     Table { name: "filter", bucket: Bucket::ShardAffine, why: "Owner's filters." },
@@ -423,6 +422,18 @@ fn shipped_tables() -> Vec<(String, String)> {
                 tables.push((entry.table, format!("{}:{}", migration.file, entry.line)));
             }
         }
+        for raw in migration.source.lines() {
+            let sql = raw.split("--").next().unwrap_or("").trim();
+            let Some(rest) = sql.strip_prefix("DROP TABLE ") else {
+                continue;
+            };
+            let rest = rest.strip_prefix("IF EXISTS ").unwrap_or(rest);
+            let dropped = rest
+                .split(|character: char| character.is_whitespace() || character == ';')
+                .next()
+                .unwrap_or("");
+            tables.retain(|(table, _)| table != dropped);
+        }
     }
     tables
 }
@@ -680,9 +691,10 @@ fn every_shipped_table_has_a_bucket() {
             count(Bucket::GlobalReplicated),
             count(Bucket::CrossShardByDesign),
         ),
-        (87, 38, 30, 19),
+        (85, 36, 30, 19),
         "the doc's roster is 72 (28 affine / 26 global / 18 cross-shard); the parse finds \
-         87, and the extra fifteen must be the QUESTION rows above"
+         85 after dropping the two drive tables, and the extra fifteen must be the QUESTION \
+         rows above"
     );
 }
 
@@ -707,9 +719,14 @@ fn every_cross_bucket_foreign_key_is_named() {
         found.len()
     );
 
+    let shipped = shipped_tables();
+    let active: BTreeSet<&str> = shipped.iter().map(|(name, _)| name.as_str()).collect();
     let crossing: Vec<&FoundEdge> = found
         .iter()
         .filter(|edge| {
+            if !active.contains(edge.child.as_str()) || !active.contains(edge.parent.as_str()) {
+                return false;
+            }
             let child = bucket_of(&edge.child).unwrap_or_else(|| {
                 panic!(
                     "{}:{} references from `{}`, which has no bucket; fix \

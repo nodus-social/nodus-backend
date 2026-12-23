@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use nodus_activitypub_client::{ActivityPub, HttpSigner};
 use nodus_server_runtime::Vapid;
 use nodus_server_store::invalidate::InvalidationSink;
-use nodus_server_store::writer::{DbWriter, DbWriterHandle, WriterConfig};
 use nodus_server_store::Store;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
 
@@ -72,9 +71,6 @@ struct Inner {
     /// `NODUS_REQUIRE_EMAIL_CONFIRMATION`, read once at startup. On means a local
     /// account whose address is not confirmed may not post or follow.
     require_email_confirmation: bool,
-    /// `NODUS_DRIVE_SHARE_SECRET`, read once at startup. Off means the drive's share
-    /// route refuses, so `drive_share` is withheld from the handshake.
-    drive_share: bool,
     /// Process-local, keyed by the `range` the console asked for.
     stats_cache: Mutex<HashMap<&'static str, (Instant, StatsDto)>>,
     /// Signing actor URL → (resolved at, PEM). Only successful lookups are inserted.
@@ -86,13 +82,11 @@ struct Inner {
     key_refresh_failures: Mutex<HashMap<String, Instant>>,
     /// Days between a deletion request and the erasure of the tombstone's fields.
     account_delete_grace_days: i64,
-    /// The single writer every drive mutation goes through.
-    writer: DbWriterHandle,
     /// The home timelines' fan-out cache, when `NODUS_VALKEY_URL` named one. `None` is the
     /// deployment this instance has always run: every read is SQL.
     home: Option<Arc<HomeShards>>,
-    /// The sink committed home removals are published to. Kept here as well as in the
-    /// writer, because the delete path publishes long after the writer's commit.
+    /// The sink home-timeline removals are published to, so another replica drops the
+    /// same entries.
     sink: Option<DebugSink>,
     /// The VAPID identity push is signed with. `None` means the subscription verbs answer
     /// `501`: this process has nothing it could ever deliver.
@@ -195,10 +189,11 @@ impl AppState {
         Self::with_federation_and_sink(store, instance, federation, None)
     }
 
-    /// The same, with the writer's post-commit invalidations going to `sink`.
+    /// The same, with home-timeline removals publishing their invalidations to `sink`.
     ///
     /// The sink is built by the binary (which is what reads the environment); tests and
-    /// every other caller keep the default, where a commit invalidates nothing.
+    /// every other caller keep the default, where a removal invalidates nothing outside
+    /// this process.
     #[must_use]
     pub fn with_federation_and_sink(
         store: Store,
@@ -206,15 +201,6 @@ impl AppState {
         federation: Option<FederationKey>,
         sink: Option<Arc<dyn InvalidationSink>>,
     ) -> Self {
-        // One writer per state, started before the store is moved into it. It runs on a
-        // thread of its own, so `new` stays callable outside a runtime.
-        let writer = DbWriter::start_detached(
-            store.write_pool(),
-            WriterConfig {
-                sink: sink.clone(),
-                ..WriterConfig::default()
-            },
-        );
         Self {
             inner: Arc::new(Inner {
                 store,
@@ -222,13 +208,11 @@ impl AppState {
                 federation: federation.map(Arc::new),
                 authorized_fetch: false,
                 require_email_confirmation: false,
-                drive_share: false,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: DEFAULT_ACCOUNT_DELETE_GRACE_DAYS,
-                writer,
                 home: None,
                 sink: sink.map(DebugSink),
                 vapid: None,
@@ -249,13 +233,11 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
-                drive_share: self.inner.drive_share,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
-                writer: self.inner.writer.clone(),
                 home,
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
@@ -276,41 +258,11 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: enabled,
                 require_email_confirmation: self.inner.require_email_confirmation,
-                drive_share: self.inner.drive_share,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
-                writer: self.inner.writer.clone(),
-                home: self.inner.home.clone(),
-                sink: self.inner.sink.clone(),
-                vapid: self.inner.vapid.clone(),
-            }),
-        }
-    }
-
-    /// The same state with drive share links on or off.
-    ///
-    /// `NODUS_DRIVE_SHARE_SECRET` is read once, in the binary, for the same reason as the
-    /// secure-mode switch: a capability that changed between two requests would let the
-    /// handshake advertise a route that the next request refuses.
-    #[must_use]
-    pub fn with_drive_share(self, enabled: bool) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                store: self.inner.store.clone(),
-                instance: self.inner.instance.clone(),
-                federation: self.inner.federation.clone(),
-                authorized_fetch: self.inner.authorized_fetch,
-                require_email_confirmation: self.inner.require_email_confirmation,
-                drive_share: enabled,
-                stats_cache: Mutex::new(HashMap::new()),
-                actor_keys: Mutex::new(HashMap::new()),
-                key_fetches: Mutex::new(HashMap::new()),
-                key_refresh_failures: Mutex::new(HashMap::new()),
-                account_delete_grace_days: self.inner.account_delete_grace_days,
-                writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
@@ -331,13 +283,11 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: enabled,
-                drive_share: self.inner.drive_share,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
-                writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
@@ -355,13 +305,11 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
-                drive_share: self.inner.drive_share,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: days.max(0),
-                writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
@@ -374,12 +322,6 @@ impl AppState {
     #[must_use]
     pub fn require_email_confirmation(&self) -> bool {
         self.inner.require_email_confirmation
-    }
-
-    /// Whether drive share links are configured (`NODUS_DRIVE_SHARE_SECRET` is set).
-    #[must_use]
-    pub fn drive_share(&self) -> bool {
-        self.inner.drive_share
     }
 
     /// Days between a deletion request and the purge of the tombstone's fields.
@@ -399,13 +341,11 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
-                drive_share: self.inner.drive_share,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
                 key_refresh_failures: Mutex::new(HashMap::new()),
                 account_delete_grace_days: self.inner.account_delete_grace_days,
-                writer: self.inner.writer.clone(),
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid,
@@ -434,12 +374,6 @@ impl AppState {
     #[must_use]
     pub fn invalidation_sink(&self) -> Option<&Arc<dyn InvalidationSink>> {
         self.inner.sink.as_ref().map(|sink| &sink.0)
-    }
-
-    /// The single writer: drive mutations are posted here, never run on this pool.
-    #[must_use]
-    pub fn writer(&self) -> &DbWriterHandle {
-        &self.inner.writer
     }
 
     #[must_use]

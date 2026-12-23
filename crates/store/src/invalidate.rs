@@ -1,10 +1,10 @@
-//! Invalidation: what a committed drive write tells the caches that may have copied it.
+//! Invalidation: what a committed timeline removal tells the other replicas' caches.
 //!
-//! The writer's only obligation is to say *what* changed, once, after the commit — and to
-//! say it without waiting. [`InvalidationSink`] is therefore synchronous and
+//! The caller's only obligation is to say *what* changed, once, after the removal commits
+//! — and to say it without waiting. [`InvalidationSink`] is therefore synchronous and
 //! fire-and-forget: an implementation hands the keys to a task of its own and returns.
-//! A slow, wedged or dead cache can then never make a write wait, which is the whole
-//! point; the price is that an invalidation may be dropped rather than block a commit.
+//! A slow, wedged or dead cache can then never make a request wait, which is the whole
+//! point; the price is that an invalidation may be dropped rather than block the response.
 //!
 //! Two sinks ship here:
 //!
@@ -17,13 +17,10 @@
 //! The wire shape is documented by [`ValkeyInvalidator::payload`]:
 //!
 //! ```json
-//! {"channel":"nodus:invalidate","keys":[{"account_id":"…","kind":"folder","id":"…"}]}
+//! {"channel":"nodus:invalidate","keys":[{"account_id":"…","kind":"home","id":"…"}]}
 //! ```
 //!
-//! `kind` is one of `folder`, `object`, `parent_folder`, `attachment`, `account`, `home`.
-//! A `parent_folder` key names the folder whose *child listing* changed; its `id` is the
-//! parent's id, or the empty string when the listing that changed is the drive's root. A
-//! `home` key names a status that must leave the timelines of the account that holds it
+//! A `home` key names a status that must leave the timelines of the account that holds it
 //! (its `account_id` is the timeline's owner, not the status author).
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,12 +37,12 @@ pub struct InvalidationKey {
     pub account_id: String,
     /// What kind of row changed.
     pub kind: InvalidationKind,
-    /// The row's id. Empty for a root-level `ParentFolder` key.
+    /// The row's id.
     pub id: String,
 }
 
 impl InvalidationKey {
-    /// A key for one row.
+    /// A key for one timeline removal.
     #[must_use]
     pub fn new(account: &str, kind: InvalidationKind, id: impl Into<String>) -> Self {
         Self {
@@ -54,32 +51,12 @@ impl InvalidationKey {
             id: id.into(),
         }
     }
-
-    /// The key for a folder's child listing: the parent's id, or `""` for the root.
-    #[must_use]
-    pub fn parent_folder(account: &str, parent: Option<uuid::Uuid>) -> Self {
-        Self::new(
-            account,
-            InvalidationKind::ParentFolder,
-            parent.map(|id| id.to_string()).unwrap_or_default(),
-        )
-    }
 }
 
 /// The kinds a cache may hold separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InvalidationKind {
-    /// A `drive_folder` row (name, parent, subtree).
-    Folder,
-    /// A `drive_object` row (name, folder, visibility, state, bytes).
-    Object,
-    /// The child listing of a folder.
-    ParentFolder,
-    /// A `media_attachment` minted from a drive object.
-    Attachment,
-    /// Account-wide numbers, such as the used-bytes total.
-    Account,
     /// A status leaving one account's home timeline (deleted, hidden, or no longer
     /// visible). The key's `account_id` is the timeline's owner.
     Home,
@@ -90,26 +67,19 @@ impl InvalidationKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Folder => "folder",
-            Self::Object => "object",
-            Self::ParentFolder => "parent_folder",
-            Self::Attachment => "attachment",
-            Self::Account => "account",
             Self::Home => "home",
         }
     }
 }
 
-/// What the writer tells its caches after a commit.
+/// What the API tells its caches after a timeline removal commits.
 ///
-/// Deliberately synchronous: the actor calls this on its own task and moves on. An
+/// Deliberately synchronous: the caller invokes this after the removal and moves on. An
 /// implementation that needs to do I/O must hand the keys to a queue or a task and
-/// return — blocking here blocks every write in the process. [`DbWriter`] also guards the
-/// call with `catch_unwind`, so a panicking sink cannot take the writer down.
-///
-/// [`DbWriter`]: crate::writer::DbWriter
+/// return — blocking here blocks the response. The callers guard it with `catch_unwind`,
+/// so a panicking sink cannot take the process down.
 pub trait InvalidationSink: Send + Sync {
-    /// Marks `keys` stale. Called once per committed batch, never for a rolled-back one.
+    /// Marks `keys` stale.
     fn invalidate(&self, keys: &[InvalidationKey]);
 }
 
@@ -119,7 +89,7 @@ pub const DEFAULT_CHANNEL: &str = "nodus:invalidate";
 /// How many flushes may wait for the Valkey worker before new ones are dropped.
 const VALKEY_QUEUE: usize = 256;
 
-/// Fans committed keys out inside this process, without ever blocking the writer.
+/// Fans committed keys out inside this process, without ever blocking the caller.
 ///
 /// `tokio::sync::broadcast` has a fixed ring per channel (1024 by default here) and its
 /// `send` is synchronous and never waits: a subscriber that falls behind loses the
@@ -189,8 +159,8 @@ impl InvalidationSink for BroadcastInvalidator {
 
 /// Publishes committed keys to a Valkey/Redis channel, from a task of its own.
 ///
-/// The writer only ever hands the payload to a bounded queue (`try_send`); a full queue
-/// drops the batch with a warning rather than delaying a commit. The worker owns the
+/// The caller only ever hands the payload to a bounded queue (`try_send`); a full queue
+/// drops the batch with a warning rather than delaying the response. The worker owns the
 /// connection, reconnects with a 1 s → 30 s backoff, and holds at most one pending batch
 /// while it is disconnected — so a Valkey that never answers costs one warning and no
 /// memory growth.
@@ -261,7 +231,7 @@ impl InvalidationSink for ValkeyInvalidator {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // A full queue means Valkey is slow or gone. Blocking here would make the
-                // writer wait on the cache; dropping a batch is the cheaper failure.
+                // caller wait on the cache; dropping a batch is the cheaper failure.
                 tracing::warn!(
                     channel = %self.channel,
                     "invalidation queue full, dropped a batch"

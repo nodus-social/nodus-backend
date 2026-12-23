@@ -1,7 +1,7 @@
 //! What the invalidation publisher does when Valkey is gone.
 //!
-//! The writer calls [`InvalidationSink::invalidate`] synchronously after a commit, so the
-//! sink must never wait on a socket. The contract proved here is the failure mode: a full
+//! The API calls [`InvalidationSink::invalidate`] synchronously after a removal commits, so
+//! the sink must never wait on a socket. The contract proved here is the failure mode: a full
 //! bounded queue drops a batch with a warning and returns, the worker warns once per
 //! outage, and the next batch after the broker returns is published. The broker is a
 //! ~100-line RESP server in this file, so the case runs with no Valkey installed.
@@ -19,7 +19,7 @@ use nodus_server_store::invalidate::{
     InvalidationKey, InvalidationKind, InvalidationSink, ValkeyInvalidator, DEFAULT_CHANNEL,
 };
 
-/// `VALKEY_QUEUE` in `crates/store/src/invalidate.rs:123`. The store crate cannot import
+/// `VALKEY_QUEUE` in `crates/store/src/invalidate.rs:90`. The store crate cannot import
 /// its own private constant from an integration test, so the number is repeated: if the
 /// two drift, the overflow case stops overflowing and the warning assertion notices.
 const QUEUE: usize = 256;

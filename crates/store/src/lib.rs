@@ -21,7 +21,7 @@ pub mod collections;
 pub mod conversations;
 pub mod delivery;
 pub mod discovery;
-pub mod drive;
+pub mod error;
 pub mod escalation;
 pub mod events;
 pub mod external_ids;
@@ -38,6 +38,7 @@ pub mod live;
 pub mod markers;
 pub mod media;
 pub mod media_nodes;
+pub mod media_refs;
 pub mod miauth;
 pub mod moderation;
 pub mod moderation_rules;
@@ -58,7 +59,8 @@ pub mod stats;
 pub mod statuses;
 pub mod style_public;
 pub mod tags;
-pub mod writer;
+
+pub use error::StoreError;
 
 pub use hydrate::{Batch, BatchOutcome, ExternalIds, MentionRow, RowMap, StatusDecorations};
 
@@ -96,11 +98,11 @@ impl Store {
     ///
     /// - `crates/api/src` — every module whose reads are still per-row: `activitypub`,
     ///   `misskey`/`misskey_page`, `statuses`, `admin/*`, `filters`, `notifications`,
-    ///   `outbox`, `drive`, `media`, `lists`, `highlights`, `nodus`, `streaming`,
+    ///   `outbox`, `media`, `lists`, `highlights`, `nodus`, `streaming`,
     ///   `client_metadata`. Each is the next module to take the three-stage move that
     ///   `accounts` took (raw function private, curated `Store` op, page read batched).
-    /// - `crates/media/src/serve.rs` and `crates/prune/src/run.rs` — drive pooled reads
-    ///   for media refs and retention sweeps, not page reads.
+    /// - `crates/media/src/serve.rs` and `crates/prune/src/run.rs` — pooled reads for
+    ///   media refs and retention sweeps, not page reads.
     /// - the integration tests in `crates/api/tests` and the `migrated_state` helper in
     ///   `crates/api/tests/support/mod.rs` — they check what the server wrote, and a test
     ///   asserting query counts has to reach the same pool the server used.
@@ -115,24 +117,12 @@ impl Store {
     /// Wraps a pool this process already owns.
     ///
     /// This exists for the store's own integration tests, which are separate crates and
-    /// drive the raw, schema-scoped pool `sqlx::test` hands them. It is not an API entry
+    /// receive the raw, schema-scoped pool `sqlx::test` hands them. It is not an API entry
     /// point: no handler may derive a `Store` from anything but [`Store::connect`].
     #[doc(hidden)]
     #[must_use]
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
-    }
-
-    /// The writer's own pool: one connection, built from this pool's connect options.
-    ///
-    /// `max_connections(1)` is not a tuning knob — it is the single writer. Copying the
-    /// connect options keeps whatever this pool was opened with, including the
-    /// `search_path` a test harness scopes a schema to.
-    #[must_use]
-    pub fn write_pool(&self) -> PgPool {
-        PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy_with((*self.pool.connect_options()).clone())
     }
 
     /// A pool that connects on first use.

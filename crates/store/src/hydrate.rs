@@ -25,10 +25,10 @@ pub use profile_pictures::{PictureSize, ProfilePictures};
 use std::collections::BTreeMap;
 
 use crate::accounts::{AccountRow, ACCOUNT_COLUMNS};
+use crate::error::StoreError;
 use crate::media::MediaRow;
 use crate::social::Relationship;
 use crate::statuses::ReactionCount;
-use crate::writer::StoreError;
 use crate::Store;
 
 /// Results keyed by the id that was asked for; a row that does not exist is absent, never padded (a positional `Vec` either pads with a placeholder or shifts every later row).

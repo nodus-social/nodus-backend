@@ -1,13 +1,13 @@
 # Capabilities: one question, three vocabularies
 
 Before paint a client answers one question: *what does this server actually serve?* Three
-vocabularies answer it — the API's list (`crates/api/src/meta.rs:39`, 71 names), the SDK's typed
+vocabularies answer it — the API's list (`crates/api/src/meta.rs:39`, 73 names), the SDK's typed
 `Feature` set baselined per protocol (`sdk/crates/nodus/src/baseline.rs`), and the shell's doors
 (`web/crates/ui/src/capabilities.rs:56` `admits`). One name means one surface everywhere.
 
-The 71 names are not only routes: thirteen administration pages and eight moderation sections are
+The 73 names are not only routes: thirteen administration pages and eight moderation sections are
 names of their own, while `admin` and `moderation` went on meaning the *area* (§5). An area bit
-says the room exists; a page name says which screens inside it answer. One of the 72 is an ability
+says the room exists; a page name says which screens inside it answer. One of the 73 is an ability
 of the shell with no route behind it (§1, "The shell's own").
 
 ## 1. The publication rule
@@ -32,7 +32,7 @@ names (§3); the allowlist is no silencer — an unnamed group needs a `reason` 
 a named one none (`:1990-2000`). A published name must be claimed by a routed group, owned by the
 sibling feed process, or declared in `SHELL_CAPABILITIES`; a fourth state does not exist
 (`:2043-2059`). Renaming is breaking, adding is safe. `/api/v1/meta` and
-`/api/v1/nodus/capabilities` both answer from `features(share_links)`
+`/api/v1/nodus/capabilities` both answer from `features()`
 (`crates/api/src/meta.rs:184-188`), so the two documents cannot disagree
 (`crates/api/tests/capabilities.rs::the_handshake_and_the_protocol_screen_publish_one_vocabulary`).
 
@@ -62,7 +62,7 @@ path yet, and `status` is mapped but no row is created for it.
 
 ### The shell's own: `two_factor`
 
-One of the 72 names describes an ability of the **shell**, not of this API: `two_factor` — a
+One of the 73 names describes an ability of the **shell**, not of this API: `two_factor` — a
 second proof at sign-in, with the TOTP enrolment, verification and recovery codes that belong
 beside it. It has no JSON endpoint here or upstream: Mastodon keeps it in its HTML settings, and
 so does this instance — the second factor is proved by the shell's own login.
@@ -91,21 +91,21 @@ like one that does not.
 `exports` is not in this group: `GET /api/v1/accounts/{id}/export` is an ordinary API route, and
 the shell's Export tab downloads it.
 
-## 2. The one conditional name: `drive_share`
+## 2. Every name is unconditional
 
-70 names are published unconditionally; `drive_share` is not.
+All 73 names are published unconditionally. The handshake answers `FEATURES` unchanged, so
+`/api/v1/meta` and `/api/v1/nodus/capabilities` are the same vocabulary on every deployment.
 
 ```rust
-// crates/api/src/meta.rs:184-188
-FEATURES.iter().filter(|name| **name != "drive_share" || share_links)
+// crates/api/src/meta.rs
+pub fn features() -> Vec<String> {
+    FEATURES.iter().map(|name| (*name).to_owned()).collect()
+}
 ```
 
-`POST /api/v1/drive/files/{id}/share` signs its link with `NODUS_DRIVE_SHARE_SECRET`
-(`crates/api/src/drive.rs:970-972`) and refuses without one (`:600-605`), so an instance with no
-secret must not advertise a button that can only fail: **withheld, not advertised**. A client sees
-no name, draws no control, and a call made anyway reaches `Error::UnsupportedCapability` (§7). The
-secret is read once and passed as a `bool` (`crates/api/src/state.rs:268-280`), so replicas and
-tests answer alike.
+Media uploads are direct (`POST /api/v1/media` / `POST /api/v2/media`). The retired cloud-drive
+names (`drive`, `drive_share`, `drive_attach`) are no longer published: a client never draws a
+door for a removed surface. `NODUS_DRIVE_SHARE_SECRET` and share links are gone with it.
 
 ### `email`: deliberately unpublished
 
@@ -115,7 +115,7 @@ absent from `FEATURES` on purpose, and a client must not look for it.
 
 The blocker is the vocabulary contract, not an omission. `crates/api/tests/capabilities.rs::the_published_vocabulary_is_the_sdk_vocabulary`
 asserts, in both directions, that `meta::FEATURES` is exactly `nodus_protocol::Feature::ALL`,
-and `Feature::COUNT == 72` (`sdk/crates/nodus/src/feature.rs:175`). That enum has no `Email`
+and `Feature::COUNT == 73` (`sdk/crates/nodus/src/feature.rs:175`). That enum has no `Email`
 variant. Adding the name to `FEATURES` without the SDK fails the test; adding it to the SDK is
 a three-repo change (variant, per-protocol baseline answers, count assertions), not a backend
 edit. Publishing a name no client can decode would also announce a door the shell has no
@@ -133,7 +133,7 @@ shadowed* by its router, and the lab's live check proves the sibling answers the
 (`crates/api/tests/capabilities.rs:20-24`). `/api/v1/nodus/events` is **410 Gone**, "replaced by
 `/api/v1/streaming`" (`crates/api/src/nodus.rs:87`).
 
-**The Caddy trap.** Both processes answer `/api/v1/meta` — the API with 71 names, the feed with 3.
+**The Caddy trap.** Both processes answer `/api/v1/meta` — the API with 73 names, the feed with 3.
 Put that path in the feed's matcher and the origin hands every same-origin client (shell, SSR
 host, e2e) three names, so the instance looks like it does nothing. Hence
 `integration/Caddyfile:49-55`, where the omission is deliberate:
@@ -163,10 +163,10 @@ Probed 2026-11-22 against Mastodon `v4.6.3` and Misskey `2026.11.0`; row-by-row 
 
 | served | Mastodon 4.6.3 | Misskey 2026.11.0 |
 | --- | --- | --- |
-| served on | 33 of 62 | 28 of 62 |
+| served on | 33 of 59 | 25 of 59 |
 | both (22) | `admin`, `moderation`, `remote_blocks`, `polls`, `instance_rules`, `remote_accounts`, `favourites`, `lists`, `notifications`, `announcements`, `search`, `directory`, `streaming`, `admin_overview`, `admin_announcements`, `admin_audit`, `admin_rules`, `admin_settings`, `moderation_accounts`, `moderation_federation`, `moderation_registrations`, `moderation_reports` | same |
 | Mastodon only (11) | `bookmarks`, `conversations`, `filters`, `scheduled_statuses`, `markers`, `preferences`, `tags`, `admin_domains`, `admin_email`, `admin_replies`, `moderation_appeals` | — |
-| Misskey only (6) | — | `report_forwarding`, `account_deletion`, `drive`, `drive_share`, `drive_attach`, `admin_federation` |
+| Misskey only (3) | — | `report_forwarding`, `account_deletion`, `admin_federation` |
 | neither (23) | 23 names | 23 names |
 
 | Feature | Verdict | Why |
@@ -323,7 +323,8 @@ called for each area in `extra_doors` (`web/crates/web-client/src/app.rs:467-488
 
 No part may draw a door alone, and each was earned: `extensions` because Mastodon's baseline
 serves `admin` — its route does exist — while *Nodus*'s admin screens are a different surface;
-`served` because Misskey serves the drive but a Mastodon session must not see Nodus's rooms;
+`served` because Misskey serves administration rooms that a Mastodon session must not see as
+Nodus's admin screens;
 `eligible` because an administrator elsewhere is nobody here.
 
 Once inside an area, the pages are gated by their own rows, not by the area bit: a page whose name
@@ -338,12 +339,12 @@ a page without the island — static deploy, client route, failed render — fal
 `/api/v1/meta` once (`:1-20`). `None` means "no answer yet" and `admits` draws on it: a missing
 answer is not a refusal (`web/crates/ui/src/capabilities.rs:40-56`).
 
-Twenty-six published names have **no** `Surface`, on purpose: no page, panel or rail door is keyed
+Twenty-four published names have **no** `Surface`, on purpose: no page, panel or rail door is keyed
 on them, so a variant would gate a row nothing queries. They are `events`, `sync_token`,
 `scanners`, `topology`, `protocol`, `remote_blocks`, `polls`, `batch`, `appeals`, `instance_rules`,
 `media_quarantine`, `block_lists`, `moderation_stats`, `remote_accounts`, `warnings`, `escalation`,
 `federation_delivery`, `domain_pauses`, `settings_transfer`, `report_forwarding`,
-`account_deletion`, `drive_share`, `drive_attach`, `preferences`, `streaming`, `tags` (`Surface`
+`account_deletion`, `preferences`, `streaming`, `tags` (`Surface`
 holds 36 rows: 15 areas and 21 pages, `web/crates/ui/src/capabilities/surface.rs:208`).
 
 ## 9. Staff is readable without an admin scope

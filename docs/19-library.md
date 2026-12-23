@@ -506,7 +506,7 @@ saved row.
 `LibraryPatchForm` (`PATCH`) accepts any subset of `name`, `summary`, `visibility`,
 `format`, `cover_media_id`. `null` for `cover_media_id` clears the cover; an absent field
 is unchanged. That is the triple state `Option<Option<T>>` and serde alone collapses it,
-so copy `present_option` from `crates/api/src/drive.rs:144-180` (the same problem for a
+so copy `present_option` from `crates/api/src/libraries.rs` (the same problem for a
 folder's parent). `slug` is not accepted.
 
 `status_ids` for `POST` and `PUT`:
@@ -705,7 +705,7 @@ requires `meta::FEATURES` to equal `Feature::ALL` in both directions. The propos
 Registration is the full nine-step list in `docs/16-capabilities.md`, not just an array
 append. The backend steps:
 
-1. `crates/api/src/meta.rs:39`: `FEATURES` becomes `[&str; 76]`; append `"libraries"` and
+1. `crates/api/src/meta.rs:36`: `FEATURES` becomes `[&str; 73]`; append `"libraries"` and
    `"library_progress"` with comments naming `GET /api/v1/libraries` and
    `GET /api/v1/libraries/{id}/progress`. Append, never sort: clients compare the array.
 2. `crates/api/tests/capabilities.rs:58`: a `CAPABILITIES` row per name with its probe
@@ -720,7 +720,7 @@ append. The backend steps:
    `/api/v1/libraries`, which is what the both-directions test requires.
 4. `ROUTE_SOURCES`: add `crates/api/src/libraries.rs`.
 5. The SDK change is a prerequisite, not optional: `Feature::Libraries` and
-   `Feature::LibraryProgress`, `COUNT = 76`, `ALL` in the same order as `FEATURES`,
+   `Feature::LibraryProgress`, `COUNT = 73`, `ALL` in the same order as `FEATURES`,
    `feature/wire.rs` strings, `baseline/decision.rs` rows `[false, false, false]`
    (Mastodon and Misskey have no equivalent; Nodus reads its published list, not the
    baseline), and the probe rows pinned in

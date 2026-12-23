@@ -92,6 +92,19 @@ pub struct LibraryForm {
     pub cover_media_id: Option<String>,
 }
 
+/// Marks a field as present even when its value is `null`.
+///
+/// `Option<Option<T>>` alone cannot tell a missing field from an explicit `null`, and
+/// clearing a cover is different from leaving it alone; this wraps the inner value as
+/// present as soon as the field appears in the body.
+fn present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LibraryPatchForm {
     #[serde(default)]
@@ -102,7 +115,7 @@ pub struct LibraryPatchForm {
     pub visibility: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
-    #[serde(default, deserialize_with = "crate::drive::present_option")]
+    #[serde(default, deserialize_with = "present_option")]
     pub cover_media_id: Option<Option<String>>,
     /// Accepted so a client can send back the object it was given; a different slug is a
     /// `422`, because the slug is the library's public identity.

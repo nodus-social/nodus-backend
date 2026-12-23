@@ -82,11 +82,11 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
-/// A write that went to the single-writer actor failed: same answer as any other
-/// database failure, with the flattened SQLSTATE kept in the log.
-impl From<nodus_server_store::writer::StoreError> for ApiError {
-    fn from(error: nodus_server_store::writer::StoreError) -> Self {
-        tracing::error!(error = %error, "database write error");
+/// A batched store read failed: same answer as any other database failure, with the
+/// flattened SQLSTATE kept in the log.
+impl From<nodus_server_store::StoreError> for ApiError {
+    fn from(error: nodus_server_store::StoreError) -> Self {
+        tracing::error!(error = %error, "database batch error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Something went wrong on our side",

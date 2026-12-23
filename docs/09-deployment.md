@@ -133,47 +133,16 @@ A CDN may retain the short layer longer than the origin; the origin's `prune`
 pass only deletes expired `compressed` rows and never touches a status's
 preview layer. Purging a status or account purges all three keys.
 
+Uploads are direct: an attachment is referenced by a live status, an account's avatar or
+header, a published profile style, the owner's private client style, a library cover, or a
+scheduled post. The hourly prune worker removes local uploads older than 24 hours that no
+holder names (including attachments of soft-deleted statuses) and then unlinks the variant
+and original digests that no remaining row references.
+
 A single media service would be a throughput bottleneck and a single point of
 failure for every image on the instance. Co-locating media workers with the
 monolith is fine at small scale; scaling them out is just more replicas. A GPU
 transcode pool is a separate worker class if it is ever needed.
-
-### Drive share links
-
-`POST /api/v1/drive/files/{id}/share` mints a signed `/media/share/{token}` URL
-whose bytes anyone may read until it expires. The capability is signed with
-`NODUS_DRIVE_SHARE_SECRET` (32 random bytes, `openssl rand -hex 32`); without it
-the route answers `503` and `drive_share` is left out of `/api/v1/meta` and
-`/api/v1/nodus/capabilities`, so clients never offer a link that cannot be
-minted.
-
-The route is served by the API, not by the media service: it resolves a digest
-from the token rather than an object id. A split deployment must therefore send
-`/media/share/*` to the API before the `/media/*` catch-all:
-
-```caddyfile
-handle /media/share/* {
-	reverse_proxy 10.0.0.11:3001
-}
-handle /media/* {
-	reverse_proxy 10.0.0.11:3003
-}
-```
-
-Rotating the secret retires every link minted with the old one: a token is a
-signature over the digest, and verification uses only the current value, so
-outstanding `/media/share/{token}` URLs start answering `404` the moment the
-service restarts with the new secret. Deleting the line instead of replacing it
-turns share links off entirely — the route goes back to `503` and `drive_share`
-leaves `/api/v1/meta`. Plan a rotation for a quiet window, or accept that links
-in the wild break.
-
-The secret lives in the deployment's environment file (on this host
-`/etc/nodus-backend.env`, mode `0640 root:nodus`) and nowhere else: it must never
-be committed, copied into `docs/`, baked into an image, or pasted into a command
-line that a shell records. Read it through the service environment, and generate
-a replacement on the host with `openssl rand -hex 32` so the 32 random bytes
-never travel over the wire.
 
 ## Mail
 

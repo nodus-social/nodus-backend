@@ -37,8 +37,8 @@ transaction across them is not.
   statements (69 plain, 3 `IF NOT EXISTS`) were enumerated, and every inline `REFERENCES` was
   checked against the roster. Nothing outside those files adds a constraint.
 - Line numbers are counted from the file as it stands in this tree. Where a statement spans
-  several lines I cite the range; a table row cites its `CREATE TABLE` line. The
-  `0051_cloud_drive.sql` composite foreign keys are cited by constraint name instead of line.
+  several lines I cite the range; a table row cites its `CREATE TABLE` line. The old
+  `0051_cloud_drive.sql` tables were dropped by `0076_drop_cloud_drive.sql`.
 - Anything that depends on runtime behaviour is marked **ASSUMED** with the observation that
   would settle it; the Verification section at the end records which of those were settled
 afterwards.
@@ -52,7 +52,7 @@ afterwards.
 
 **Recommendation: `account.id` — the local account's ULID — as the shard key, with one
 rule: `shard(row) = shard(owner_account_id)`, where the owner is the account that *is* the
-row (its profile, its posts, its drive, its preferences) or the account that *holds* it
+row (its profile, its posts, its media, its preferences) or the account that *holds* it
 (its timeline entries, its notifications, its bookmarks).**
 
 Remote accounts (`account.domain IS NOT NULL`) are not routed by membership; they are
@@ -65,20 +65,18 @@ with no coordination: any shard can compute where a remote actor belongs.
 ### What it buys
 
 1. **Every affine read stays one-shard, unchanged.** Outbox (`statuses.rs::account_page`),
-   profile by id (`profile_rows`), export (`export_page`), drive (`drive.rs`, and
-   `0051_cloud_drive.sql`'s header comment already states this design intent explicitly),
+   profile by id (`profile_rows`), export (`export_page`), media library rows (`media.rs`),
    preferences, filters, lists, markers, notification inbox, scheduled posts, tag follows.
    That is most of the request surface, and it is already written as `WHERE account_id = $1`.
-2. **The single-writer invariant composes.** `writer.rs:1-30` is "one actor, one connection,
-   one transaction per batch — the actor is the lock". One writer per shard is the same
-   design, repeated; no lock protocol has to be invented. A shard key that is *not* the
-   account (say, `status.id`) would break this, because a batch would mix shards.
+2. **Writes stay one account's rows per transaction.** The account key is already the
+   first predicate of every affine write, so sharding repeats the same rule; a shard key
+   that is *not* the account (say, `status.id`) would mix shards in a transaction.
 3. **The home cache is already keyed by it.** `crates/api/src/home.rs` keys its Valkey ZSET
    by account id, and `invalidate.rs:1-24` sends `{"account_id": …, "kind": …}`. Choosing
    the account id as the shard key means the invalidation channel and the shard map are the
    same function — one less thing that can disagree.
 4. **It matches the natural ownership of the data.** `status.account_id`,
-   `media_attachment.account_id`, `drive_object.account_id`, `marker.account_id` already
+   `media_attachment.account_id`, `library.account_id`, `marker.account_id` already
    exist on every affine table. No new column is needed anywhere to route.
 5. **It is granular enough at this scale.** A few hundred thousand monthly actives is a few
    tens of GB of statuses plus media pointers — one shard's worth for years. The key is
@@ -111,7 +109,7 @@ with no coordination: any shard can compute where a remote actor belongs.
 ### Do ids need to encode their shard?
 
 **No, and I would refuse to do it.** Routing is by account, not by id: every read that
-matters already carries `account_id`, either as the predicate (outbox, home, drive) or as
+matters already carries `account_id`, either as the predicate (outbox, home) or as
 the authenticated viewer (public timeline personalisation via `account_domain_block`,
 `account_relation`). Prefixing a ULID with a shard number buys nothing for those.
 
@@ -168,7 +166,7 @@ stated so it can be argued with:
 Any table where this rule gives an uncomfortable answer is marked `UNRESOLVED` or called out
 under §2.4 rather than quietly filed.
 
-### 2.1 SHARD-AFFINE (36)
+### 2.1 SHARD-AFFINE (34)
 
 | table | created | why (≤12 words) |
 |---|---|---|
@@ -178,8 +176,6 @@ under §2.4 rather than quietly filed.
 | `account_preference` | `0059` | One row per account, read on every request. |
 | `account_style_public` | `0060` | Owner's page layout; served only to that account's token. |
 | `auth_session` | `0003:13` | Browser session for one account. |
-| `drive_folder` | `0051` | Owner's namespace; `PRIMARY KEY (account_id, id)`. |
-| `drive_object` | `0051` | Same; `0051` states the design intent in its header. |
 | `featured_tag` | `0024:16` | Owner's pinned tags. |
 | `federation_delivery` | `0028:8` | One local actor's outbound work queue. Caveat §3.4. |
 | `filter` | `0018:21` | Owner's filters. |
@@ -333,9 +329,9 @@ A foreign key needs its parent in the same database. So:
   locally valid).
 - **SOFT** — the FK must be dropped, the id column kept, and the constraint replaced by an
   application invariant plus (optionally) a reconciliation job.
-  `media_attachment.stored_object_id` (`0051`) is the existing precedent: `uuid` with no FK,
-  and the migration comment explains that neither cascade nor block is acceptable because a
-  post outlives the file. That is exactly the argument that will apply to every FK below.
+  `marker.last_read_id` (`0023`) is the existing precedent: a plain id with no FK, because
+  the row it names may be gone while the marker stays. That is exactly the argument that
+  will apply to every FK below.
 - **MOVE** — not just soft: the child needs a *copy* of a parent column (author id, handle,
   domain, actor URI) so the read that used to join does not have to. Candidates:
   `timeline_entry` (store `author_id`), `notification` (store the actor's handle/domain at
@@ -403,37 +399,35 @@ deliberate non-FKs, and §3.4 the unique constraints that fail the same way.
 | 38 | `moderation_strike.account_id → account` | `0044:15` | **STAYS** | Affine by decision (§2.1). |
 | 39 | `moderation_strike.rule_id → moderation_rule` | `0044:18` | **STAYS** | Parent replicated. |
 | 40 | `status_edit.status_id → status` | `0052:9` | **STAYS** | Same shard as the post. |
-| 41 | `drive_folder (account_id, parent_id) → drive_folder` | `0051`, `drive_folder_parent_fk` | **STAYS** | Composite key includes the owner — the model to copy. |
-| 42 | `drive_object (account_id, folder_id) → drive_folder` | `0051`, `drive_object_folder_fk` | **STAYS** | Same. |
-| 43 | `federation_delivery.account_id → account` | `0028:10` | **STAYS** | Affine by decision. |
-| 44 | `report.account_id → account` (reporter) | `0017:8` | **SOFT** | Global queue; nullable since `0036`. |
-| 45 | `report.target_account_id → account` | `0017:9` | **SOFT** | Subject on a shard. |
-| 46 | `report.assigned_account_id → account` | `0026:5` | **SOFT** | Staff account. |
-| 47 | `report.action_taken_by_account_id → account` | `0026:6` | **SOFT** | Staff account. |
-| 48 | `audit_log.actor_id → account` | `0017:25` | **SOFT** | Global table, shard account. |
-| 49 | `admin_alert.account_id → account` | `0011:11` | **SOFT** | Global table, shard account. |
-| 50 | `admin_alert.acknowledged_by → account` | `0011:15` | **SOFT** | Staff account. |
-| 51 | `appeal.account_id → account` | `0039:10` | **SOFT** | Global queue, shard subject. |
-| 52 | `appeal.decided_by → account` | `0039:17` | **SOFT** | Staff account. |
-| 53 | `moderator_note.account_id → account` | `0026:17` | **SOFT** | Global record, shard subject. |
-| 54 | `moderator_note.author_id → account` | `0026:18` | **SOFT** | Staff account. |
-| 55 | `scan_flag.scan_id → scan` | `0027:84` | **STAYS** | Both global. |
-| 56 | `scan_flag.status_id → status` | `0027:85` | **SOFT** | Three-way: scan global, status on a shard. |
-| 57 | `scan_flag.account_id → account` | `0027:86` | **SOFT** | Shard subject. |
-| 58 | `scan_flag.resolved_by → account` | `0027:94` | **SOFT** | Staff account. |
-| 59 | `domain_pause.created_by → account` | `0045:17` | **SOFT** | Global policy row, staff account. |
-| 60 | `escalation_policy.updated_by → account` | `0044:52` | **SOFT** | Singleton config, staff account. |
-| 61 | `report_forward.report_id → report` | `0047` | **STAYS** | Both in the moderation bucket. |
-| 62 | `scanner.asset_id → scanner_asset` | `0027:31` | **STAYS** | Both global. |
-| 63 | `scanner_rule.scanner_id → scanner` | `0027:45` | **STAYS** | Both global. |
-| 64 | `scan.scanner_id → scanner` | `0027:58` | **STAYS** | Both global. |
-| 65 | `filter_keyword.filter_id → filter` | `0018:36` | **STAYS** | Same owner. |
-| 66 | `account_credential.account_id` (`0003:6`), `auth_session.account_id` (`0003:15`), `oauth_code.account_id` (`0003:27`), `oauth_code.app_id` (`0003:26`) | as cited | **STAYS** | Owner, or replicated parent. |
-| 67 | `list.account_id → account` | `0018:4` | **STAYS** | Owner. |
-| 68 | `filter.account_id → account` | `0018:23` | **STAYS** | Owner. |
-| 69 | `scheduled_status.account_id` (`0024:6`), `featured_tag.account_id` (`0024:18`) | as cited | **STAYS** | Owner. |
+| 41 | `federation_delivery.account_id → account` | `0028:10` | **STAYS** | Affine by decision. |
+| 42 | `report.account_id → account` (reporter) | `0017:8` | **SOFT** | Global queue; nullable since `0036`. |
+| 43 | `report.target_account_id → account` | `0017:9` | **SOFT** | Subject on a shard. |
+| 44 | `report.assigned_account_id → account` | `0026:5` | **SOFT** | Staff account. |
+| 45 | `report.action_taken_by_account_id → account` | `0026:6` | **SOFT** | Staff account. |
+| 46 | `audit_log.actor_id → account` | `0017:25` | **SOFT** | Global table, shard account. |
+| 47 | `admin_alert.account_id → account` | `0011:11` | **SOFT** | Global table, shard account. |
+| 48 | `admin_alert.acknowledged_by → account` | `0011:15` | **SOFT** | Staff account. |
+| 49 | `appeal.account_id → account` | `0039:10` | **SOFT** | Global queue, shard subject. |
+| 50 | `appeal.decided_by → account` | `0039:17` | **SOFT** | Staff account. |
+| 51 | `moderator_note.account_id → account` | `0026:17` | **SOFT** | Global record, shard subject. |
+| 52 | `moderator_note.author_id → account` | `0026:18` | **SOFT** | Staff account. |
+| 53 | `scan_flag.scan_id → scan` | `0027:84` | **STAYS** | Both global. |
+| 54 | `scan_flag.status_id → status` | `0027:85` | **SOFT** | Three-way: scan global, status on a shard. |
+| 55 | `scan_flag.account_id → account` | `0027:86` | **SOFT** | Shard subject. |
+| 56 | `scan_flag.resolved_by → account` | `0027:94` | **SOFT** | Staff account. |
+| 57 | `domain_pause.created_by → account` | `0045:17` | **SOFT** | Global policy row, staff account. |
+| 58 | `escalation_policy.updated_by → account` | `0044:52` | **SOFT** | Singleton config, staff account. |
+| 59 | `report_forward.report_id → report` | `0047` | **STAYS** | Both in the moderation bucket. |
+| 60 | `scanner.asset_id → scanner_asset` | `0027:31` | **STAYS** | Both global. |
+| 61 | `scanner_rule.scanner_id → scanner` | `0027:45` | **STAYS** | Both global. |
+| 62 | `scan.scanner_id → scanner` | `0027:58` | **STAYS** | Both global. |
+| 63 | `filter_keyword.filter_id → filter` | `0018:36` | **STAYS** | Same owner. |
+| 64 | `account_credential.account_id` (`0003:6`), `auth_session.account_id` (`0003:15`), `oauth_code.account_id` (`0003:27`), `oauth_code.app_id` (`0003:26`) | as cited | **STAYS** | Owner, or replicated parent. |
+| 65 | `list.account_id → account` | `0018:4` | **STAYS** | Owner. |
+| 66 | `filter.account_id → account` | `0018:23` | **STAYS** | Owner. |
+| 67 | `scheduled_status.account_id` (`0024:6`), `featured_tag.account_id` (`0024:18`) | as cited | **STAYS** | Owner. |
 
-Count: **60 foreign keys cross the shard key** (every SOFT / SOFT+MOVE row above), of which
+Count: **58 foreign keys cross the shard key** (every SOFT / SOFT+MOVE row above), of which
 **9 need a mirrored or denormalised copy** to avoid a cross-shard read:
 `follow.target_account_id`, `status_mention.account_id`, `account_relation.target_account_id`,
 `timeline_entry.status_id`, `notification.from_account_id`, `favourite.status_id`,
@@ -447,7 +441,6 @@ These already practise the soft reference and are the precedent to point at:
 - `scan.subject_id` — polymorphic text, no FK (`0027:61`).
 - `report.status_ids` — `text[]`, no FK (`0017:10`): a report names posts that may be gone.
 - `external_id.local_id` — no FK (`0005`): the row outlives what it points at.
-- `media_attachment.stored_object_id` — `uuid`, no FK, rationale written in `0051`.
 - `marker.last_read_id` — plain text, no FK (`0023`).
 
 ### 3.4 Unique constraints that are global today and become per-shard
@@ -575,11 +568,9 @@ Cost means "how much design has to change", not lines of code.
 
 1. **`Store` is one database, by construction.** `Store { pool: PgPool }`
    (`crates/store/src/lib.rs:68-70`); `pool()` (`lib.rs:107`) with "No new caller may be
-   added"; `write_pool()` (`lib.rs:128`) deriving a `max_connections(1)` pool from the *same*
-   connect options — "not a tuning knob — it is the single writer"; `migrate()` (`lib.rs:149`)
-   and `ready()` (`lib.rs:157`) each assume one `_sqlx_migrations` table. Everything else is
-   downstream of this. A shard-aware store needs `HashMap<ShardId, PgPool>` plus a routing
-   function, and a per-shard writer actor so `writer.rs:1-30`'s "the actor is the lock" holds.
+   added"; `migrate()` (`lib.rs:149`) and `ready()` (`lib.rs:157`) each assume one
+   `_sqlx_migrations` table. Everything else is downstream of this. A shard-aware store
+   needs `HashMap<ShardId, PgPool>` plus a routing function.
 
 2. **`follow()` is a two-account distributed transaction.** `social.rs:98-111` (`FOR UPDATE`
    on both accounts) + `social.rs:114-132` (recompute both counters from `follow` rows) +
@@ -789,9 +780,8 @@ cannot absorb. Until then these are the tempting changes to refuse:
 1. **Do not add a `shard` column to tables.** The shard is a pure function of the owner
    account id. A stored shard id is a second source of truth that must be rewritten on every
    rebalance, and it will disagree with the routing function exactly once — during the move,
-   when the data is in flight. `0051_cloud_drive.sql` already shows the alternative:
-   `PRIMARY KEY (account_id, id)` makes the owner part of the key, so the table can be moved
-   by that column alone with no query changes.
+   when the data is in flight. `0072_library.sql` already shows the alternative: composite
+   keys carrying the owner make a row move with its account and no query rewrite.
 
 2. **Do not build a routing layer or a shard map before there is a second shard.** `Store`
    with one `PgPool` (`lib.rs:68-70`) is what makes "the entry and the status commit
@@ -916,7 +906,7 @@ being sparse, because a reader will trust them. What was wrong:
     `crates/store/src/statuses.rs:896` (doc comment `:886`).
   - `stats.rs` aggregates cited at `:43, :61, :74, :87`; they are at `:19, :51, :85, :114`.
   - `Store { pool }` cited as `lib.rs:56-59`; it is `lib.rs:68-70`, `pool()` is `:107` not `:106`,
-    `write_pool()` is `:128`, `migrate()` `:149`, `ready()` `:157`.
+    `migrate()` `:149`, `ready()` `:157`.
 - **Migration cited, line missing** — `escalation_policy.updated_by` (`0044` → `0044:52`),
   `moderation_rule.id` (`0041` → `0041:13`), `appeal.id` (`0039` → `0039:9`).
 - **Names that did not match the code** — `social.rs::notify` is `notify_with_note`
@@ -928,7 +918,7 @@ Checked and found **correct** (no edit): §3.2's FK table apart from four rows; 
 `UNIQUE`/`PRIMARY KEY` list apart from five entries; `0047`'s trigger function and trigger
 (`:35`, `:37`, `:50`, `:52`); `0028:21-22`'s `UNIQUE (inbox_url, activity_id)`; the username
 indexes at `0001_init.sql:36-37`; the `invalidate.rs:1-24` payload; `hydrate.rs:47-56`;
-`lib.rs:12-55`'s `pub mod` list; `writer.rs:1-30`; `0033:9-11` and `:23-25`; `0039:8-9`;
+`lib.rs:12-55`'s `pub mod` list; `0033:9-11` and `:23-25`; `0039:8-9`;
 `0052:7-9`; `0017:6-10`; `0006:4`; and all 22 migrations cited by number alone — every file
 exists.
 

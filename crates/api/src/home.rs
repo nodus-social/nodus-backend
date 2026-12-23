@@ -26,7 +26,7 @@
 //!   invalidation at all — the post is filtered where it is read.
 //!
 //! What is *not* here: provisioning. The cache is off until `NODUS_VALKEY_URL` is set; until
-//! then [`HomeShards::from_env`] returns `None`, the writer never pushes, and every read
+//! then [`HomeShards::from_env`] returns `None`, the API never pushes, and every read
 //! takes the SQL path. Turning it on is an operator decision; the runbook is
 //! `docs/15-home-timelines.md`.
 

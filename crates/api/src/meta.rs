@@ -6,14 +6,11 @@
 //! opens onto a 404. One document, one list, one process: a client must not have to ask a
 //! second host what this one can do.
 
-use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
-
-use crate::state::AppState;
 
 /// Capabilities this instance serves.
 ///
@@ -36,7 +33,7 @@ use crate::state::AppState;
 /// have without losing the area's door — and a peer that serves them all must draw every
 /// one. New names are appended rather than sorted: clients compare the array, so a reorder
 /// is churn with no meaning.
-pub const FEATURES: [&str; 76] = [
+pub const FEATURES: [&str; 73] = [
     // Recommender (`nodus-feed`), same origin: `/api/v1/feed/accounts`, `/api/v1/events`,
     // `/api/v1/sync/token`.
     "feed_accounts",
@@ -80,15 +77,6 @@ pub const FEATURES: [&str; 76] = [
     // signed Delete for every peer that knows the actor, and erases the profile after the
     // grace period unless the account comes back first.
     "account_deletion", // DELETE /api/v1/accounts/{id}; POST /api/v1/accounts/{id}/undelete
-    // The drive: a folder tree, the files in it and the bytes behind them. It was served
-    // from the first commit and named from none, so a console that draws only what the
-    // handshake advertises hid its door, its page and its composer button — three surfaces
-    // built, deployed and unreachable. Split by how a client reaches it: the tree and its
-    // content behind the actor's own grant, a minted link that needs no session at all, and
-    // the hand-off that turns stored bytes into an attachment.
-    "drive",        // GET /api/v1/drive, /drive/folders, /drive/files and the {id} forms
-    "drive_share",  // POST /api/v1/drive/files/{id}/share; GET /media/share/{token}
-    "drive_attach", // POST /api/v1/drive/files/{id}/attach; POST /api/v1/media {stored_object_id}
     // The client-facing Mastodon surfaces this API has always served and never named. A
     // console that hides a panel because its name is absent hides a working route: these
     // are the collections, the composer's scheduled queue, the notification inbox and the
@@ -192,32 +180,21 @@ pub const FEATURES: [&str; 76] = [
     "library_progress", // GET /api/v1/libraries/{id}/progress
 ];
 
-/// The capability names this deployment can actually honour, as owned strings.
+/// The capability names this deployment serves, as owned strings.
 ///
-/// [`FEATURES`] is the vocabulary, not the answer: a name whose routes need a setting that
-/// is absent is a door that opens onto a refusal, so it is withheld rather than advertised.
-/// `drive_share` is the first such name — `POST /api/v1/drive/files/{id}/share` signs with
-/// `NODUS_DRIVE_SHARE_SECRET` and refuses without one (`crate::drive::share_file`), so an
-/// instance that has no secret must not tell a console to draw the button.
-///
-/// The switch is passed in rather than read here: the binary reads the environment once
-/// (`run.rs`) and tests construct the state they mean, so this function stays pure and the
-/// same call is made by `/api/v1/meta` and `/api/v1/nodus/capabilities`.
-pub fn features(share_links: bool) -> Vec<String> {
-    FEATURES
-        .iter()
-        .filter(|name| **name != "drive_share" || share_links)
-        .map(|name| (*name).to_owned())
-        .collect()
+/// Every name in [`FEATURES`] is served unconditionally: the list is the vocabulary, and
+/// `/api/v1/meta` and `/api/v1/nodus/capabilities` both answer from this same function.
+pub fn features() -> Vec<String> {
+    FEATURES.iter().map(|name| (*name).to_owned()).collect()
 }
 
 /// Report the contract version and every capability this instance serves.
-pub async fn meta(State(state): State<AppState>) -> Response {
+pub async fn meta() -> Response {
     let body = Meta {
         api: "1".to_owned(),
         contract: CONTRACT_VERSION.to_owned(),
         min_contract: MIN_CONTRACT_VERSION.to_owned(),
-        features: features(state.drive_share()),
+        features: features(),
     };
     // Safe to cache for a minute: the payload changes only on deploy, and a stale copy can
     // at worst delay a new feature flag by that minute.

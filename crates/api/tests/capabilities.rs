@@ -196,25 +196,6 @@ const CAPABILITIES: &[Capability] = &[
         path: "/api/v1/accounts/{id}/undelete",
         owner: Owner::Api,
     },
-    // The drive. `drive` is the folder tree and the content route; `drive_share` and
-    // `drive_attach` are probed on their POST-only worker routes, which answer 405 to this
-    // GET (see `polls`), because the readable halves are a minted link that is a genuine 404
-    // for any token we did not mint and a media upload the drive only feeds.
-    Capability {
-        name: "drive",
-        path: "/api/v1/drive",
-        owner: Owner::Api,
-    },
-    Capability {
-        name: "drive_share",
-        path: "/api/v1/drive/files/{id}/share",
-        owner: Owner::Api,
-    },
-    Capability {
-        name: "drive_attach",
-        path: "/api/v1/drive/files/{id}/attach",
-        owner: Owner::Api,
-    },
     // The client surfaces the handshake used to omit while the API answered them. Each
     // path is a door behind a grant (401) or a route that only takes another method (405),
     // so the probe proves the route exists without a database.
@@ -583,47 +564,8 @@ const ADMIN_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Which capability stands behind each route `src/drive.rs` registers.
-///
-/// The drive is the surface that taught this file its lesson: nine routes served, no name
-/// published, and a console that gates on `/api/v1/meta` hid every one of them. The table is
-/// asserted against the `.route(...)` calls themselves, so a route added to the drive without
-/// a row here fails rather than shipping unannounced.
-const DRIVE_ROUTES: &[(&str, &str)] = &[
-    ("/api/v1/drive", "drive"),
-    ("/api/v1/drive/folders", "drive"),
-    ("/api/v1/drive/folders/{id}", "drive"),
-    ("/api/v1/drive/files", "drive"),
-    ("/api/v1/drive/files/{id}", "drive"),
-    ("/api/v1/drive/files/{id}/content", "drive"),
-    ("/api/v1/drive/files/{id}/share", "drive_share"),
-    // Unauthenticated on purpose — the token is the credential — so it is a route of this
-    // API that `route_literals` above would still find, and a row that names it.
-    ("/media/share/{token}", "drive_share"),
-    ("/api/v1/drive/files/{id}/attach", "drive_attach"),
-    // The other half of attach: `POST /api/v1/media {stored_object_id}`. Registered in
-    // `src/media.rs`, which this table does not read, so it is listed here deliberately.
-    ("/api/v1/media", "drive_attach"),
-];
-
-/// The drive's source, read for its route calls.
-const DRIVE_SOURCE: &str = include_str!("../src/drive.rs");
-
-/// The state of a fully configured instance: every capability switch on.
-///
-/// The capability table below describes what this code can serve, so the baseline state
-/// must not silently be a degraded deployment — `drive_share` would drop out of the
-/// published list and the table would look wrong for a reason that has nothing to do with
-/// the routes. The unconfigured case is asserted separately, with its own state.
+/// The state of a fully configured instance: every capability is published.
 fn state() -> AppState {
-    instance(true)
-}
-
-/// A state whose only variable is whether share links are configured.
-///
-/// Built rather than read from the environment: the test process has one environment and
-/// the two cases here need opposite answers at the same moment.
-fn instance(share_links: bool) -> AppState {
     // A lazy pool: this test asserts routing and status codes, never a row. A handler that
     // reaches the database stops at the connect attempt, which is still a rejection by the
     // grant in front of it, and still not a 404.
@@ -641,7 +583,6 @@ fn instance(share_links: bool) -> AppState {
             registrations_open: false,
         },
     )
-    .with_drive_share(share_links)
 }
 
 /// How long a probe waits for a handler that has no database to reach.
@@ -668,41 +609,6 @@ async fn answers(template: &str) -> bool {
         Some((status, _)) => status != StatusCode::NOT_FOUND && status != StatusCode::GONE,
         None => true,
     }
-}
-
-/// Whether a path reached a handler rather than the router's fallback.
-///
-/// [`answers`] cannot be used for the drive: a share token this instance never minted is a
-/// deliberate 404 from the handler, so "answers 404" is a healthy route there. The fallback
-/// and that refusal are one status apart only by their bodies — the fallback says
-/// `no route for GET /...`, a handler says what it looked for — so the body is what is read.
-async fn handled(path: &str) -> bool {
-    match tokio::time::timeout(PROBE_BUDGET, body_text(path)).await {
-        // Still running at the budget: a route, and no fallback answers slowly.
-        Err(_) => true,
-        Ok((status, body)) => status != StatusCode::GONE && !body.contains("no route for"),
-    }
-}
-
-/// Status and body of an unauthenticated `GET`.
-async fn body_text(path: &str) -> (StatusCode, String) {
-    let response = router(state())
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("body")
-        .to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Status and content type of an unauthenticated `GET`.
@@ -783,11 +689,8 @@ fn route_literals(source: &str) -> Vec<String> {
 
 /// The route templates a file registers with `.route(...)`, read from those calls.
 ///
-/// [`route_literals`] cannot be reused for the drive: `src/drive.rs` also builds URLs for the
-/// media service (`/media/{id}/compressed`) that are not routes of this API, and one of the
-/// drive's own routes *is* `/media/share/{token}` — so the literal has to be read from the
-/// line that registers it. The call and its literal are on separate lines in two places,
-/// which is why the literal is taken from the first quoted path after the call opens.
+/// A route call and its literal are on separate lines in places, so the literal is taken
+/// from the first quoted path after the call opens.
 fn registered_routes(source: &str) -> Vec<String> {
     let mut routes = Vec::new();
     let mut expecting = false;
@@ -894,8 +797,8 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     let advertised_names = advertised(&document("/api/v1/meta").await);
     assert_eq!(
         advertised_names.len(),
-        76,
-        "/api/v1/meta must answer 76 unique names: {advertised_names:?}"
+        73,
+        "/api/v1/meta must answer 73 unique names: {advertised_names:?}"
     );
     let unique: BTreeSet<String> = advertised_names.iter().cloned().collect();
     assert_eq!(
@@ -905,8 +808,8 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     );
     assert_eq!(
         nodus_server_api::meta::FEATURES.len(),
-        76,
-        "the published vocabulary is 76 unique names: 42 before the page split, the 20 page \
+        73,
+        "the published vocabulary is 73 unique names: 42 before the page split, the 20 page \
          names (21 pages, `moderation_rules` already present, so no duplicate), the 2 \
          relationship lists (`mutes`, `blocks`), the personal domain list \
          (`domain_blocks`), the profile's featured tags (`featured_tags`), the \
@@ -1023,45 +926,6 @@ async fn the_handshake_and_the_protocol_screen_publish_one_vocabulary() {
         "/api/v1/nodus/capabilities publishes a different list from /api/v1/meta; \
          two vocabularies with one meaning is what makes a console's gate untrustworthy"
     );
-}
-
-#[tokio::test]
-async fn drive_share_is_published_only_when_share_links_are_configured() {
-    // The state is built both ways: the same process, two instances, one with the secret
-    // the route signs with and one without. Nothing here depends on the ambient environment.
-    let unconfigured = advertised(&document_from(instance(false), "/api/v1/meta").await);
-    let configured = advertised(&document_from(instance(true), "/api/v1/meta").await);
-
-    assert!(
-        !unconfigured.iter().any(|name| name == "drive_share"),
-        "`drive_share` is advertised by an instance whose share route would refuse for want \
-         of NODUS_DRIVE_SHARE_SECRET: {unconfigured:?}"
-    );
-    assert!(
-        configured.iter().any(|name| name == "drive_share"),
-        "`drive_share` is withheld although the secret is configured: {configured:?}"
-    );
-
-    // Exactly one name changes hands, and it is not the drive around it: the tree, the
-    // content route and the attach hand-off need no secret and stay advertised either way.
-    assert_eq!(
-        unconfigured.len(),
-        configured.len() - 1,
-        "more than `drive_share` moved: unconfigured {unconfigured:?} vs configured {configured:?}"
-    );
-    assert!(unconfigured.iter().any(|name| name == "drive"));
-
-    // The protocol screen is the same view of the same list, so it must not disagree with
-    // the handshake on either instance — the two are what a console gates on.
-    for (share_links, expected) in [(false, &unconfigured), (true, &configured)] {
-        let capabilities = document_from(instance(share_links), "/api/v1/nodus/capabilities").await;
-        assert_eq!(
-            &advertised(&capabilities),
-            expected,
-            "/api/v1/nodus/capabilities disagrees with /api/v1/meta when share links are \
-             {share_links}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -1187,58 +1051,6 @@ async fn every_admin_module_names_at_least_one_feature() {
 }
 
 #[tokio::test]
-async fn every_drive_route_is_announced() {
-    let registered = registered_routes(DRIVE_SOURCE);
-    assert!(
-        registered.len() >= 9,
-        "the drive's route calls were not parsed: {registered:?}"
-    );
-
-    let tabled: BTreeSet<&str> = DRIVE_ROUTES.iter().map(|(path, _)| *path).collect();
-    let unlisted: Vec<&String> = registered
-        .iter()
-        .filter(|path| !tabled.contains(path.as_str()))
-        .collect();
-    assert!(
-        unlisted.is_empty(),
-        "drive route(s) no capability names — the console hides a door it is never told about, \
-         which is how the drive shipped unreachable:\n  {unlisted:#?}"
-    );
-
-    let published: BTreeSet<String> = CAPABILITIES
-        .iter()
-        .map(|capability| capability.name.to_owned())
-        .collect();
-    for (path, feature) in DRIVE_ROUTES {
-        assert!(
-            published.contains(*feature),
-            "drive route `{path}` claims `{feature}`, which is not advertised"
-        );
-    }
-}
-
-#[tokio::test]
-async fn every_drive_route_still_answers() {
-    let failures = {
-        let mut failures = Vec::new();
-        for (template, _) in DRIVE_ROUTES {
-            let path = concrete(template);
-            if !handled(&path).await {
-                failures.push(format!(
-                    "the drive registers {template}, which no handler answers"
-                ));
-            }
-        }
-        failures
-    };
-    assert!(
-        failures.is_empty(),
-        "a drive route is registered but not served:\n  {}",
-        failures.join("\n  ")
-    );
-}
-
-#[tokio::test]
 async fn every_registered_admin_route_still_answers() {
     let failures = {
         let mut failures = Vec::new();
@@ -1275,7 +1087,6 @@ const ROUTE_SOURCES: &[(&str, &str)] = route_sources![
     "collections.rs",
     "conversations.rs",
     "discovery.rs",
-    "drive.rs",
     "filters.rs",
     "follow_requests.rs",
     "highlights.rs",
@@ -1495,16 +1306,6 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
         reason: "",
     },
     SurfaceGroup {
-        prefix: "/api/v1/drive",
-        features: &["drive", "drive_share", "drive_attach"],
-        reason: "",
-    },
-    SurfaceGroup {
-        prefix: "/media/share",
-        features: &["drive_share"],
-        reason: "",
-    },
-    SurfaceGroup {
         prefix: "/api/v1/media/library",
         features: &["media_library"],
         reason: "",
@@ -1516,8 +1317,8 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
     },
     SurfaceGroup {
         prefix: "/api/v1/media",
-        features: &["drive_attach"],
-        reason: "",
+        features: &[],
+        reason: "direct media upload, metadata and delete routes; core composer surface",
     },
     // The client surfaces this change names.
     SurfaceGroup {
@@ -1677,7 +1478,7 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
     SurfaceGroup {
         prefix: "/api/v2/media",
         features: &[],
-        reason: "deferred media upload; core composer route, not the drive hand-off",
+        reason: "deferred media upload; core composer route served by direct uploads",
     },
     SurfaceGroup {
         prefix: "/api/v1/follow_requests",
@@ -1756,7 +1557,7 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
     SurfaceGroup {
         prefix: "/media/thumbnail.png",
         features: &[],
-        reason: "static placeholder image, not the drive's share route",
+        reason: "static placeholder image, not a public media share route",
     },
     SurfaceGroup {
         prefix: "/api/meta",
@@ -1983,7 +1784,7 @@ fn covers(prefix: &str, route: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The most specific group covering a route, so `/media/share` wins over `/media`.
+/// The most specific group covering a route, so `/api/v1/media/library` wins over `/api/v1/media`.
 fn covering_group(route: &str) -> Option<usize> {
     SURFACE_GROUPS
         .iter()

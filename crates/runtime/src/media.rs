@@ -65,12 +65,19 @@ pub async fn prune_media_in(store: &Store, media_root: &Path, variants_root: &Pa
         Ok(digests) => remove_unreferenced_originals(pool, media_root, digests).await,
         Err(error) => tracing::warn!(%error, "could not prune media originals"),
     }
-    match media::delete_expired_unattached(pool).await {
+    match media::delete_expired_orphans(pool).await {
         Ok(pruned) => {
+            if !pruned.original_digests.is_empty() || !pruned.variant_digests.is_empty() {
+                tracing::info!(
+                    attachments = pruned.original_digests.len(),
+                    variants = pruned.variant_digests.len(),
+                    "pruned unreferenced media"
+                );
+            }
             remove_unreferenced_variants(pool, variants_root, pruned.variant_digests).await;
             remove_unreferenced_originals(pool, media_root, pruned.original_digests).await;
         }
-        Err(error) => tracing::warn!(%error, "could not prune unattached media"),
+        Err(error) => tracing::warn!(%error, "could not prune unreferenced media"),
     }
 
     let auth = nodus_auth::store::PgAuthStore::new(pool.clone());

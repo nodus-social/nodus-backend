@@ -50,8 +50,8 @@ the row is committed and the SQL fallback still finds it.
 A delete, a reblog deletion or a moderation hiding calls `home::hide`. It removes the id
 from the author's set and from the followers' sets (same paging as the fan-out), then
 publishes one key per affected timeline — `{"account_id", "kind":"home", "id": status_id}`
-— on the channel `NODUS_VALKEY_CHANNEL`, default `nodus:invalidate`. The channel and the
-JSON envelope are shared with the drive caches: see `ValkeyInvalidator::payload`.
+— on the channel `NODUS_VALKEY_CHANNEL`, default `nodus:invalidate`; see
+`ValkeyInvalidator::payload` for the JSON envelope.
 
 The sink is fire-and-forget. `ValkeyInvalidator` hands keys to a bounded queue (256
 batches) and returns, so a wedged broker cannot make a mutation wait; when the queue is

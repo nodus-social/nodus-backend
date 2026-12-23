@@ -60,7 +60,6 @@ pub struct UpdateCredentials {
 struct ProfileUpload {
     bytes: Vec<u8>,
     content_type: String,
-    filename: String,
 }
 
 impl ProfileUpload {
@@ -68,7 +67,6 @@ impl ProfileUpload {
         UploadFile {
             bytes: &self.bytes,
             content_type: &self.content_type,
-            filename: &self.filename,
             description: "",
             sensitive: false,
             lossless: false,
@@ -145,7 +143,7 @@ async fn read_multipart(mut multipart: Multipart) -> ApiResult<CredentialsBody> 
         }
         match name.as_str() {
             "avatar" | "header" => {
-                if let Some(filename) = field.file_name().map(str::to_owned) {
+                if field.file_name().is_some() {
                     let content_type = field
                         .content_type()
                         .unwrap_or("application/octet-stream")
@@ -158,7 +156,6 @@ async fn read_multipart(mut multipart: Multipart) -> ApiResult<CredentialsBody> 
                     let upload = ProfileUpload {
                         bytes,
                         content_type,
-                        filename,
                     };
                     if name == "avatar" {
                         uploads.avatar = Some(upload);

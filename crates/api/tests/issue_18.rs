@@ -1,10 +1,8 @@
-//! Issue #18: stored XSS on the primary origin via a Drive mime type attached to
-//! `/media/{id}`.
+//! Issue #18: stored XSS on the primary origin via an active media type.
 //!
-//! An uploader's multipart `Content-Type` is a claim, not a fact. The drive records what
-//! the bytes sniff as, the attach path refuses anything outside the strict media
-//! allowlist, and `/media/{id}` sends sniff and sandbox headers on every answer while
-//! forcing active content to a download.
+//! An uploader's multipart `Content-Type` is a claim, not a fact. Direct uploads accept
+//! only the closed attachable allowlist, and `/media/{id}` sends sniff and sandbox headers
+//! on every answer while forcing active catalogue content to a download.
 
 mod support;
 
@@ -15,20 +13,19 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
 use nodus_server_core::Id;
 use nodus_server_media::serve::Serving;
-use uuid::Uuid;
 
 use support::{create_account, create_token, run_db_test};
 
 static ENV: Once = Once::new();
 
-/// A 1×1 RGBA PNG: real media, so the upload sniffer recognises its signature.
+/// A 1×1 RGBA PNG: real media, so the upload accepts and the render pipeline can decode it.
 #[rustfmt::skip]
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -101,31 +98,7 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Bytes) {
     .await
 }
 
-async fn json_post(app: &Router, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
-    let (status, _, bytes) = send(
-        app,
-        Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("request"),
-    )
-    .await;
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
-fn multipart_upload(
-    uri: &str,
-    token: &str,
-    filename: &str,
-    declared: &str,
-    payload: &[u8],
-) -> Request<Body> {
+fn multipart_upload(token: &str, filename: &str, declared: &str, payload: &[u8]) -> Request<Body> {
     let boundary = format!("----nodus-issue-18-{}", Id::new());
     let mut body = Vec::with_capacity(payload.len() + 512);
     body.extend_from_slice(
@@ -140,7 +113,7 @@ fn multipart_upload(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     Request::builder()
         .method("POST")
-        .uri(uri)
+        .uri("/api/v1/media")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(
             header::CONTENT_TYPE,
@@ -157,38 +130,7 @@ async fn upload(
     declared: &str,
     payload: &[u8],
 ) -> (StatusCode, Value) {
-    let (status, _, bytes) = send(
-        app,
-        multipart_upload("/api/v1/drive/files", token, filename, declared, payload),
-    )
-    .await;
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
-async fn attach_stored(app: &Router, token: &str, object_id: &str) -> (StatusCode, Value) {
-    let boundary = format!("----nodus-issue-18-{}", Id::new());
-    let body = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"stored_object_id\"\r\n\r\n\
-         {object_id}\r\n--{boundary}--\r\n"
-    );
-    let (status, _, bytes) = send(
-        app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/media")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(Body::from(body))
-            .expect("stored object request"),
-    )
-    .await;
+    let (status, _, bytes) = send(app, multipart_upload(token, filename, declared, payload)).await;
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -226,77 +168,20 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// The vulnerability's path: upload HTML and SVG to the drive, try both attach routes,
-/// and prove active content never becomes a media attachment. A real picture declared as
-/// `text/html` still sniffs as an image and remains attachable.
+/// The upload path refuses HTML and SVG claims, while a real PNG is stored and served
+/// inline as the raster image it is.
 #[tokio::test]
-async fn drive_active_content_is_opaque_and_cannot_become_a_media_attachment() {
+async fn direct_upload_refuses_active_content_types() {
     init_env();
     run_db_test(|store, app| async move {
         let account = create_account(store.pool(), "issue18_upload").await;
-        let token = create_token(
-            store.pool(),
-            &account,
-            &["read:drive", "write:drive", "write"],
-        )
-        .await;
+        let token = create_token(store.pool(), &account, &["read", "write"]).await;
 
         for (filename, declared, payload) in [
             ("evil.html", "text/html", HTML_PAYLOAD),
             ("evil.svg", "image/svg+xml", SVG_PAYLOAD),
         ] {
-            let (status, object) = upload(&app, &token, filename, declared, payload).await;
-            assert_eq!(status, StatusCode::CREATED, "{object}");
-            assert_eq!(
-                s(&object, "mime_type"),
-                "application/octet-stream",
-                "the uploader's {declared} claim was recorded verbatim: {object}"
-            );
-            let id = s(&object, "id");
-
-            let (status, body) = json_post(
-                &app,
-                &format!("/api/v1/drive/files/{id}/attach"),
-                &token,
-                json!({}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-            assert_eq!(s(&body, "error"), "Unsupported media type");
-
-            let (status, body) = attach_stored(&app, &token, &id).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-            assert_eq!(s(&body, "error"), "Unsupported media type");
-        }
-
-        // A row written before this fix still carries the client's header; attach refuses
-        // it from the catalogue type alone.
-        for (filename, mime_type) in [
-            ("legacy.html", "text/html"),
-            ("legacy.svg", "image/svg+xml"),
-        ] {
-            let id = Uuid::now_v7();
-            sqlx::query(
-                "INSERT INTO drive_object \
-                 (account_id, id, filename, mime_type, byte_size, sha256, processing_state) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 'ready')",
-            )
-            .bind(&account)
-            .bind(id)
-            .bind(filename)
-            .bind(mime_type)
-            .bind(i64::try_from(HTML_PAYLOAD.len()).expect("fits"))
-            .bind(hex(HTML_PAYLOAD))
-            .execute(store.pool())
-            .await
-            .expect("insert legacy object");
-            let (status, body) = json_post(
-                &app,
-                &format!("/api/v1/drive/files/{id}/attach"),
-                &token,
-                json!({}),
-            )
-            .await;
+            let (status, body) = upload(&app, &token, filename, declared, payload).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
             assert_eq!(s(&body, "error"), "Unsupported media type");
         }
@@ -309,22 +194,9 @@ async fn drive_active_content_is_opaque_and_cannot_become_a_media_attachment() {
                 .expect("count attachments");
         assert_eq!(count, 0, "no active content became an attachment");
 
-        // Bytes beat the header: a real PNG declared as text/html is recorded as image/png
-        // and attaches normally.
-        let (status, object) = upload(&app, &token, "real.png", "text/html", TINY_PNG).await;
-        assert_eq!(status, StatusCode::CREATED, "{object}");
-        assert_eq!(s(&object, "mime_type"), "image/png");
-        let id = s(&object, "id");
-
-        let (status, attached) = json_post(
-            &app,
-            &format!("/api/v1/drive/files/{id}/attach"),
-            &token,
-            json!({}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{attached}");
-        let attachment_id = s(&attached, "attachment_id");
+        let (status, uploaded) = upload(&app, &token, "real.png", "image/png", TINY_PNG).await;
+        assert_eq!(status, StatusCode::OK, "{uploaded}");
+        let attachment_id = s(&uploaded, "id");
 
         // The attachment is served inline as the raster image it is, with the guard
         // headers every public media answer carries.

@@ -46,7 +46,6 @@ async fn attachable_media(pool: &PgPool, account_id: &str) -> String {
             id: id.clone(),
             account_id: account_id.to_owned(),
             status_id: None,
-            stored_object_id: None,
             digest: format!("issue34-{}", Id::new()),
             content_type: "image/png".to_owned(),
             size: 67,

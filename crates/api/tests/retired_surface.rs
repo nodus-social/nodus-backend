@@ -87,6 +87,9 @@ async fn the_deleted_surface_falls_through_to_no_route() {
         "/api/v1/nodus/sync/snapshot?collection=timeline:local",
         "/api/v1/hydrate/account?acct=alice@remote.test",
         "/api/v1/hydrate/status?url=https://remote.test/notes/1",
+        "/api/v1/drive",
+        "/api/v1/drive/files",
+        "/media/share/unminted-token",
     ] {
         let (status, body) = get(path).await;
         assert_eq!(
