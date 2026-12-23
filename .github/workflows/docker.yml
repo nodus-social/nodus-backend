@@ -1,16 +1,20 @@
-# Builds the standalone nodus-backend image (Dockerfile) and publishes it to
-# GHCR. The Dockerfile expects a superproject-style context root holding
-# nodus-backend/, sdk/, server-sdk/ and recommender/, so the workflow checks
-# the three sibling repositories out beside this checkout.
+# Builds the per-role nodus-backend images (Dockerfile targets `runtime-<role>`)
+# and publishes each to GHCR. The Dockerfile expects a superproject-style
+# context root holding nodus-backend/, sdk/, server-sdk/ and recommender/, so
+# the workflow checks the three sibling repositories out beside this checkout.
+#
+# All six roles share one build stage. The matrix runs one role at a time and
+# shares the GHA cache scope, so the first role compiles the workspace cold and
+# the later roles reuse the cached build-stage layer (mode=max exports
+# intermediate stages) and only add their runtime layer.
 #
 # CI has no warm builder to reuse: the workflow's GHA cache carries layers, not
-# the Dockerfile's cache mounts, so a run on a new commit compiles the whole
-# dependency graph cold. The timeout is sized for that, not for an incremental
-# build.
+# the Dockerfile's cache mounts, so a role whose build stage is not in the cache
+# compiles the whole dependency graph cold. The timeout is sized for that.
 #
-# Pull requests build the image but do not log in or push. Only a main ref or a
-# v* tag publishes (a push, or a dispatched run on one of those refs): a
-# dispatched run from a feature branch builds and stops. `latest` tracks main
+# Pull requests build every role image but do not log in or push. Only a main
+# ref or a v* tag publishes (a push, or a dispatched run on one of those refs):
+# a dispatched run from a feature branch builds and stops. `latest` tracks main
 # alone; a v* tag publishes its literal tag alongside the semver tags.
 
 name: docker
@@ -34,10 +38,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  image:
-    name: nodus-backend image
+  images:
+    name: nodus-backend-${{ matrix.role }} image
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # Sequential on purpose: the shared `backend` cache scope lets the first
+      # role compile the workspace and the rest reuse that build-stage layer.
+      max-parallel: 1
+      matrix:
+        role: [api, media, feed, scan, prune, calc]
     env:
       # `workflow_dispatch` runs from any branch, so the ref decides publication
       # rather than the event: only main and v* tags push, and a PR never does.
@@ -104,7 +115,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@318604b99e75e41977312d83839a89be02ca4893 # v5.9.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}-${{ matrix.role }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -118,6 +129,7 @@ jobs:
         with:
           context: .
           file: nodus-backend/Dockerfile
+          target: runtime-${{ matrix.role }}
           platforms: linux/amd64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}

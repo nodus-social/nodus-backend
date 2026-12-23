@@ -348,24 +348,42 @@ binary starts the monolith surface only.
 
 ## Container image
 
-`ghcr.io/nodus-social/nodus-backend` is a `linux/amd64` Debian bookworm image carrying
-all six server binaries (`nodus-api`, `nodus-media`, `nodus-feed`, `nodus-scan`,
-`nodus-prune`, `nodus-calc`). The entrypoint is `tini`, so the role is the command:
+Each role has its own `linux/amd64` Debian bookworm image, built from one shared
+workspace build stage and carrying only that role's binary:
+
+| Role | Image | Binary |
+| --- | --- | --- |
+| API | `ghcr.io/nodus-social/nodus-backend-api` | `nodus-api` (with `ffmpeg`/`ffprobe`) |
+| media | `ghcr.io/nodus-social/nodus-backend-media` | `nodus-media` (with `ffmpeg`/`ffprobe`) |
+| feed | `ghcr.io/nodus-social/nodus-backend-feed` | `nodus-feed` |
+| scan | `ghcr.io/nodus-social/nodus-backend-scan` | `nodus-scan` |
+| prune | `ghcr.io/nodus-social/nodus-backend-prune` | `nodus-prune` |
+| calc | `ghcr.io/nodus-social/nodus-backend-calc` | `nodus-calc` |
+
+The entrypoint is `tini` and each image's default command is its binary, so no command
+override is needed:
 
 ```bash
-docker run -d --env-file nodus.env ghcr.io/nodus-social/nodus-backend nodus-api
+docker run -d --env-file nodus.env ghcr.io/nodus-social/nodus-backend-api
 ```
 
+The API and media images carry `ffmpeg`/`ffprobe`; the API spawns them in-process when
+it renders uploaded image and video variants, and the `feed`, `scan`, `prune` and `calc`
+images do not carry them.
+
 `latest` and `main` follow the main branch and `sha-<short>` pins a commit; a `v*` tag
-publishes the semver tags (`1.2`, `1.2.3`) beside the literal tag. The `nodus.pins`
-label names the trees the image was built from, in the order
+publishes the semver tags (`1.2`, `1.2.3`) beside the literal tag on every role image.
+The `nodus.pins` label names the trees the image was built from, in the order
 `nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>`.
 
 Every role reads `NODUS_DATABASE_URL`; the API also needs `NODUS_DOMAIN` and
 `NODUS_BASE_URL`, and `nodus-feed` and `nodus-calc` need `TOKEN_ENC_KEY` (see
 `docs/entrypoints.md`). The container runs as uid 10001 and keeps its state under
 `/var/lib/nodus` (media defaults to `/var/lib/nodus/media`), so mount a volume there
-whenever the container's state should outlive it.
+whenever the container's state should outlive it. Every image declares port 3000:
+`nodus-api`, `nodus-media` and `nodus-feed` bind `NODUS_BIND` (default `0.0.0.0:3000`),
+while `scan`, `prune` and `calc` listen only when `NODUS_TELEMETRY_SOCKET` or
+`NODUS_TELEMETRY_BIND` is set.
 
 ## Kubernetes shape
 
