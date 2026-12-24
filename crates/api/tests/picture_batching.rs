@@ -370,9 +370,10 @@ async fn a_response_reads_picture_shapes_once_however_many_statuses_it_paints() 
         );
         assert_eq!(page_one.pictures, 1, "one-post list picture reads");
         assert_eq!(page_twenty.pictures, 1, "twenty-post list picture reads");
-        // A page-shaped endpoint: the whole read set is already flat.
-        assert_eq!(page_one.statements, 11, "one-post list statements");
-        assert_eq!(page_twenty.statements, 11, "twenty-post list statements");
+        // A page-shaped endpoint: the whole read set is already flat. The page-level
+        // reaction query adds one statement to the list timeline shape.
+        assert_eq!(page_one.statements, 12, "one-post list statements");
+        assert_eq!(page_twenty.statements, 12, "twenty-post list statements");
 
         // ---- An outbox: `/accounts/{id}/statuses` paints the same page shape. ----
         // It used to build each row through `statuses::dto`, reading the author, media,

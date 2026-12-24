@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::remote_counts::{self, RemoteStatusCounts};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
-use support::{create_account, create_status, json_of, run_db_test, send_anon};
+use support::{create_account, create_status, create_token, json_of, run_db_test, send, send_anon};
 
 /// The peer name the tests allow: the same `/etc/hosts` loopback alias the profile
 /// backfill tests use.
@@ -234,6 +234,56 @@ async fn a_misskey_status_read_fetches_counts_once_within_the_ttl() {
 }
 
 #[tokio::test]
+async fn a_misskey_reaction_map_is_stored_and_overlaid_by_local_reactions() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/9abc"), None).await;
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let dto = json_of(&body);
+        assert_eq!(
+            dto["reactions"],
+            json!([{ "reaction": "👍", "count": 28 }]),
+            "notes/show's reaction map is stored and rendered"
+        );
+
+        let viewer = create_account(pool, "reaction-viewer").await;
+        let token = create_token(pool, &viewer, &["read", "write"]).await;
+        let (code, body) = send(
+            &app,
+            &token,
+            "PUT",
+            &format!("/api/v1/statuses/{status}/reaction"),
+            Some(json!({ "reaction": "👍" })),
+        )
+        .await;
+        assert_eq!(code.as_u16(), 200, "local reaction: {body}");
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        assert_eq!(
+            json_of(&body)["reactions"],
+            json!([{ "reaction": "👍", "count": 29 }]),
+            "the local account's reaction overlays the origin map"
+        );
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/statuses/{status}/reactions")).await;
+        assert_eq!(code.as_u16(), 200, "reaction list: {body}");
+        assert_eq!(json_of(&body), json!([{ "reaction": "👍", "count": 29 }]));
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            1,
+            "the overlay read stayed inside the counts TTL"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_activitypub_status_read_follows_its_collection_links() {
     allow_peer();
     let (base, notes_calls) = start_peer().await;
@@ -319,6 +369,7 @@ async fn a_profile_list_exposes_stored_counts_without_a_request_per_post() {
                 favourites_count: Some(28),
                 reblogs_count: Some(15),
                 replies_count: Some(4),
+                reactions: None,
             },
         )
         .await

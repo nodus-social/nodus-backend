@@ -297,6 +297,7 @@ async fn timeline_response(
         nodus_server_store::statuses::by_ids(state.store().pool(), &original_ids).await?;
     let mut status_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     status_ids.extend(quotes.rows.iter().map(|row| row.id.clone()));
+    status_ids.extend(originals.iter().map(|row| row.id.clone()));
     status_ids.sort_unstable();
     status_ids.dedup();
     // A page of twenty authors used to cost twenty account reads and a media scan; one
@@ -315,6 +316,7 @@ async fn timeline_response(
         .media_by_status(&status_ids)
         .decorations(&status_ids)
         .polls(&status_ids, viewer)
+        .reactions(&status_ids)
         .run()
         .await?;
     // One `now` for the page: two rows cannot disagree about whether the same poll closed.
@@ -392,6 +394,11 @@ fn timeline_dto(
         dto.poll = Some(serde_json::to_value(document).map_err(|error| {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         })?);
+    }
+    if let Ok(reactions) = &hydrated.reactions {
+        if let Some(counts) = reactions.get(&row.id) {
+            dto.reactions.clone_from(counts);
+        }
     }
     Ok(Some(dto))
 }

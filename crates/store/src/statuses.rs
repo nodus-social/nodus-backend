@@ -5,11 +5,11 @@
 //! [`BIG_ACCOUNT_THRESHOLD`] are merged at read time. Both lanes are ordered by the
 //! same id and deduped, so a status that crosses the threshold never appears twice.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use sqlx::types::Json;
 use sqlx::{FromRow, PgPool};
 
 use nodus_server_core::limits::BIG_ACCOUNT_THRESHOLD;
@@ -53,6 +53,9 @@ pub struct StatusRow {
     /// status read its full fetch budget.
     pub remote_counts_at: Option<DateTime<Utc>>,
     pub remote_counts_failed: bool,
+    /// The origin's reaction map, keyed by emoji or custom shortcode. Empty for a local
+    /// status and until a remote note's reaction tally has been read.
+    pub remote_reactions: Json<BTreeMap<String, i64>>,
 }
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
@@ -60,7 +63,7 @@ pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s
      s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count, \
      s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
-     s.remote_counts_at, s.remote_counts_failed";
+     s.remote_counts_at, s.remote_counts_failed, s.remote_reactions";
 
 /// A page of statuses, newest first.
 #[derive(Debug, Clone)]
@@ -1284,64 +1287,12 @@ pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, co
      reblog_of_id, language, local, edited_at, quarantined_at, created_at, \
      favourites_count, reblogs_count, replies_count, \
      remote_favourites_count, remote_reblogs_count, remote_replies_count, \
-     remote_counts_at, remote_counts_failed";
+     remote_counts_at, remote_counts_failed, remote_reactions";
 
-/// A reaction and how many accounts chose it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
-pub struct ReactionCount {
-    pub reaction: String,
-    pub count: i64,
-}
-
-/// Adds or replaces one account's reaction on a status.
-///
-/// Misskey allows one reaction per account per note, so a second call replaces
-/// the first rather than adding a second row.
-pub async fn set_reaction(
-    pool: &PgPool,
-    status_id: &str,
-    account_id: &str,
-    reaction: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO status_reaction (status_id, account_id, reaction) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (status_id, account_id) \
-         DO UPDATE SET reaction = EXCLUDED.reaction, created_at = now()",
-    )
-    .bind(status_id)
-    .bind(account_id)
-    .bind(reaction)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Removes an account's reaction, if it has one.
-pub async fn remove_reaction(
-    pool: &PgPool,
-    status_id: &str,
-    account_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM status_reaction WHERE status_id = $1 AND account_id = $2")
-        .bind(status_id)
-        .bind(account_id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// Reaction counts for one status, most common first.
-pub async fn reactions(pool: &PgPool, status_id: &str) -> Result<Vec<ReactionCount>, sqlx::Error> {
-    sqlx::query_as::<_, ReactionCount>(
-        "SELECT reaction, COUNT(*)::bigint AS count \
-           FROM status_reaction WHERE status_id = $1 \
-          GROUP BY reaction ORDER BY count DESC, reaction ASC",
-    )
-    .bind(status_id)
-    .fetch_all(pool)
-    .await
-}
+/// Reaction storage and the merged remote/local tally live in [`crate::reactions`].
+pub use crate::reactions::{
+    reaction_of, reactions, reactions_for_statuses, remove_reaction, set_reaction, ReactionCount,
+};
 
 /// Truncates to the page size and reports the cursor when more rows exist.
 ///

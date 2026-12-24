@@ -16,7 +16,7 @@ use nodus_server_core::limits::{PAGE_MAX_ACCOUNTS, STATUS_MAX_CHARS};
 use nodus_server_core::{Id, PageSize};
 use nodus_server_store::hydrate::{ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
-use nodus_server_store::statuses::{InteractionAudience, NewStatus, StatusRow};
+use nodus_server_store::statuses::{self, InteractionAudience, NewStatus, StatusRow};
 
 use crate::auth::{Auth, MaybeAuth};
 use crate::dto::{
@@ -1067,6 +1067,7 @@ async fn decorate(
 ) -> ApiResult<()> {
     let pool = state.store().pool();
     dto.poll = crate::polls::status_poll(state, status_id, viewer_id).await?;
+    dto.reactions = statuses::reactions(pool, status_id).await?;
     let tags = nodus_server_store::statuses::tags_of(pool, status_id).await?;
     let emojis = nodus_server_store::statuses::emojis_of(pool, status_id).await?;
     let mut mentions = Vec::new();

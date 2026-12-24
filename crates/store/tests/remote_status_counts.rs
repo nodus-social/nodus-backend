@@ -85,6 +85,7 @@ fn counts(
         favourites_count: favourites,
         reblogs_count: reblogs,
         replies_count: replies,
+        reactions: None,
     }
 }
 

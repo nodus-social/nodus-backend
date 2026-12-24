@@ -32,6 +32,7 @@ impl NoteCounts {
             favourites_count: self.favourites_count,
             reblogs_count: self.reblogs_count,
             replies_count: self.replies_count,
+            reactions: None,
         }
     }
 }
@@ -118,6 +119,7 @@ pub(super) async fn counts_with_collections(
         favourites_count,
         reblogs_count,
         replies_count,
+        reactions: None,
     }
 }
 

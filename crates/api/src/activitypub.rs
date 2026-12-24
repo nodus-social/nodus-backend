@@ -605,7 +605,7 @@ async fn ingest_activity(state: &AppState, activity: &Activity) -> ApiResult<()>
             }
         }
         ActivityKind::Undo => undo_local(state, &remote, activity).await?,
-        ActivityKind::Like => {
+        ActivityKind::Like | ActivityKind::EmojiReact => {
             if let Some(target) = activity_target_id(activity) {
                 react_local(state, &remote, target, reaction_content(activity)).await?;
             }
@@ -1476,7 +1476,11 @@ const FAVOURITE_REACTION: &str = "⭐";
 
 /// The custom glyph an activity carries, if it carries one at all.
 fn reaction_content(activity: &Activity) -> Option<&str> {
-    activity.extra.get("content").and_then(Value::as_str)
+    activity
+        .extra
+        .get("content")
+        .or_else(|| activity.extra.get("_misskey_reaction"))
+        .and_then(Value::as_str)
 }
 
 /// The local status an activity names.
@@ -1516,13 +1520,9 @@ async fn react_local(
     let Some(row) = reaction_status(state, target).await? else {
         return Ok(());
     };
-    // Only a post this instance minted can be reacted to here: a remote post's reactions
-    // are the other server's business, and they are read from its own payload.
-    if !row.local {
-        return Ok(());
-    }
     // The actor may only react to a post it could open: the same rule that decides whether
-    // the post is served to it in a timeline.
+    // the post is served to it in a timeline. Remote posts follow their stored visibility
+    // too; the row lands in the same local tally local reactions use.
     if !crate::statuses::can_view_for_viewer(state, Some(&remote.id), &row).await? {
         return Ok(());
     }
@@ -1530,9 +1530,9 @@ async fn react_local(
     // One account holds one reaction, so a second, different glyph replaces the first —
     // the same rule `reactions/create` follows.
     statuses::set_reaction(state.store().pool(), &row.id, &remote.id, &glyph).await?;
-    if content.is_none() {
+    if content.is_none() && row.local {
         // The store notifies the author on the row it actually inserted, so a retried
-        // Like tells the author once.
+        // Like tells the author once. A remote post's author is not on this instance.
         nodus_server_store::social::favourite(state.store().pool(), &remote.id, &row.id).await?;
     }
     Ok(())
@@ -1552,7 +1552,7 @@ async fn undo_local(state: &AppState, remote: &AccountRow, activity: &Activity) 
                         unfollow_local(state, remote, target).await?;
                     }
                 }
-                ActivityKind::Like => {
+                ActivityKind::Like | ActivityKind::EmojiReact => {
                     if let Some(target) = activity_target_id(inner) {
                         undo_reaction(state, remote, target, reaction_content(inner)).await?;
                     }
@@ -1589,13 +1589,10 @@ async fn undo_reaction(
     let Some(row) = reaction_status(state, target).await? else {
         return Ok(());
     };
-    if !row.local {
-        return Ok(());
-    }
     // Retracting needs no visibility check: an actor whose post is gone from its view
     // still gets its own row removed, exactly as the local reaction path allows.
     statuses::remove_reaction(state.store().pool(), &row.id, &remote.id).await?;
-    if content.is_none() {
+    if content.is_none() && row.local {
         nodus_server_store::social::unfavourite(state.store().pool(), &remote.id, &row.id).await?;
     }
     Ok(())

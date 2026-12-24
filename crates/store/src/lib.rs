@@ -49,6 +49,7 @@ pub mod polls;
 pub mod preferences;
 pub mod push;
 pub mod quotes;
+pub mod reactions;
 pub mod relay;
 pub mod remote_counts;
 pub mod remote_moderation;

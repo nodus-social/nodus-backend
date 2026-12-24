@@ -177,6 +177,44 @@ fn a_misskey_answer_without_counts_leaves_them_unknown() {
 }
 
 #[test]
+fn a_misskey_answer_keeps_a_sanitized_reaction_map() {
+    let answer = json!({
+        "repliesCount": 0,
+        "renoteCount": 0,
+        "reactions": {
+            "❤": 4,
+            ":blob_uooo@.:": 18,
+            "bad key": 9,
+            "<script>": 3,
+            "zero": 0,
+            "negative": -2,
+            "string": "7"
+        }
+    });
+    let counts = shown_note(&answer);
+    let reactions = counts.reactions.expect("reaction map");
+    assert_eq!(reactions.get("❤"), Some(&4));
+    assert_eq!(reactions.get(":blob_uooo@.:"), Some(&18));
+    assert!(!reactions.contains_key("bad key"));
+    assert!(!reactions.contains_key("<script>"));
+    assert!(!reactions.contains_key("zero"));
+    assert!(!reactions.contains_key("negative"));
+    assert!(!reactions.contains_key("string"));
+    assert_eq!(
+        counts.favourites_count,
+        Some(22),
+        "without reactionCount the sanitized map sums the total"
+    );
+}
+
+#[test]
+fn a_misskey_answer_without_a_reaction_map_leaves_it_unknown() {
+    let counts = shown_note(&json!({ "reactionCount": 4, "reactions": [] }));
+    assert_eq!(counts.reactions, None);
+    assert_eq!(counts.favourites_count, Some(4));
+}
+
+#[test]
 fn a_stored_count_expires_after_the_ttl_and_a_failure_retries_sooner() {
     let now = Utc::now();
     let fresh = now - Duration::minutes(10);

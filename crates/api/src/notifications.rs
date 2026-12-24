@@ -23,7 +23,7 @@ use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::hydrate::{PollFacts, ProfilePictures};
 use nodus_server_store::media::MediaRow;
 use nodus_server_store::social::{NotificationRow, ViewerFlags};
-use nodus_server_store::statuses::StatusRow;
+use nodus_server_store::statuses::{ReactionCount, StatusRow};
 use nodus_server_store::{RowMap, StatusDecorations};
 
 use crate::appeals::AppealDto;
@@ -284,6 +284,7 @@ struct PageParts {
     media: RowMap<Vec<MediaRow>>,
     decorations: RowMap<StatusDecorations>,
     polls: RowMap<PollFacts>,
+    reactions: RowMap<Vec<ReactionCount>>,
     pictures: RowMap<ProfilePictures>,
     flags: HashMap<String, ViewerFlags>,
 }
@@ -350,6 +351,7 @@ async fn page_parts(
         .media_by_status(&page_ids)
         .decorations(&page_ids)
         .polls(&page_ids, Some(viewer))
+        .reactions(&page_ids)
         .run()
         .await?;
     let flags = nodus_server_store::social::viewer_flags(pool, viewer, &page_ids).await?;
@@ -360,6 +362,7 @@ async fn page_parts(
         media: hydrated.media_by_status,
         decorations: hydrated.decorations,
         polls: hydrated.polls,
+        reactions: hydrated.reactions.unwrap_or_default(),
         pictures: hydrated.profile_pictures,
         flags,
     })
@@ -427,6 +430,9 @@ fn base_status_from_page(
                 )
             })?,
         );
+    }
+    if let Some(reactions) = parts.reactions.get(&row.id) {
+        dto.reactions.clone_from(reactions);
     }
     if let Some(flags) = parts.flags.get(&row.id) {
         statuses::apply_flags(&mut dto, *flags);

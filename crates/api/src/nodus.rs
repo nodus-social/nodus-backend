@@ -230,17 +230,20 @@ async fn batch(
                 author_ids.extend(originals.iter().map(|row| row.account_id.clone()));
                 author_ids.sort_unstable();
                 author_ids.dedup();
-                let mut authors: nodus_server_store::RowMap<accounts::AccountRow> =
-                    nodus_server_store::RowMap::new();
-                if !author_ids.is_empty() {
-                    authors = state
-                        .store()
-                        .batch()
-                        .accounts(&author_ids)
-                        .run()
-                        .await?
-                        .accounts;
-                }
+                let mut status_ids: Vec<String> =
+                    page.items.iter().map(|row| row.id.clone()).collect();
+                status_ids.extend(originals.iter().map(|row| row.id.clone()));
+                status_ids.sort_unstable();
+                status_ids.dedup();
+                let hydrated = state
+                    .store()
+                    .batch()
+                    .accounts(&author_ids)
+                    .reactions(&status_ids)
+                    .run()
+                    .await?;
+                let authors = hydrated.accounts;
+                let reactions = hydrated.reactions.unwrap_or_default();
                 let mut items = Vec::with_capacity(page.items.len());
                 for row in &page.items {
                     if let Some(account) = authors.get(&row.account_id) {
@@ -253,13 +256,16 @@ async fn batch(
                                     .get(&original.account_id)
                                     .map(|original_account| (original, original_account))
                             });
-                        let document = crate::dto::StatusDto::from_row_with_media_and_original(
+                        let mut document = crate::dto::StatusDto::from_row_with_media_and_original(
                             row,
                             account,
                             state.instance(),
                             &[],
                             original,
                         );
+                        if let Some(counts) = reactions.get(&row.id) {
+                            document.reactions.clone_from(counts);
+                        }
                         items.push(
                             serde_json::to_value(document)
                                 .map_err(|error| serialise_error(&error))?,
@@ -305,7 +311,7 @@ async fn status_document(
         },
         None => None,
     };
-    Ok(crate::dto::StatusDto::from_row_with_media_and_original(
+    let mut dto = crate::dto::StatusDto::from_row_with_media_and_original(
         row,
         account,
         state.instance(),
@@ -313,7 +319,13 @@ async fn status_document(
         original
             .as_ref()
             .map(|(original, original_account)| (original, original_account)),
-    ))
+    );
+    let pool = state.store().pool();
+    dto.reactions = statuses::reactions(pool, &row.id).await?;
+    if let Some(reblog) = dto.reblog.as_mut() {
+        reblog.reactions = statuses::reactions(pool, &reblog.id).await?;
+    }
+    Ok(dto)
 }
 
 #[derive(Debug, Deserialize)]

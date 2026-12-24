@@ -101,6 +101,19 @@ fn note_counts(row: &StatusRow, local_reactions: i64) -> (u64, u64, u64) {
     )
 }
 
+/// A Misskey note's `reactionCount` follows the merged map; when a peer reported only a
+/// total without a map, that stored total is the fallback.
+fn reaction_count(reaction_map: &BTreeMap<String, u64>, row: &StatusRow) -> u64 {
+    if reaction_map.is_empty() {
+        note_counts(row, 0).2
+    } else {
+        reaction_map
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add)
+    }
+}
+
 async fn note_for(
     state: &AppState,
     row: &StatusRow,
@@ -138,8 +151,8 @@ async fn note_for(
             )
         })
         .collect();
-    let local_reactions = i64::try_from(reaction_map.values().sum::<u64>()).unwrap_or(i64::MAX);
-    let (renote_count, replies_count, reaction_count) = note_counts(row, local_reactions);
+    let reaction_count = reaction_count(&reaction_map, row);
+    let (renote_count, replies_count, _) = note_counts(row, 0);
     let (renote_id, renote) = match &row.reblog_of_id {
         Some(renote) => match statuses::by_id(state.store().pool(), renote).await? {
             Some(inner)
@@ -705,7 +718,8 @@ async fn show_note(
     Json(body): Json<NoteBody>,
 ) -> ApiResult<Json<Note>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
-    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    let mut row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    crate::remote_counts::refresh_show(&state, &mut row).await;
     let account = state
         .store()
         .account(&row.account_id)
@@ -1006,13 +1020,7 @@ async fn create_reaction(
     let reaction = Reaction::parse(&body.reaction)
         .map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
-    statuses::set_reaction(
-        state.store().pool(),
-        &row.id,
-        &auth.0.account.id,
-        reaction.as_str(),
-    )
-    .await?;
+    crate::reactions::set_for_account(&state, &auth.0.account.id, &row, reaction.as_str()).await?;
     Ok(Json(json!({})))
 }
 
@@ -1032,6 +1040,6 @@ async fn delete_reaction(
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     auth.require_scope("write")?;
     let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
-    statuses::remove_reaction(state.store().pool(), &row.id, &auth.0.account.id).await?;
+    crate::reactions::remove_for_account(&state, &auth.0.account.id, &row).await?;
     Ok(Json(json!({})))
 }

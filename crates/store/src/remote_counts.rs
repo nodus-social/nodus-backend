@@ -7,6 +7,9 @@
 //! beside them, with the same timestamp-and-failure throttle the remote profile backfill
 //! uses.
 
+use std::collections::BTreeMap;
+
+use sqlx::types::Json;
 use sqlx::PgPool;
 
 use crate::statuses::{StatusRow, STATUS_COLUMNS_SIMPLE};
@@ -15,11 +18,15 @@ use crate::statuses::{StatusRow, STATUS_COLUMNS_SIMPLE};
 ///
 /// Every member is optional: a peer that publishes no total leaves it `None`, which keeps
 /// whatever was stored before rather than replacing it with `0`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteStatusCounts {
     pub favourites_count: Option<i64>,
     pub reblogs_count: Option<i64>,
     pub replies_count: Option<i64>,
+    /// The origin's reaction tally keyed by emoji or shortcode. `None` means the answer
+    /// carried no map (a plain `ActivityPub` note or an inline count read), so a refresh
+    /// leaves whatever was stored before.
+    pub reactions: Option<BTreeMap<String, i64>>,
 }
 
 impl RemoteStatusCounts {
@@ -29,6 +36,7 @@ impl RemoteStatusCounts {
         self.favourites_count.is_none()
             && self.reblogs_count.is_none()
             && self.replies_count.is_none()
+            && self.reactions.is_none()
     }
 }
 
@@ -46,6 +54,7 @@ pub async fn save(
              remote_favourites_count = COALESCE($2, remote_favourites_count), \
              remote_reblogs_count = COALESCE($3, remote_reblogs_count), \
              remote_replies_count = COALESCE($4, remote_replies_count), \
+             remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END, \
              remote_counts_at = now(), remote_counts_failed = false \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
@@ -55,6 +64,7 @@ pub async fn save(
         .bind(counts.favourites_count)
         .bind(counts.reblogs_count)
         .bind(counts.replies_count)
+        .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
         .fetch_optional(pool)
         .await
 }
@@ -75,13 +85,15 @@ pub async fn record_inline(
         "UPDATE status SET \
              remote_favourites_count = COALESCE($2, remote_favourites_count), \
              remote_reblogs_count = COALESCE($3, remote_reblogs_count), \
-             remote_replies_count = COALESCE($4, remote_replies_count) \
+             remote_replies_count = COALESCE($4, remote_replies_count), \
+             remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL",
     )
     .bind(status_id)
     .bind(counts.favourites_count)
     .bind(counts.reblogs_count)
     .bind(counts.replies_count)
+    .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
     .execute(pool)
     .await?;
     Ok(())

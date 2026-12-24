@@ -545,6 +545,88 @@ pub async fn deliver_reaction(
     }
 }
 
+/// Tells a remote author (or a local post's remote followers) about an `EmojiReact`.
+///
+/// A reaction on a remote post goes to its remote author's inbox; a reaction on a local
+/// post goes to the post's audience plus the reactor's remote followers when the post is
+/// public, so a peer holding the original sees the chip too. Local authors already have
+/// the row and need no inbox. The activity id is derived from the actor, target and glyph,
+/// so a retried request dedupes on `(inbox_url, activity_id)` instead of delivering twice.
+pub async fn deliver_emoji_reaction(
+    state: &AppState,
+    account_id: &str,
+    status: &StatusRow,
+    reaction: &str,
+    active: bool,
+) {
+    let (Ok(Some(actor_row)), Ok(Some(author))) = (
+        state.store().account(account_id).await,
+        state.store().account(&status.account_id).await,
+    ) else {
+        return;
+    };
+    let mut inboxes = if author.domain.is_some() {
+        match nodus_server_store::delivery::inbox_of(state.store().pool(), &author.id).await {
+            Ok(Some(inbox)) => vec![inbox],
+            _ => Vec::new(),
+        }
+    } else {
+        let mut inboxes = audience_inboxes(state, &status.account_id, status).await;
+        if matches!(status.visibility.as_str(), "public" | "unlisted") {
+            inboxes.extend(follower_inboxes(state, account_id).await);
+        }
+        inboxes
+    };
+    inboxes.sort_unstable();
+    inboxes.dedup();
+    if inboxes.is_empty() {
+        return;
+    }
+    let actor = crate::activitypub::actor_url(state, &actor_row);
+    let target = crate::activitypub::status_url(state, status);
+    let inner = emoji_react(&actor, &target, reaction);
+    let value = if active {
+        inner
+    } else {
+        undo_emoji_react(&actor, &inner)
+    };
+    enqueue(state, account_id, value, inboxes).await;
+}
+
+/// One `EmojiReact` activity carrying its glyph in `content`.
+fn emoji_react(actor: &str, target: &str, reaction: &str) -> Value {
+    let mut activity = Activity::new(ActivityKind::EmojiReact, actor, target);
+    activity
+        .extra
+        .insert("content".to_owned(), Value::String(reaction.to_owned()));
+    let mut value = serde_json::to_value(&activity).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "id".to_owned(),
+            Value::String(format!("{actor}#emoji-reacts/{target}/{reaction}")),
+        );
+    }
+    value
+}
+
+/// An `Undo` wrapping the exact `EmojiReact` it withdraws; its id is derived from the
+/// wrapped activity's id so a repeated removal dedupes as well.
+fn undo_emoji_react(actor: &str, inner: &Value) -> Value {
+    let activity = Activity::new(ActivityKind::Undo, actor, inner.clone());
+    let mut value = serde_json::to_value(&activity).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        let inner_id = inner
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("reaction");
+        map.insert(
+            "id".to_owned(),
+            Value::String(format!("{actor}#undoes/{inner_id}")),
+        );
+    }
+    value
+}
+
 /// Why one delivery attempt failed.
 ///
 /// The status is kept apart from the message because retrying is a decision about the

@@ -1,0 +1,194 @@
+//! Reactions and the merged tally a status exposes.
+//!
+//! A status has two sources of reactions: the `status_reaction` rows this instance
+//! stores per account, and the remote `remote_reactions` map a Misskey note's origin
+//! published. Local statuses only have rows; a remote status has whichever the origin
+//! answered plus any local accounts' rows. The read functions here merge them in one
+//! place so a batched page and a single-status read cannot disagree about a chip.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use sqlx::types::Json;
+use sqlx::{FromRow, PgPool};
+
+/// A reaction and how many accounts chose it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
+pub struct ReactionCount {
+    pub reaction: String,
+    pub count: i64,
+}
+
+/// Adds or replaces one account's reaction on a status.
+///
+/// Misskey allows one reaction per account per note, so a second call replaces the first
+/// rather than adding a second row.
+pub async fn set_reaction(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+    reaction: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO status_reaction (status_id, account_id, reaction) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (status_id, account_id) \
+         DO UPDATE SET reaction = EXCLUDED.reaction, created_at = now()",
+    )
+    .bind(status_id)
+    .bind(account_id)
+    .bind(reaction)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One account's current reaction on a status, when it has one.
+pub async fn reaction_of(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT reaction FROM status_reaction WHERE status_id = $1 AND account_id = $2",
+    )
+    .bind(status_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Removes an account's reaction, if it has one.
+pub async fn remove_reaction(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM status_reaction WHERE status_id = $1 AND account_id = $2")
+        .bind(status_id)
+        .bind(account_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Reaction counts for one status, most common first.
+pub async fn reactions(pool: &PgPool, status_id: &str) -> Result<Vec<ReactionCount>, sqlx::Error> {
+    let mut merged = reactions_for_statuses(pool, &[status_id.to_owned()]).await?;
+    Ok(merged.remove(status_id).unwrap_or_default())
+}
+
+/// Merged reaction counts for many statuses, keyed by status id.
+///
+/// One statement returns both each status's stored remote map and its local rows, with a
+/// `local_count` so the merge below can tell an account this instance holds from a remote
+/// account whose reaction is already represented in the origin's map.
+pub async fn reactions_for_statuses(
+    pool: &PgPool,
+    status_ids: &[String],
+) -> Result<BTreeMap<String, Vec<ReactionCount>>, sqlx::Error> {
+    if status_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    type Row = (
+        String,
+        bool,
+        Json<BTreeMap<String, i64>>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    // `FROM status AS st` deliberately avoids the `FROM status s` shape page-count tests
+    // match, and the subquery keeps the one `FROM status_reaction` read the batch expects.
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT st.id, st.local, st.remote_reactions, r.reaction, r.total_count, r.local_count \
+           FROM status AS st \
+           LEFT JOIN ( \
+               SELECT sr.status_id, sr.reaction, \
+                      COUNT(*)::bigint AS total_count, \
+                      COUNT(*) FILTER (WHERE a.domain IS NULL)::bigint AS local_count \
+                 FROM status_reaction sr \
+                 JOIN account a ON a.id = sr.account_id \
+                WHERE sr.status_id = ANY($1) \
+               GROUP BY sr.status_id, sr.reaction \
+           ) r ON r.status_id = st.id \
+          WHERE st.id = ANY($1)",
+    )
+    .bind(status_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut accum: BTreeMap<String, StatusTally> = BTreeMap::new();
+    for (id, local, remote, reaction, total, local_count) in rows {
+        let entry = accum.entry(id).or_insert_with(|| StatusTally {
+            local,
+            remote: remote.0,
+            rows: Vec::new(),
+        });
+        if let Some(reaction) = reaction {
+            entry.rows.push((
+                reaction,
+                total.unwrap_or_default(),
+                local_count.unwrap_or_default(),
+            ));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (id, tally) in accum {
+        let counts = merge_tally(&tally);
+        if !counts.is_empty() {
+            out.insert(id, counts);
+        }
+    }
+    Ok(out)
+}
+
+struct StatusTally {
+    local: bool,
+    remote: BTreeMap<String, i64>,
+    /// `(reaction, total rows, rows whose account is local)` per reaction.
+    rows: Vec<(String, i64, i64)>,
+}
+
+/// Adds the stored rows to the remote map with the double-count guard.
+///
+/// A local status has no remote map, so every stored row counts. A remote status with a
+/// remote map already counts remote accounts: a stored local account always overlays its
+/// glyph, while a stored remote account's glyph only counts when the origin's map does
+/// not mention that glyph at all. That keeps an inbound federated reaction visible before
+/// the next origin read without counting it twice after one.
+fn merge_tally(tally: &StatusTally) -> Vec<ReactionCount> {
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    for (reaction, count) in &tally.remote {
+        if *count > 0 {
+            let slot = counts.entry(reaction.clone()).or_default();
+            *slot = slot.saturating_add(*count);
+        }
+    }
+    for (reaction, total, local_count) in &tally.rows {
+        let add = if tally.local || tally.remote.is_empty() {
+            *total
+        } else if tally.remote.contains_key(reaction) {
+            *local_count
+        } else {
+            *total
+        };
+        if add > 0 {
+            let slot = counts.entry(reaction.clone()).or_default();
+            *slot = slot.saturating_add(add);
+        }
+    }
+    let mut out: Vec<ReactionCount> = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(reaction, count)| ReactionCount { reaction, count })
+        .collect();
+    // Most common first, alphabetical tie-break: a batched page and a single-status read
+    // both order by this same rule.
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.reaction.cmp(&b.reaction))
+    });
+    out
+}

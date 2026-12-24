@@ -173,7 +173,7 @@ impl Batch<'_> {
         tx.commit().await?;
         for op in &self.optional {
             let OptionalOp::Reactions(ids) = op;
-            outcome.reactions = fetch_reactions(self.store.pool(), ids)
+            outcome.reactions = crate::reactions::reactions_for_statuses(self.store.pool(), ids)
                 .await
                 .map_err(Into::into);
         }
@@ -217,7 +217,6 @@ async fn fetch_accounts<'e>(
         .await?;
     Ok(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
 }
-
 async fn fetch_media<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     status_ids: &[String],
@@ -235,28 +234,6 @@ async fn fetch_media<'e>(
         if let Some(status_id) = row.status_id.clone() {
             map.entry(status_id).or_default().push(row);
         }
-    }
-    Ok(map)
-}
-
-async fn fetch_reactions<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-    status_ids: &[String],
-) -> Result<RowMap<Vec<ReactionCount>>, sqlx::Error> {
-    let mut map: RowMap<Vec<ReactionCount>> = RowMap::new();
-    // Per-status ordering matches `statuses::reactions`, so a batched page and a single-status page cannot disagree about "most common first".
-    let rows = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT status_id, reaction, COUNT(*)::bigint AS count FROM status_reaction \
-          WHERE status_id = ANY($1) GROUP BY status_id, reaction \
-          ORDER BY status_id, count DESC, reaction ASC",
-    )
-    .bind(status_ids)
-    .fetch_all(executor)
-    .await?;
-    for (status_id, reaction, count) in rows {
-        map.entry(status_id)
-            .or_default()
-            .push(ReactionCount { reaction, count });
     }
     Ok(map)
 }

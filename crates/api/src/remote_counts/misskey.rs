@@ -6,8 +6,11 @@
 //! recognised by that URL shape is asked for through the instance's own JSON API first;
 //! a host that does not answer that API falls back to the `ActivityPub` document.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
+use nodus_server_sdk::misskey::Reaction;
 use nodus_server_store::remote_counts::RemoteStatusCounts;
 
 use crate::backfill::Budget;
@@ -15,6 +18,11 @@ use crate::remote::{self, Signer};
 
 /// The path Misskey answers a single-note lookup on.
 const SHOW_NOTE_PATH: &str = "/api/notes/show";
+/// The most reaction entries one answer may contribute; a peer cannot turn one note
+/// into an unbounded JSON map in our row.
+const MAX_REACTION_ENTRIES: usize = 128;
+/// The highest count one reaction may contribute, capped before storage.
+const MAX_REACTION_COUNT: i64 = 1_000_000_000;
 
 /// The three parts of a Misskey note URI this module needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,33 +104,80 @@ pub(super) async fn show_note(
 /// carry only the `reactions` map, whose values are summed instead. A member the answer
 /// does not carry stays `None`, so the caller keeps what it already had rather than `0`.
 pub(super) fn shown_note(answer: &Value) -> RemoteStatusCounts {
+    let reactions = parse_reactions(answer.get("reactions"));
     RemoteStatusCounts {
         favourites_count: reaction_total(answer),
         reblogs_count: count(answer, "renoteCount"),
         replies_count: count(answer, "repliesCount"),
+        reactions,
     }
 }
 
 fn reaction_total(answer: &Value) -> Option<i64> {
-    count(answer, "reactionCount").or_else(|| reactions_sum(answer.get("reactions")))
+    count(answer, "reactionCount").or_else(|| {
+        parse_reactions(answer.get("reactions"))
+            .as_ref()
+            .and_then(reactions_sum)
+    })
 }
 
-/// The sum of a `reactions` map's counts, or of an array of numeric counts.
-fn reactions_sum(value: Option<&Value>) -> Option<i64> {
-    let values: Vec<&Value> = match value? {
-        Value::Object(map) => map.values().collect(),
-        Value::Array(items) => items.iter().collect(),
-        _ => return None,
-    };
-    let mut total = 0_i64;
-    let mut any = false;
-    for value in values {
-        if let Some(count) = non_negative(value) {
-            total = total.saturating_add(count);
-            any = true;
-        }
+/// Parses a Misskey `reactions` object: safe emoji or shortcode keys and positive counts.
+///
+/// Invalid keys and non-positive/non-integer values are dropped rather than rejecting the
+/// whole answer; the control-character and markup checks match [`Reaction::parse`], and a
+/// `:name@.:` custom shortcode Misskey uses for local emoji is accepted as well.
+fn parse_reactions(value: Option<&Value>) -> Option<BTreeMap<String, i64>> {
+    let map = value?.as_object()?;
+    let mut entries: Vec<(String, i64)> = map
+        .iter()
+        .filter_map(|(reaction, count)| {
+            let count = count.as_i64()?;
+            if count <= 0 {
+                return None;
+            }
+            let count = count.min(MAX_REACTION_COUNT);
+            reaction_key_safe(reaction).then(|| (reaction.clone(), count))
+        })
+        .collect();
+    if map.is_empty() {
+        return Some(BTreeMap::new());
     }
-    any.then_some(total)
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(MAX_REACTION_ENTRIES);
+    Some(entries.into_iter().collect())
+}
+
+/// The sum of parsed reactions counts, or `None` when the map carried none.
+fn reactions_sum(reactions: &BTreeMap<String, i64>) -> Option<i64> {
+    (!reactions.is_empty()).then(|| reactions.values().copied().fold(0_i64, i64::saturating_add))
+}
+
+fn reaction_key_safe(reaction: &str) -> bool {
+    if reaction.is_empty() || reaction.len() > 64 {
+        return false;
+    }
+    if reaction.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '<' | '>' | '"' | '\'' | '&')
+    }) {
+        return false;
+    }
+    if let Some(shortcode) = reaction
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':'))
+    {
+        let name = shortcode.split('@').next().unwrap_or_default();
+        return !name.is_empty()
+            && shortcode.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '_' | '-' | '+' | '@' | '.')
+            });
+    }
+    Reaction::parse(reaction).is_ok()
 }
 
 fn count(answer: &Value, key: &str) -> Option<i64> {
