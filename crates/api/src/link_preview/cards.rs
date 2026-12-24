@@ -70,6 +70,10 @@ pub(crate) struct StatusPreviewStatus {
     /// Absent on a sensitive target and when the post has no media.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media_attachments: Vec<PreviewMedia>,
+    /// Custom emoji the status and its author declare, so a preview card draws the same
+    /// pictures in the snippet as the full post does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub emojis: Vec<serde_json::Value>,
 }
 
 /// One attachment carried by a `"status"` preview card.
@@ -297,6 +301,7 @@ pub(super) fn status_card(
     instance: &InstanceConfig,
     image: Option<String>,
     media_attachments: Vec<PreviewMedia>,
+    emojis: Vec<serde_json::Value>,
 ) -> PreviewCard {
     let account_dto = AccountDto::from_row(account, instance);
     let url = crate::dto::status_url(row, account, instance, None);
@@ -342,6 +347,7 @@ pub(super) fn status_card(
         visibility: row.visibility.clone(),
         account: account_dto.clone(),
         media_attachments,
+        emojis,
     };
     PreviewCard {
         url: url.clone(),

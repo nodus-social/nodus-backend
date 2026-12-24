@@ -93,6 +93,7 @@ async fn resolve_status_card(
                 .first()
                 .map(|first| first.preview_url.clone())
                 .filter(|url| !url.is_empty());
+            let emojis = preview_emojis(state, &row).await;
             ResolvedCard {
                 card: Some(cards::status_card(
                     &row,
@@ -100,6 +101,7 @@ async fn resolve_status_card(
                     state.instance(),
                     image,
                     media,
+                    emojis,
                 )),
                 failed: false,
             }
@@ -341,5 +343,27 @@ async fn preview_media(state: &AppState, row: &StatusRow) -> Vec<cards::PreviewM
                 sensitive: media.sensitive,
             }
         })
+        .collect()
+}
+
+/// The custom emoji the previewed status declares, in the DTO's emoji shape.
+async fn preview_emojis(state: &AppState, row: &StatusRow) -> Vec<serde_json::Value> {
+    let mut emojis =
+        match nodus_server_store::statuses::emojis_of(state.store().pool(), &row.id).await {
+            Ok(list) => list,
+            Err(_) => Vec::new(),
+        };
+    if let Ok(extra) =
+        nodus_server_store::statuses::reaction_emojis_of(state.store().pool(), &row.id).await
+    {
+        for emoji in extra {
+            if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
+                emojis.push(emoji);
+            }
+        }
+    }
+    emojis
+        .into_iter()
+        .map(|emoji| crate::emoji::dto_entry(&emoji.shortcode, &emoji.url))
         .collect()
 }
