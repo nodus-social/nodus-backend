@@ -91,6 +91,15 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
     let emojis = serde_json::json!([
         { "shortcode": "nsfw", "url": "https://remote.test/emoji/nsfw.png" }
     ]);
+    let roles = serde_json::json!([
+        {
+            "name": "1年生",
+            "color": null,
+            "icon_url": null,
+            "description": "Misskey.ioを使い始めて0年経過",
+            "badge": true
+        }
+    ]);
     let row = accounts::save_remote_backfill(
         &pool,
         &id,
@@ -106,6 +115,7 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
             locked: Some(true),
             bot: Some(false),
             emojis: Some(&emojis),
+            roles: Some(&roles),
         },
     )
     .await
@@ -117,6 +127,7 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
     assert_eq!(row.remote_statuses_count, Some(1_006));
     assert_eq!(row.fields, fields);
     assert_eq!(row.emojis, emojis);
+    assert_eq!(row.roles, roles);
     assert_eq!(row.display_name, "Café");
     assert_eq!(row.note, "<p>hi</p>");
     assert_eq!(
@@ -136,12 +147,16 @@ async fn a_backfill_that_names_nothing_keeps_what_was_stored(pool: PgPool) {
     let fields = serde_json::json!([
         { "name": "pixiv", "value": "https://example.test/px", "verified_at": null }
     ]);
+    let roles = serde_json::json!([
+        { "name": "Member", "color": null, "icon_url": null, "description": "", "badge": false }
+    ]);
     accounts::save_remote_backfill(
         &pool,
         &id,
         &RemoteBackfill {
             followers_count: Some(12),
             fields: Some(&fields),
+            roles: Some(&roles),
             display_name: Some("Café"),
             ..RemoteBackfill::default()
         },
@@ -167,6 +182,7 @@ async fn a_backfill_that_names_nothing_keeps_what_was_stored(pool: PgPool) {
     assert_eq!(row.remote_following_count, None);
     assert_eq!(row.remote_statuses_count, Some(5));
     assert_eq!(row.fields, fields);
+    assert_eq!(row.roles, roles, "an omitted role list keeps stored roles");
     assert_eq!(row.display_name, "Café");
 }
 
@@ -231,6 +247,7 @@ async fn a_local_account_is_never_written_through_the_remote_path(pool: PgPool) 
     assert!(!row.remote_backfill_failed);
     assert_eq!(row.remote_outbox_next, None);
     assert!(!row.remote_outbox_failed);
+    assert_eq!(row.roles, serde_json::json!([]));
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -416,4 +433,66 @@ async fn a_profile_update_replaces_emojis_and_leaves_them_alone_when_omitted(poo
     .expect("clear emojis")
     .expect("remote account");
     assert_eq!(cleared.emojis, cleared_emojis);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_profile_update_replaces_roles_and_leaves_them_alone_when_omitted(pool: PgPool) {
+    let id = seed_remote(&pool, ACTOR).await;
+    let roles = serde_json::json!([
+        {
+            "name": "1年生",
+            "color": "#ff0000",
+            "icon_url": "https://remote.test/roles/first.png",
+            "description": "first year",
+            "badge": true
+        }
+    ]);
+    let row = accounts::update_remote_profile(
+        &pool,
+        ACTOR,
+        &accounts::RemoteProfile {
+            roles: Some(&roles),
+            ..accounts::RemoteProfile::default()
+        },
+    )
+    .await
+    .expect("update profile")
+    .expect("remote account");
+    assert_eq!(row.roles, roles);
+    assert_eq!(row.id, id);
+
+    let kept = accounts::update_remote_profile(&pool, ACTOR, &accounts::RemoteProfile::default())
+        .await
+        .expect("update profile without roles")
+        .expect("remote account");
+    assert_eq!(kept.roles, roles, "an omitted role list is not cleared");
+
+    let replaced = serde_json::json!([
+        {
+            "name": "Member",
+            "color": null,
+            "icon_url": null,
+            "description": "",
+            "badge": false
+        }
+    ]);
+    let set = accounts::set_roles(&pool, ACTOR, &replaced)
+        .await
+        .expect("set roles")
+        .expect("remote account");
+    assert_eq!(set.roles, replaced);
+
+    let cleared_roles = serde_json::json!([]);
+    let cleared = accounts::update_remote_profile(
+        &pool,
+        ACTOR,
+        &accounts::RemoteProfile {
+            roles: Some(&cleared_roles),
+            ..accounts::RemoteProfile::default()
+        },
+    )
+    .await
+    .expect("clear roles")
+    .expect("remote account");
+    assert_eq!(cleared.roles, cleared_roles);
 }

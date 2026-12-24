@@ -161,7 +161,7 @@ fn sanitize_shortcode(raw: &str) -> Option<String> {
 
 /// A URL a browser may load an emoji from: `http`/`https` (plain `http` only for a
 /// configured insecure peer), no credentials, capped.
-fn sanitize_url(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > CUSTOM_EMOJI_URL_MAX_BYTES {
         return None;

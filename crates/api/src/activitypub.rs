@@ -788,6 +788,15 @@ fn delete_target_id(activity: &Activity) -> Option<&str> {
     }
 }
 
+/// Whether an actor document carries Misskey's extension keys.
+///
+/// The SDK's `Actor` parser consumes `@context`, so a Misskey actor that only names its
+/// namespace there cannot be recognised after parsing; the `_misskey_*` keys are the
+/// marker Misskey puts on its actor documents and the only one left in `extra`.
+fn actor_marks_misskey(actor: &Actor) -> bool {
+    actor.extra.keys().any(|key| key.starts_with("_misskey_"))
+}
+
 /// The actor URIs a document redirects to, as `alsoKnownAs`.
 fn also_known_as(actor: &Actor) -> Vec<String> {
     let Some(value) = actor.extra.get("alsoKnownAs") else {
@@ -938,6 +947,13 @@ pub async fn apply_actor_refresh(
         .as_deref()
         .filter(|url| validate_remote_url(url).is_ok());
     let emojis = crate::emoji::stored(&crate::emoji::from_tags(actor.extra.get("tag")));
+    let roles = if let Some(roles) = crate::roles::from_actor_extra(&actor.extra) {
+        Some(crate::roles::stored(&roles))
+    } else if actor_marks_misskey(actor) {
+        crate::backfill::misskey_roles(state, existing).await
+    } else {
+        None
+    };
     let mut changed = Vec::new();
     if existing.display_name != display_name {
         changed.push("display_name".to_owned());
@@ -947,6 +963,9 @@ pub async fn apply_actor_refresh(
     }
     if existing.emojis != emojis {
         changed.push("emojis".to_owned());
+    }
+    if roles.as_ref().is_some_and(|roles| existing.roles != *roles) {
+        changed.push("roles".to_owned());
     }
     if let Some(url) = avatar_url {
         if existing.avatar_url.as_deref() != Some(url) {
@@ -967,6 +986,7 @@ pub async fn apply_actor_refresh(
             avatar_url,
             header_url,
             emojis: Some(&emojis),
+            roles: roles.as_ref(),
         },
     )
     .await?
@@ -1005,6 +1025,8 @@ async fn update_remote_actor_document(
         .and_then(Value::as_str)
         .map(crate::html::sanitize_html);
     let emojis = crate::emoji::stored(&crate::emoji::from_tags(value.get("tag")));
+    let roles =
+        crate::roles::from_actor_extra(&actor.extra).map(|roles| crate::roles::stored(&roles));
     let updated = accounts::update_remote_profile(
         state.store().pool(),
         &actor.id,
@@ -1020,6 +1042,7 @@ async fn update_remote_actor_document(
                 .as_deref()
                 .filter(|url| validate_remote_url(url).is_ok()),
             emojis: Some(&emojis),
+            roles: roles.as_ref(),
         },
     )
     .await?;
@@ -1427,6 +1450,14 @@ async fn upsert_remote_actor(
     let row = accounts::set_emojis(state.store().pool(), actor_url, &emojis)
         .await?
         .unwrap_or(row);
+    let row = if let Some(roles) = crate::roles::from_actor_extra(&actor.extra) {
+        let roles = crate::roles::stored(&roles);
+        accounts::set_roles(state.store().pool(), actor_url, &roles)
+            .await?
+            .unwrap_or(row)
+    } else {
+        row
+    };
     Ok(
         accounts::set_also_known_as(state.store().pool(), actor_url, &also_known_as(actor))
             .await?
@@ -3951,6 +3982,100 @@ mod tests {
                 .expect("apply actor refresh");
             assert!(changed.contains(&"emojis".to_owned()));
             assert_eq!(refreshed.emojis, serde_json::json!([]));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_actor_update_and_refresh_carry_roles_and_keep_them_when_omitted() {
+        with_isolated_state(|store, state| async move {
+            let actor_url = "https://remote.test/users/role_editor";
+            let existing = seed_remote(&store, actor_url).await;
+            let document = serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "role_editor",
+                "name": "Role Editor",
+                "roles": [{
+                    "id": "r1",
+                    "name": "1年生",
+                    "color": null,
+                    "iconUrl": null,
+                    "description": "Misskey.ioを使い始めて0年経過",
+                    "displayOrder": 0
+                }],
+                "badgeRoles": [{
+                    "id": "r1",
+                    "name": "1年生",
+                    "color": null,
+                    "iconUrl": null,
+                    "description": "Misskey.ioを使い始めて0年経過",
+                    "displayOrder": 0
+                }]
+            });
+            let activity = Activity::new(ActivityKind::Update, actor_url.to_owned(), document);
+
+            ingest_activity(&state, &activity)
+                .await
+                .expect("ingest actor update");
+            let row = accounts::by_uri(store.pool(), actor_url)
+                .await
+                .expect("lookup")
+                .expect("stored account");
+            assert_eq!(row.id, existing.id);
+            assert_eq!(
+                row.roles,
+                serde_json::json!([{
+                    "name": "1年生",
+                    "color": null,
+                    "icon_url": null,
+                    "description": "Misskey.ioを使い始めて0年経過",
+                    "badge": true
+                }])
+            );
+            let body =
+                serde_json::to_value(crate::dto::AccountDto::from_row(&row, state.instance()))
+                    .expect("serialize account dto");
+            assert_eq!(body["roles"][0]["name"], "1年生");
+            assert_eq!(body["roles"][0]["badge"], true);
+
+            let refreshed = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "role_editor",
+                "name": "Role Editor",
+                "roles": [{
+                    "id": "r2",
+                    "name": "Member",
+                    "color": "#abc",
+                    "iconUrl": "https://remote.test/roles/member.png",
+                    "description": "plain",
+                    "displayOrder": 1
+                }]
+            }))
+            .expect("parse refreshed actor");
+            let (changed, updated) = apply_actor_refresh(&state, &row, &refreshed)
+                .await
+                .expect("apply actor refresh");
+            assert!(changed.contains(&"roles".to_owned()));
+            assert_eq!(updated.roles[0]["name"], "Member");
+            assert_eq!(updated.roles[0]["badge"], false);
+
+            let without_roles = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "role_editor",
+                "name": "Role Editor"
+            }))
+            .expect("parse actor without roles");
+            let (changed, kept) = apply_actor_refresh(&state, &updated, &without_roles)
+                .await
+                .expect("apply actor refresh without roles");
+            assert!(!changed.contains(&"roles".to_owned()));
+            assert_eq!(
+                kept.roles, updated.roles,
+                "an actor document without roles leaves the stored roles alone"
+            );
         })
         .await;
     }

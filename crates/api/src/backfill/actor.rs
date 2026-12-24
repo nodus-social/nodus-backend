@@ -15,6 +15,7 @@ use crate::emoji::{self, CustomEmoji};
 use crate::error::ApiResult;
 use crate::profile_fields::{PROFILE_FIELDS_MAX, PROFILE_FIELD_MAX_CHARS};
 use crate::remote::Signer;
+use crate::roles::{self, AccountRole};
 use crate::state::AppState;
 
 /// One profile property row, reduced to the plain text a profile field holds.
@@ -35,6 +36,8 @@ pub(super) struct ActorFacts {
     pub(super) bot: bool,
     pub(super) fields: Vec<ProfileRow>,
     pub(super) emojis: Vec<CustomEmoji>,
+    /// Roles a top-level actor extension published, when one carries them.
+    pub(super) roles: Option<Vec<AccountRole>>,
     pub(super) followers: Option<String>,
     pub(super) following: Option<String>,
     pub(super) outbox: Option<String>,
@@ -83,12 +86,24 @@ pub(super) async fn fetch_and_store(
         |shown| emoji::merge(&facts.emojis, &shown.emojis),
     );
     let stored_emojis = emoji::stored(&account_emojis);
+    let account_roles = if facts.misskey {
+        shown
+            .as_ref()
+            .and_then(|shown| shown.roles.clone())
+            .or(facts.roles)
+    } else {
+        // A Mastodon actor has no roles/tags; an explicit empty list clears any stale
+        // roles if the account previously resolved as a Misskey profile.
+        Some(facts.roles.unwrap_or_default())
+    };
+    let stored_roles = account_roles.as_ref().map(|roles| roles::stored(roles));
     let found = RemoteBackfill {
         followers_count: followers,
         following_count: following,
         statuses_count: statuses,
         fields: fields.as_ref(),
         emojis: Some(&stored_emojis),
+        roles: stored_roles.as_ref(),
         display_name: non_empty(&facts.display_name),
         // A peer that publishes no summary but describes itself through its API still has
         // a bio; the answer's description is already escaped.
@@ -180,6 +195,7 @@ pub(super) fn actor_facts(document: &Value, host: &str) -> ActorFacts {
         ),
         fields: profile_rows(document.get("attachment")),
         emojis: emoji::from_tags(document.get("tag")),
+        roles: document.as_object().and_then(roles::from_actor_extra),
         followers: collection_url(document.get("followers")),
         following: collection_url(document.get("following")),
         outbox: collection_url(document.get("outbox")),

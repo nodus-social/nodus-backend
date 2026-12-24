@@ -1,0 +1,242 @@
+//! Parsing, sanitisation and DTO shape of Misskey account roles/tags.
+
+use serde_json::{json, Map};
+
+use super::{
+    dto_list, from_actor_extra, from_misskey_show, stored, AccountRole, ACCOUNT_ROLES_MAX_COUNT,
+    ACCOUNT_ROLE_DESCRIPTION_MAX_CHARS, ACCOUNT_ROLE_NAME_MAX_CHARS,
+};
+
+fn answer() -> serde_json::Value {
+    json!({
+        "roles": [
+            {
+                "id": "r2",
+                "name": "Member",
+                "color": "#abc",
+                "iconUrl": "https://misskey.test/roles/member.png",
+                "description": "Regular member",
+                "displayOrder": 20
+            },
+            {
+                "id": "r1",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 10
+            }
+        ],
+        "badgeRoles": [
+            {
+                "id": "r1",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 10
+            },
+            {
+                "id": "r0",
+                "name": "Badge Only",
+                "color": "#00FF00",
+                "iconUrl": "https://misskey.test/roles/badge.png",
+                "description": "Only in badgeRoles",
+                "displayOrder": 5
+            }
+        ]
+    })
+}
+
+#[test]
+fn roles_and_badge_roles_merge_dedupe_and_sort_by_display_order() {
+    let roles = from_misskey_show(&answer()).expect("the answer carries role lists");
+    assert_eq!(roles.len(), 3, "the role shared by both lists appears once");
+    assert_eq!(
+        roles,
+        vec![
+            AccountRole {
+                name: "Badge Only".to_owned(),
+                color: Some("#00FF00".to_owned()),
+                icon_url: Some("https://misskey.test/roles/badge.png".to_owned()),
+                description: "Only in badgeRoles".to_owned(),
+                badge: true,
+            },
+            AccountRole {
+                name: "1年生".to_owned(),
+                color: None,
+                icon_url: None,
+                description: "Misskey.ioを使い始めて0年経過".to_owned(),
+                badge: true,
+            },
+            AccountRole {
+                name: "Member".to_owned(),
+                color: Some("#abc".to_owned()),
+                icon_url: Some("https://misskey.test/roles/member.png".to_owned()),
+                description: "Regular member".to_owned(),
+                badge: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn absent_lists_keep_stored_roles_but_empty_lists_clear_them() {
+    assert_eq!(from_misskey_show(&json!({ "username": "user" })), None);
+    assert_eq!(
+        from_misskey_show(&json!({ "roles": [], "badgeRoles": [] })),
+        Some(Vec::new())
+    );
+    let only_badges = from_misskey_show(&json!({
+        "badgeRoles": [{ "id": "b", "name": "Badge" }]
+    }))
+    .expect("badgeRoles alone is a role list");
+    assert_eq!(
+        only_badges,
+        vec![AccountRole {
+            name: "Badge".to_owned(),
+            color: None,
+            icon_url: None,
+            description: String::new(),
+            badge: true,
+        }]
+    );
+}
+
+#[test]
+fn unsafe_colors_urls_and_names_are_sanitised() {
+    let roles = from_misskey_show(&json!({
+        "roles": [
+            {
+                "id": "ok",
+                "name": "  <b>Staff</b> & Friends  ",
+                "color": "#A1B2C3",
+                "iconUrl": "https://misskey.test/roles/staff.png",
+                "description": "<p>Hi <script>alert(1)</script>&amp; bye</p>"
+            },
+            {
+                "id": "bad-urls",
+                "name": "Bad URLs",
+                "color": "red; background:url(javascript:alert(1))",
+                "iconUrl": "javascript:alert(1)",
+                "description": 42
+            },
+            {
+                "id": "creds",
+                "name": "Credentialed",
+                "color": "#12345",
+                "iconUrl": "https://user:pass@misskey.test/roles/cred.png",
+                "description": "kept"
+            },
+            {
+                "id": "data",
+                "name": "Data URL",
+                "color": "",
+                "iconUrl": "data:image/png;base64,AAAA",
+                "description": "kept"
+            },
+            { "id": "empty-name", "name": "   ", "description": "dropped" }
+        ]
+    }))
+    .expect("role list");
+
+    assert_eq!(roles.len(), 4, "the empty-named role is dropped");
+    assert_eq!(roles[0].name, "Staff &amp; Friends");
+    assert_eq!(roles[0].color.as_deref(), Some("#A1B2C3"));
+    assert_eq!(
+        roles[0].icon_url.as_deref(),
+        Some("https://misskey.test/roles/staff.png")
+    );
+    assert_eq!(roles[0].description, "Hi &amp; bye");
+    assert_eq!(roles[1].color, None);
+    assert_eq!(roles[1].icon_url, None);
+    assert_eq!(roles[1].description, "");
+    assert_eq!(roles[2].name, "Credentialed");
+    assert_eq!(roles[2].color, None, "a five-digit hex is not a colour");
+    assert_eq!(roles[2].icon_url, None, "a credentialed URL is dropped");
+    assert_eq!(roles[3].name, "Data URL");
+    assert_eq!(roles[3].color, None);
+    assert_eq!(roles[3].icon_url, None);
+}
+
+#[test]
+fn names_and_descriptions_are_capped() {
+    let long_name = "n".repeat(ACCOUNT_ROLE_NAME_MAX_CHARS + 20);
+    let long_description = "d".repeat(ACCOUNT_ROLE_DESCRIPTION_MAX_CHARS + 20);
+    let roles = from_misskey_show(&json!({
+        "roles": [
+            { "name": long_name, "description": long_description }
+        ]
+    }))
+    .expect("role list");
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0].name.chars().count(), ACCOUNT_ROLE_NAME_MAX_CHARS);
+    assert_eq!(
+        roles[0].description.chars().count(),
+        ACCOUNT_ROLE_DESCRIPTION_MAX_CHARS
+    );
+}
+
+#[test]
+fn roles_are_capped_after_sorting_and_missing_order_comes_last() {
+    let mut roles: Vec<serde_json::Value> = (0..ACCOUNT_ROLES_MAX_COUNT + 20)
+        .rev()
+        .map(|index| json!({ "id": format!("r{index}"), "name": format!("Role {index}"), "displayOrder": index }))
+        .collect();
+    roles.push(json!({ "id": "no-order", "name": "No Order" }));
+    let merged = from_misskey_show(&json!({ "roles": roles })).expect("role list");
+    assert_eq!(merged.len(), ACCOUNT_ROLES_MAX_COUNT);
+    assert_eq!(
+        merged[0].name, "Role 0",
+        "a low displayOrder beyond the cap still sorts first"
+    );
+    assert!(
+        merged.iter().all(|role| role.name != "No Order"),
+        "an entry without displayOrder sorts after every ordered role"
+    );
+}
+
+#[test]
+fn stored_json_and_dto_share_the_documented_shape() {
+    let roles = from_misskey_show(&answer()).expect("role list");
+    let stored = stored(&roles);
+    assert_eq!(
+        stored[0],
+        json!({
+            "name": "Badge Only",
+            "color": "#00FF00",
+            "icon_url": "https://misskey.test/roles/badge.png",
+            "description": "Only in badgeRoles",
+            "badge": true,
+        })
+    );
+    assert_eq!(
+        dto_list(&stored),
+        stored.as_array().expect("stored array").clone()
+    );
+    assert_eq!(
+        dto_list(&json!([{ "name": "" }, { "description": "no name" }])),
+        Vec::<serde_json::Value>::new()
+    );
+}
+
+#[test]
+fn an_actor_extension_uses_the_same_role_shape() {
+    let mut extra = Map::new();
+    extra.insert(
+        "roles".to_owned(),
+        json!([{ "name": "Extended", "color": "#fff", "displayOrder": 1 }]),
+    );
+    let roles = from_actor_extra(&extra).expect("extension roles");
+    assert_eq!(
+        roles,
+        vec![AccountRole {
+            name: "Extended".to_owned(),
+            color: Some("#fff".to_owned()),
+            icon_url: None,
+            description: String::new(),
+            badge: false,
+        }]
+    );
+    assert_eq!(from_actor_extra(&Map::new()), None);
+}

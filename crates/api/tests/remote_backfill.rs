@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
 use outbox_peer::{announce, announce_embedded, start_outbox_peer};
-use support::{json_of, run_db_test, send_anon};
+use support::{create_account, json_of, run_db_test, send_anon};
 
 /// The peer name the tests allow: a dot, a name, and an `/etc/hosts` alias for loopback.
 const PEER: &str = "localhost.localdomain";
@@ -65,6 +65,8 @@ async fn start_peer() -> (String, Arc<AtomicUsize>) {
     let actor_reads = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/users/alice", get(actor))
+        .route("/users/misskey", get(misskey_actor))
+        .route("/api/users/show", post(misskey_show_user))
         .route("/users/alice/followers", get(followers))
         .route("/users/alice/following", get(following))
         .route("/users/alice/outbox", get(outbox))
@@ -97,6 +99,67 @@ async fn actor(State(peer): State<Peer>) -> Json<Value> {
             { "type": "Emoji", "name": ":nsfw:", "icon": { "type": "Image", "url": "https://cdn.remote.test/emoji/nsfw.png" } }
         ],
         "publicKey": { "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" }
+    }))
+}
+
+async fn misskey_actor(State(peer): State<Peer>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/misskey", peer.base),
+        "type": "Person",
+        "preferredUsername": "misskey",
+        "name": "Misskey User",
+        "summary": "<p>Hello from Misskey</p>",
+        "inbox": format!("{}/users/misskey/inbox", peer.base),
+        "followers": format!("{}/users/misskey/followers", peer.base),
+        "following": format!("{}/users/misskey/following", peer.base),
+        "outbox": format!("{}/users/misskey/outbox", peer.base),
+        "attachment": [
+            { "type": "PropertyValue", "name": "FANBOX", "value": "https://example.test/fanbox" }
+        ],
+        "_misskey_theme": "dark",
+        "publicKey": { "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" }
+    }))
+}
+
+async fn misskey_show_user() -> Json<Value> {
+    Json(json!({
+        "username": "misskey",
+        "host": null,
+        "description": "Coffee & <tea>",
+        "followersCount": 12,
+        "followingCount": 34,
+        "notesCount": 1_006,
+        "fields": [
+            { "name": "FANBOX", "value": "https://example.test/fanbox" }
+        ],
+        "roles": [
+            {
+                "id": "9ddb0r6efm",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 0
+            },
+            {
+                "id": "member",
+                "name": "Member",
+                "color": "#abc",
+                "iconUrl": "javascript:alert(1)",
+                "description": "plain",
+                "displayOrder": 1
+            }
+        ],
+        "badgeRoles": [
+            {
+                "id": "9ddb0r6efm",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 0
+            }
+        ]
     }))
 }
 
@@ -190,6 +253,11 @@ async fn a_remote_profile_is_filled_in_from_its_own_instance() {
         );
         assert_eq!(account["fields"][0]["name"], "FANBOX");
         assert_eq!(account["fields"][0]["verified_at"], Value::Null);
+        assert_eq!(
+            account["roles"],
+            json!([]),
+            "a Mastodon actor keeps no roles"
+        );
         assert_eq!(account["display_name"], "Alice :nsfw:");
         assert_eq!(account["emojis"][0]["shortcode"], "nsfw");
         assert_eq!(
@@ -233,6 +301,61 @@ async fn a_remote_profile_is_filled_in_from_its_own_instance() {
             1,
             "the actor document is read once per TTL"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_misskey_profile_backfill_stores_and_emits_roles_with_badges() {
+    allow_peer();
+    let (base, _actor_reads) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let uri = format!("{base}/users/misskey");
+        let id = seed_remote(pool, &uri, PEER, "misskey").await;
+
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{id}")).await;
+        assert_eq!(status.as_u16(), 200, "account read: {body}");
+        let account = json_of(&body);
+        assert_eq!(account["followers_count"], 12);
+        assert_eq!(account["following_count"], 34);
+        assert_eq!(account["statuses_count"], 1_006);
+        assert_eq!(
+            account["roles"],
+            json!([
+                {
+                    "name": "1年生",
+                    "color": null,
+                    "icon_url": null,
+                    "description": "Misskey.ioを使い始めて0年経過",
+                    "badge": true
+                },
+                {
+                    "name": "Member",
+                    "color": "#abc",
+                    "icon_url": null,
+                    "description": "plain",
+                    "badge": false
+                }
+            ])
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert_eq!(stored.roles, account["roles"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_local_account_has_no_roles() {
+    run_db_test(|store, app| async move {
+        let id = create_account(store.pool(), "noroles").await;
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{id}")).await;
+        assert_eq!(status.as_u16(), 200, "account read: {body}");
+        assert_eq!(json_of(&body)["roles"], json!([]));
     })
     .await;
 }

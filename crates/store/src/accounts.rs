@@ -35,6 +35,10 @@ pub struct AccountRow {
     /// Custom emoji the account's actor document published, stored as a JSONB array of
     /// `{shortcode, url}`. Local accounts start empty; remote actors replace it on refresh.
     pub emojis: Value,
+    /// Roles/tags a Misskey profile published, stored as a JSONB array of
+    /// `{name, color, icon_url, description, badge}`. Local and Mastodon accounts keep
+    /// this empty.
+    pub roles: Value,
     pub client_metadata: Value,
     pub locked: bool,
     pub bot: bool,
@@ -91,7 +95,7 @@ pub struct AccountRow {
 }
 
 pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS username, a.domain::text AS domain, \
-     a.display_name, a.note, a.avatar_ref, a.header_ref, a.avatar_url, a.header_url, a.fields, a.emojis, a.client_metadata, a.locked, a.bot, a.local, a.uri, \
+     a.display_name, a.note, a.avatar_ref, a.header_ref, a.avatar_url, a.header_url, a.fields, a.emojis, a.roles, a.client_metadata, a.locked, a.bot, a.local, a.uri, \
      a.inbox_url, a.shared_inbox_url, a.public_key_pem, a.private_key_pem, a.discoverable, a.indexable, a.admin, a.staff_role, a.approved, \
      a.lossless_images_default, a.lossless_videos_default, a.lossless_images_allowed, \
      a.lossless_videos_allowed, a.followers_count, a.following_count, a.statuses_count, \
@@ -102,7 +106,7 @@ pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS user
      a.deleted_at, a.purge_at, a.created_at";
 
 pub(crate) const ACCOUNT_COLUMNS: &str = "id, username::text AS username, domain::text AS domain, \
-     display_name, note, avatar_ref, header_ref, avatar_url, header_url, fields, emojis, client_metadata, locked, bot, local, uri, \
+     display_name, note, avatar_ref, header_ref, avatar_url, header_url, fields, emojis, roles, client_metadata, locked, bot, local, uri, \
      inbox_url, shared_inbox_url, public_key_pem, private_key_pem, discoverable, indexable, admin, staff_role, approved, \
      lossless_images_default, lossless_videos_default, lossless_images_allowed, \
      lossless_videos_allowed, followers_count, following_count, statuses_count, \
@@ -498,6 +502,7 @@ pub struct RemoteProfile<'a> {
     pub avatar_url: Option<&'a str>,
     pub header_url: Option<&'a str>,
     pub emojis: Option<&'a Value>,
+    pub roles: Option<&'a Value>,
 }
 
 /// The aliases a remote actor published in its document, replacing what we had.
@@ -529,6 +534,23 @@ pub async fn set_emojis(
     sqlx::query_as::<_, AccountRow>(&sql)
         .bind(uri)
         .bind(emojis)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Replaces the roles/tags a Misskey profile published for a remote account.
+pub async fn set_roles(
+    pool: &PgPool,
+    uri: &str,
+    roles: &Value,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET roles = $2, updated_at = now() \
+          WHERE uri = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(uri)
+        .bind(roles)
         .fetch_optional(pool)
         .await
 }
@@ -631,7 +653,7 @@ pub async fn update_remote_profile(
         "UPDATE account SET display_name = COALESCE($2, display_name), \
              note = COALESCE($3, note), avatar_url = COALESCE($4, avatar_url), \
              header_url = COALESCE($5, header_url), emojis = COALESCE($6, emojis), \
-             updated_at = now() \
+             roles = COALESCE($7, roles), updated_at = now() \
           WHERE uri = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
     );
     sqlx::query_as::<_, AccountRow>(&sql)
@@ -641,6 +663,7 @@ pub async fn update_remote_profile(
         .bind(profile.avatar_url)
         .bind(profile.header_url)
         .bind(profile.emojis)
+        .bind(profile.roles)
         .fetch_optional(pool)
         .await
 }
@@ -665,6 +688,8 @@ pub struct RemoteBackfill<'a> {
     pub bot: Option<bool>,
     /// Custom emoji from the actor's `tag` (and Misskey's API), already sanitised.
     pub emojis: Option<&'a Value>,
+    /// Roles/tags from Misskey's `users/show`, already sanitised.
+    pub roles: Option<&'a Value>,
 }
 
 /// Stores a remote profile backfill and stamps `remote_backfill_at`.
@@ -685,7 +710,7 @@ pub async fn save_remote_backfill(
              note = COALESCE($7, note), avatar_url = COALESCE($8, avatar_url), \
              header_url = COALESCE($9, header_url), locked = COALESCE($10, locked), \
              bot = COALESCE($11, bot), emojis = COALESCE($12, emojis), \
-             remote_backfill_at = now(), \
+             roles = COALESCE($13, roles), remote_backfill_at = now(), \
              remote_backfill_failed = false, updated_at = now() \
           WHERE id = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
     );
@@ -702,6 +727,7 @@ pub async fn save_remote_backfill(
         .bind(found.locked)
         .bind(found.bot)
         .bind(found.emojis)
+        .bind(found.roles)
         .fetch_optional(pool)
         .await
 }

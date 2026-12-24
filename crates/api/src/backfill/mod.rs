@@ -289,6 +289,28 @@ pub(crate) async fn signer(state: &AppState) -> Option<Signer> {
         .map(|(username, uri, key)| Signer::new(state.instance(), &username, uri.as_deref(), &key))
 }
 
+/// Reads the roles/tags a Misskey account publishes in `users/show`.
+///
+/// Used by refresh paths outside the full profile backfill. `None` when the peer did not
+/// answer or the answer carried neither role list, so the caller preserves what is stored.
+pub(crate) async fn misskey_roles(
+    state: &AppState,
+    account: &AccountRow,
+) -> Option<serde_json::Value> {
+    let actor_uri = account.uri.as_deref()?;
+    let actor = same_origin_url(actor_uri, actor_uri)?;
+    let host = actor.host_str()?.to_ascii_lowercase();
+    if Some(host.as_str()) != account.domain.as_deref() {
+        return None;
+    }
+    let origin = actor.origin().ascii_serialization();
+    let signer = signer(state).await;
+    let budget = Budget::start(REQUEST_BUDGET);
+    let shown =
+        misskey::show_user(&origin, &host, &account.username, signer.as_ref(), &budget).await?;
+    shown.roles.as_deref().map(crate::roles::stored)
+}
+
 /// The wall-clock budget one request may spend talking to a peer.
 ///
 /// A profile page is a page, not a download: eight seconds is already longer than a reader

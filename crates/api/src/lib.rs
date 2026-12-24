@@ -55,6 +55,7 @@ mod quote;
 pub mod reactions;
 pub mod remote;
 mod remote_counts;
+mod roles;
 pub mod rulewatch;
 pub mod run;
 pub mod schedules;

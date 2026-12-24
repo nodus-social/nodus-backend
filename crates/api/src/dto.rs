@@ -200,6 +200,9 @@ pub struct AccountDto {
     pub last_status_at: Option<String>,
     pub noindex: bool,
     pub emojis: Vec<serde_json::Value>,
+    /// Remote account roles/tags (Misskey `roles` and `badgeRoles`), each shaped
+    /// `{name, color, icon_url, description, badge}`. Local accounts keep this empty.
+    pub roles: Vec<serde_json::Value>,
     pub fields: Vec<serde_json::Value>,
     pub moved: Option<serde_json::Value>,
     /// The same redirect under the store's spelling.
@@ -338,6 +341,7 @@ impl AccountDto {
                 .map(|at| at.format("%Y-%m-%d").to_string()),
             noindex: !row.indexable,
             emojis: crate::emoji::dto_list(&row.emojis),
+            roles: crate::roles::dto_list(&row.roles),
             fields: row.fields.as_array().cloned().unwrap_or_default(),
             moved: row.moved_to.as_deref().map(moved_account),
             moved_to: row.moved_to.as_deref().map(moved_account),

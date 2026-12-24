@@ -13,6 +13,7 @@ use super::Budget;
 use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
 use crate::remote::{self, Signer};
+use crate::roles::AccountRole;
 
 /// The path Misskey answers a user lookup on.
 const SHOW_USER_PATH: &str = "/api/users/show";
@@ -26,6 +27,8 @@ pub(super) struct ShownUser {
     pub fields: Vec<ProfileRow>,
     /// Custom emoji from the answer's `emojis` map, when it carried one.
     pub emojis: Vec<CustomEmoji>,
+    /// Roles/tags from the answer's `roles` and `badgeRoles`, when it carried either list.
+    pub roles: Option<Vec<AccountRole>>,
     /// The bio as sanitised HTML, when the answer carried one.
     pub note: Option<String>,
     pub avatar_url: Option<String>,
@@ -119,6 +122,7 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         statuses_count: count(answer, "notesCount"),
         fields: shown_fields(answer.get("fields")),
         emojis: emoji::from_misskey_map(answer.get("emojis")),
+        roles: crate::roles::from_misskey_show(answer),
         note: note_of(answer),
         avatar_url: picture(answer, "avatarUrl"),
         header_url: picture(answer, "bannerUrl"),

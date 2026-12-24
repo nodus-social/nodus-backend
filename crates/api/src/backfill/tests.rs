@@ -231,6 +231,76 @@ fn a_misskey_users_show_answer_maps_its_emoji_map() {
 }
 
 #[test]
+fn a_misskey_users_show_answer_maps_roles_and_marks_badges() {
+    let answer = json!({
+        "username": "coffee_oishii",
+        "roles": [
+            {
+                "id": "9ddb0r6efm",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 0
+            },
+            {
+                "id": "member",
+                "name": "Member",
+                "color": "#abc",
+                "iconUrl": "javascript:alert(1)",
+                "description": "plain",
+                "displayOrder": 10
+            }
+        ],
+        "badgeRoles": [
+            {
+                "id": "9ddb0r6efm",
+                "name": "1年生",
+                "color": null,
+                "iconUrl": null,
+                "description": "Misskey.ioを使い始めて0年経過",
+                "displayOrder": 0
+            }
+        ]
+    });
+    let shown = shown_user(&answer);
+    let roles = shown.roles.expect("the answer carries roles");
+    assert_eq!(roles.len(), 2);
+    assert_eq!(roles[0].name, "1年生");
+    assert!(
+        roles[0].badge,
+        "badgeRoles marks the shared role as a badge"
+    );
+    assert_eq!(roles[0].description, "Misskey.ioを使い始めて0年経過");
+    assert_eq!(roles[1].name, "Member");
+    assert!(!roles[1].badge);
+    assert_eq!(roles[1].color.as_deref(), Some("#abc"));
+    assert_eq!(roles[1].icon_url, None, "an unsafe icon URL is dropped");
+}
+
+#[test]
+fn a_misskey_answer_without_roles_keeps_what_was_stored() {
+    let shown = shown_user(&json!({ "username": "coffee_oishii" }));
+    assert_eq!(shown.roles, None);
+}
+
+#[test]
+fn an_actor_document_can_carry_roles_in_its_extension() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "preferredUsername": "coffee_oishii",
+        "roles": [
+            { "name": "1年生", "color": null, "description": "", "displayOrder": 0 }
+        ]
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    let roles = facts.roles.expect("actor extension roles");
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0].name, "1年生");
+}
+
+#[test]
 fn a_misskey_answer_without_counts_leaves_them_unknown() {
     let shown = shown_user(&json!({ "username": "coffee_oishii", "notesCount": -1 }));
     assert_eq!(shown.followers_count, None);
