@@ -266,8 +266,8 @@ fn a_misskey_answer_caps_reaction_counts_and_key_length() {
 #[test]
 fn a_stored_count_expires_after_the_ttl_and_a_failure_retries_sooner() {
     let now = Utc::now();
-    let fresh = now - Duration::minutes(10);
-    let stale = now - Duration::minutes(16);
+    let fresh = now - Duration::seconds(30);
+    let stale = now - Duration::minutes(2);
     let failed_just_now = now - Duration::seconds(20);
     let failed_a_while_ago = now - Duration::minutes(2);
 
