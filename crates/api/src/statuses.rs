@@ -890,7 +890,31 @@ pub(crate) async fn dto_with_pictures(
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     let media = nodus_server_store::media::by_status(state.store().pool(), &row.id).await?;
-    let mut dto = StatusDto::from_row_with_media(row, &account, state.instance(), &media);
+    let original = match &row.reblog_of_id {
+        Some(original_id) => {
+            match nodus_server_store::statuses::by_id(state.store().pool(), original_id).await? {
+                Some(original) => {
+                    let original_account = state
+                        .store()
+                        .account(&original.account_id)
+                        .await?
+                        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+                    Some((original, original_account))
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let mut dto = StatusDto::from_row_with_media_and_original(
+        row,
+        &account,
+        state.instance(),
+        &media,
+        original
+            .as_ref()
+            .map(|(original, original_account)| (original, original_account)),
+    );
     if let Some(pictures) = pictures {
         dto.account.apply_pictures(pictures.get(&account.id));
     } else {
@@ -904,39 +928,30 @@ pub(crate) async fn dto_with_pictures(
     }
     let viewer_id = viewer.map(|auth| auth.0.account.id.as_str());
     decorate(state, &mut dto, &row.id, viewer_id).await?;
-    if let Some(original_id) = &row.reblog_of_id {
-        if let Some(original) =
-            nodus_server_store::statuses::by_id(state.store().pool(), original_id).await?
-        {
-            let original_account = state
+    if let Some((original, original_account)) = original {
+        let original_media =
+            nodus_server_store::media::by_status(state.store().pool(), &original.id).await?;
+        let mut boost = StatusDto::from_row_with_media(
+            &original,
+            &original_account,
+            state.instance(),
+            &original_media,
+        );
+        if let Some(pictures) = pictures {
+            boost
+                .account
+                .apply_pictures(pictures.get(&original_account.id));
+        } else {
+            let original_pictures = state
                 .store()
-                .account(&original.account_id)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Record not found"))?;
-            let original_media =
-                nodus_server_store::media::by_status(state.store().pool(), &original.id).await?;
-            let mut boost = StatusDto::from_row_with_media(
-                &original,
-                &original_account,
-                state.instance(),
-                &original_media,
-            );
-            if let Some(pictures) = pictures {
-                boost
-                    .account
-                    .apply_pictures(pictures.get(&original_account.id));
-            } else {
-                let original_pictures = state
-                    .store()
-                    .batch()
-                    .profile_pictures(std::slice::from_ref(&original_account.id))
-                    .run()
-                    .await?;
-                boost.apply_account_pictures(&original_pictures.profile_pictures);
-            }
-            decorate(state, &mut boost, &original.id, viewer_id).await?;
-            dto.reblog = Some(Box::new(boost));
+                .batch()
+                .profile_pictures(std::slice::from_ref(&original_account.id))
+                .run()
+                .await?;
+            boost.apply_account_pictures(&original_pictures.profile_pictures);
         }
+        decorate(state, &mut boost, &original.id, viewer_id).await?;
+        dto.reblog = Some(Box::new(boost));
     }
     if let Some(reblog) = dto.reblog.as_mut() {
         attach_quote(state, reblog, viewer_id, pictures).await?;
@@ -991,7 +1006,25 @@ async fn attach_quote(
         return Ok(());
     };
     let media = nodus_server_store::media::by_status(pool, &row.id).await?;
-    let mut quote = StatusDto::from_row_with_media(&row, &account, state.instance(), &media);
+    let original = match &row.reblog_of_id {
+        Some(original_id) => match nodus_server_store::statuses::by_id(pool, original_id).await? {
+            Some(original) => {
+                let original_account = state.store().account(&original.account_id).await?;
+                original_account.map(|original_account| (original, original_account))
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let mut quote = StatusDto::from_row_with_media_and_original(
+        &row,
+        &account,
+        state.instance(),
+        &media,
+        original
+            .as_ref()
+            .map(|(original, original_account)| (original, original_account)),
+    );
     if let Some(pictures) = pictures {
         quote.account.apply_pictures(pictures.get(&account.id));
     } else {

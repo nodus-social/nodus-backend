@@ -13,7 +13,7 @@ use super::actor::{
 use super::misskey::{actor_is_misskey, shown_user};
 use super::outbox::may_read_next;
 use super::outbox::page::{outbox_next, page_items, OutboxItem};
-use super::{boost_id, fetchable_url, published_id, same_origin_url};
+use super::{boost_id, boost_uri, fetchable_url, published_id, same_origin_url};
 
 const ACTOR: &str = "https://misskey.io/users/9abc";
 
@@ -415,6 +415,23 @@ fn a_boost_id_is_derived_from_the_announce_not_the_wrapped_note() {
         without_id,
         boost_id(None, actor, "https://other.test/notes/2", published),
         "another boosted note is another boost"
+    );
+}
+
+#[test]
+fn a_boost_wrapper_uri_is_the_announce_activity_id_when_it_is_http() {
+    let announce = "https://misskey.test/notes/activity/1";
+    assert_eq!(boost_uri(Some(announce)), Some(announce));
+    assert_eq!(
+        boost_uri(None),
+        None,
+        "without an announce id the wrapper falls back to the original's URL"
+    );
+    assert_eq!(boost_uri(Some("")), None);
+    assert_eq!(
+        boost_uri(Some("urn:example:activity")),
+        None,
+        "a non-http activity id is not a usable canonical URL"
     );
 }
 

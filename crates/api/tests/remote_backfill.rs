@@ -302,10 +302,23 @@ async fn a_first_profile_load_walks_one_outbox_page_and_leaves_the_next_cursor()
         let (status, body) =
             send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        let page = json_of(&body);
         assert_eq!(
-            json_of(&body).as_array().map(Vec::len),
+            page.as_array().map(Vec::len),
             Some(1),
             "the first outbox page's status: {body}"
+        );
+        assert_eq!(
+            page[0]["uri"], "https://origin.test/notes/1/activity",
+            "the wrapper records the Announce activity id: {page}"
+        );
+        assert_eq!(
+            page[0]["url"], "https://origin.test/notes/1/activity",
+            "the wrapper URL is its canonical Announce identity: {page}"
+        );
+        assert_eq!(
+            page[0]["reblog"]["url"], first,
+            "the wrapped note keeps its own URL: {page}"
         );
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
@@ -395,10 +408,15 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         let (status, body) =
             send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
         assert_eq!(status.as_u16(), 200, "fallback statuses page: {body}");
+        let page = json_of(&body);
         assert_eq!(
-            json_of(&body).as_array().map(Vec::len),
+            page.as_array().map(Vec::len),
             Some(1),
             "the fallback page's status: {body}"
+        );
+        assert_eq!(
+            page[0]["url"], "https://origin.test/notes/1/activity",
+            "the embedded Announce stores its activity URL: {page}"
         );
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),

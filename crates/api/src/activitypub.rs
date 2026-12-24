@@ -1617,8 +1617,15 @@ async fn boost_local(
     }
     let actor_uri = remote.uri.as_deref().unwrap_or(&remote.id);
     let id = crate::backfill::boost_id(activity_id, actor_uri, target, published);
-    nodus_server_store::statuses::reblog_with_id(state.store().pool(), &remote.id, &row.id, &id)
-        .await?;
+    let wrapper_uri = crate::backfill::boost_uri(activity_id);
+    nodus_server_store::statuses::reblog_with_id(
+        state.store().pool(),
+        &remote.id,
+        &row.id,
+        &id,
+        wrapper_uri,
+    )
+    .await?;
     nodus_server_store::social::notify(
         state.store().pool(),
         &row.account_id,

@@ -195,6 +195,17 @@ pub(crate) fn boost_id(
     published_id(&identity, published)
 }
 
+/// The canonical URI a boost wrapper row may carry: the `Announce` activity id when the
+/// peer published a usable http(s) one.
+///
+/// The boosted note's URI is deliberately not substituted. It already belongs to the
+/// original row's UNIQUE `uri`, so reusing it on the wrapper would either collide or make
+/// the wrapper and the original indistinguishable to `by_uri`; when no activity id is
+/// present the wrapper stores no `uri` and the API renders the original's canonical URL.
+pub(crate) fn boost_uri(activity_id: Option<&str>) -> Option<&str> {
+    activity_id.filter(|uri| uri.starts_with("http://") || uri.starts_with("https://"))
+}
+
 /// Publication milliseconds for a deterministic id, or `0` when the time is unusable.
 ///
 /// `0` is the Unix epoch: a row with no trustworthy time sorts at the bottom instead of
@@ -252,8 +263,10 @@ async fn store_boost(
     };
     let actor_uri = account.uri.as_deref().unwrap_or(&account.id);
     let id = boost_id(activity_id, actor_uri, target, published);
+    let wrapper_uri = boost_uri(activity_id);
     let Some((row, created)) =
-        statuses::reblog_remote_status(pool, &account.id, &original.id, Some(&id)).await?
+        statuses::reblog_remote_status(pool, &account.id, &original.id, Some(&id), wrapper_uri)
+            .await?
     else {
         return Ok(None);
     };

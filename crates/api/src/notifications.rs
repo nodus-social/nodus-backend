@@ -397,7 +397,23 @@ fn base_status_from_page(
         return Ok(None);
     };
     let media = parts.media.get(&row.id).map_or(&[][..], Vec::as_slice);
-    let mut dto = StatusDto::from_row_with_media(row, account, state.instance(), media);
+    let original = row
+        .reblog_of_id
+        .as_deref()
+        .and_then(|original_id| parts.statuses.get(original_id))
+        .and_then(|original| {
+            parts
+                .accounts
+                .get(&original.account_id)
+                .map(|original_account| (original, original_account))
+        });
+    let mut dto = StatusDto::from_row_with_media_and_original(
+        row,
+        account,
+        state.instance(),
+        media,
+        original,
+    );
     dto.apply_account_pictures(&parts.pictures);
     if let Some(decorations) = parts.decorations.get(&row.id) {
         statuses::apply_decorations(&mut dto, decorations, state.instance());

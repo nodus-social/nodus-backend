@@ -40,14 +40,31 @@ pub(crate) fn account_url_parts(
     }
 }
 
+/// A usable canonical URI: an absolute http(s) link a reader can open.
+fn canonical_uri(uri: Option<&str>) -> Option<&str> {
+    uri.filter(|uri| uri.starts_with("http://") || uri.starts_with("https://"))
+}
+
 /// The page a reader should open for a status, in the place that actually holds it.
 ///
 /// A remote status keeps its own permalink: its id here is our numbering, so a link built
-/// from it would name a post our instance never had.
-fn status_url(row: &StatusRow, account: &AccountRow, instance: &InstanceConfig) -> String {
-    if !row.local {
-        if let Some(uri) = row.uri.as_deref().filter(|uri| uri.starts_with("http")) {
+/// from it would name a post our instance never had. An old boost wrapper has no `uri` of
+/// its own, so it points at the canonical URL of the status it wraps rather than inventing
+/// a remote profile link from our local id.
+fn status_url(
+    row: &StatusRow,
+    account: &AccountRow,
+    instance: &InstanceConfig,
+    original: Option<(&StatusRow, &AccountRow)>,
+) -> String {
+    if account.domain.is_some() {
+        if let Some(uri) = canonical_uri(row.uri.as_deref()) {
             return uri.to_owned();
+        }
+        if let Some((original_row, original_account)) =
+            original.filter(|_| row.reblog_of_id.is_some())
+        {
+            return status_url(original_row, original_account, instance, None);
         }
     }
     match account.domain.as_deref() {
@@ -610,7 +627,28 @@ impl StatusDto {
         instance: &InstanceConfig,
         media: &[MediaRow],
     ) -> Self {
-        let url = status_url(row, account, instance);
+        Self::from_row_with_media_and_original(row, account, instance, media, None)
+    }
+
+    /// Builds a status with the wrapped status it boosts, when the caller already read it.
+    ///
+    /// Supplying the original lets a remote boost wrapper without its own `uri` carry the
+    /// original's canonical URL instead of a fabricated URL under the remote host. Callers
+    /// without a `reblog_of_id` pass `None`.
+    #[must_use]
+    pub(crate) fn from_row_with_media_and_original(
+        row: &StatusRow,
+        account: &AccountRow,
+        instance: &InstanceConfig,
+        media: &[MediaRow],
+        original: Option<(&StatusRow, &AccountRow)>,
+    ) -> Self {
+        let url = status_url(row, account, instance, original);
+        let uri = if account.domain.is_some() {
+            canonical_uri(row.uri.as_deref()).map_or_else(|| url.clone(), str::to_owned)
+        } else {
+            row.uri.clone().unwrap_or_else(|| url.clone())
+        };
         Self {
             id: row.id.clone(),
             created_at: row.created_at,
@@ -620,7 +658,7 @@ impl StatusDto {
             spoiler_text: row.spoiler_text.clone(),
             visibility: row.visibility.clone(),
             language: row.language.clone(),
-            uri: row.uri.clone().unwrap_or_else(|| url.clone()),
+            uri,
             url: Some(url),
             replies_count: status_count(row.remote_replies_count, row.replies_count),
             reblogs_count: status_count(row.remote_reblogs_count, row.reblogs_count),

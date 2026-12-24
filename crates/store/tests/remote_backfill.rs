@@ -269,14 +269,26 @@ async fn a_remote_boost_is_stored_once_and_is_not_local_content(pool: PgPool) {
     let announced_at = 1_700_000_000_000_u64;
     let boost_id =
         Id::deterministic("announce:https://remote.test/users/bob/1", announced_at).to_string();
+    let announce_uri = "https://remote.test/announces/1";
 
-    let (row, created) = statuses::reblog_remote_status(&pool, &booster, &note.id, Some(&boost_id))
-        .await
-        .expect("boost the note")
-        .expect("a public note can be boosted");
+    let (row, created) = statuses::reblog_remote_status(
+        &pool,
+        &booster,
+        &note.id,
+        Some(&boost_id),
+        Some(announce_uri),
+    )
+    .await
+    .expect("boost the note")
+    .expect("a public note can be boosted");
     assert!(created);
     assert!(!row.local, "the boost happened elsewhere");
     assert_eq!(row.reblog_of_id.as_deref(), Some(note.id.as_str()));
+    assert_eq!(
+        row.uri.as_deref(),
+        Some(announce_uri),
+        "the wrapper keeps the announcement's canonical uri"
+    );
     assert_eq!(
         row.created_at.timestamp_millis(),
         i64::try_from(announced_at).expect("announced timestamp"),
@@ -285,7 +297,7 @@ async fn a_remote_boost_is_stored_once_and_is_not_local_content(pool: PgPool) {
     assert_eq!(row.id, boost_id);
 
     // Walking the same outbox page again must not add a second boost row.
-    let (again, created) = statuses::reblog_remote_status(&pool, &booster, &note.id, None)
+    let (again, created) = statuses::reblog_remote_status(&pool, &booster, &note.id, None, None)
         .await
         .expect("boost the note twice")
         .expect("still boostable");
@@ -312,21 +324,27 @@ async fn an_inbound_boost_is_stored_once_under_the_derived_id(pool: PgPool) {
         1_700_000_000_000,
     )
     .to_string();
+    let announce_uri = "https://remote.test/announces/1";
 
-    let row = statuses::reblog_with_id(&pool, &booster, &note.id, &boost_id)
+    let row = statuses::reblog_with_id(&pool, &booster, &note.id, &boost_id, Some(announce_uri))
         .await
         .expect("boost the note")
         .expect("a public note can be boosted");
     assert_eq!(row.id, boost_id);
     assert_eq!(row.reblog_of_id.as_deref(), Some(note.id.as_str()));
+    assert_eq!(row.uri.as_deref(), Some(announce_uri));
 
-    let again = statuses::reblog_with_id(&pool, &booster, &note.id, &boost_id)
+    let again = statuses::reblog_with_id(&pool, &booster, &note.id, &boost_id, None)
         .await
         .expect("boost the note twice")
         .expect("still boostable");
     assert_eq!(
         again.id, row.id,
         "a repeated boost does not add a second row"
+    );
+    assert_eq!(
+        again.uri, row.uri,
+        "a repeated delivery keeps the stored uri"
     );
     let boosts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM status WHERE reblog_of_id = $1 AND account_id = $2",
@@ -337,6 +355,26 @@ async fn an_inbound_boost_is_stored_once_under_the_derived_id(pool: PgPool) {
     .await
     .expect("count boosts");
     assert_eq!(boosts, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_boost_uri_that_collides_with_an_existing_status_is_not_reused(pool: PgPool) {
+    let author = seed_remote(&pool, "https://other.test/users/bob").await;
+    let booster = seed_remote(&pool, ACTOR).await;
+    let note_uri = "https://other.test/notes/1";
+    let note = store_note(&pool, &author, note_uri).await;
+    let boost_id = Id::new().to_string();
+
+    let (row, created) =
+        statuses::reblog_remote_status(&pool, &booster, &note.id, Some(&boost_id), Some(note_uri))
+            .await
+            .expect("boost the note")
+            .expect("a public note can be boosted");
+    assert!(created);
+    assert_eq!(
+        row.uri, None,
+        "the wrapped note's unique uri is not reused on the wrapper"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

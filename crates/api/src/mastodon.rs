@@ -9,6 +9,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodus_server_core::id::Id;
@@ -286,6 +287,14 @@ async fn timeline_response(
         .map(|row| row.id.clone())
         .collect();
     let quotes = crate::quote::batch(state, &quote_source_ids, viewer, false).await?;
+    let mut original_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.reblog_of_id.clone())
+        .collect();
+    original_ids.sort_unstable();
+    original_ids.dedup();
+    let originals =
+        nodus_server_store::statuses::by_ids(state.store().pool(), &original_ids).await?;
     let mut status_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     status_ids.extend(quotes.rows.iter().map(|row| row.id.clone()));
     status_ids.sort_unstable();
@@ -295,6 +304,7 @@ async fn timeline_response(
     // the response is still built by walking `rows`.
     let mut author_ids: Vec<String> = rows.iter().map(|row| row.account_id.clone()).collect();
     author_ids.extend(quotes.rows.iter().map(|row| row.account_id.clone()));
+    author_ids.extend(originals.iter().map(|row| row.account_id.clone()));
     author_ids.sort_unstable();
     author_ids.dedup();
     let hydrated = state
@@ -309,16 +319,18 @@ async fn timeline_response(
         .await?;
     // One `now` for the page: two rows cannot disagree about whether the same poll closed.
     let now = chrono::Utc::now();
-    let mut built_quotes = std::collections::HashMap::new();
+    let original_rows: HashMap<&str, &nodus_server_store::statuses::StatusRow> =
+        originals.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut built_quotes = HashMap::new();
     for row in &quotes.rows {
-        if let Some(mut dto) = timeline_dto(row, &hydrated, instance, now)? {
+        if let Some(mut dto) = timeline_dto(row, &hydrated, instance, now, &original_rows)? {
             crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
             built_quotes.insert(row.id.clone(), dto);
         }
     }
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(mut dto) = timeline_dto(&row, &hydrated, instance, now)? else {
+        let Some(mut dto) = timeline_dto(&row, &hydrated, instance, now, &original_rows)? else {
             continue;
         };
         if row.reblog_of_id.is_none() {
@@ -347,6 +359,7 @@ fn timeline_dto(
     hydrated: &nodus_server_store::hydrate::BatchOutcome,
     instance: &crate::state::InstanceConfig,
     now: chrono::DateTime<chrono::Utc>,
+    originals: &HashMap<&str, &nodus_server_store::statuses::StatusRow>,
 ) -> ApiResult<Option<StatusDto>> {
     let Some(account) = hydrated.accounts.get(&row.account_id) else {
         return Ok(None);
@@ -355,7 +368,18 @@ fn timeline_dto(
         .media_by_status
         .get(&row.id)
         .map_or(&[][..], Vec::as_slice);
-    let mut dto = StatusDto::from_row_with_media(row, account, instance, attachments);
+    let original = row
+        .reblog_of_id
+        .as_deref()
+        .and_then(|original_id| originals.get(original_id).copied())
+        .and_then(|original| {
+            hydrated
+                .accounts
+                .get(&original.account_id)
+                .map(|original_account| (original, original_account))
+        });
+    let mut dto =
+        StatusDto::from_row_with_media_and_original(row, account, instance, attachments, original);
     dto.apply_account_pictures(&hydrated.profile_pictures);
     // Tags, emoji and mentions come from the same batch as the authors: a row with no
     // decorations is absent from the map and keeps the empty lists the DTO starts with.

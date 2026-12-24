@@ -513,25 +513,52 @@ async fn hydrate_statuses_with(
         None => HashMap::new(),
     };
     let now = Utc::now();
+    let originals: HashMap<&str, &StatusRow> = visible_originals
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
 
     let mut built_quotes = HashMap::new();
     for row in &quotes.rows {
-        if let Some(mut dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance()) {
+        if let Some(mut dto) = build_dto(
+            row,
+            &outcome,
+            &flags,
+            &reactions,
+            now,
+            state.instance(),
+            &originals,
+        ) {
             crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
             built_quotes.insert(row.id.clone(), dto);
         }
     }
     let mut built_originals = BTreeMap::new();
     for row in &visible_originals {
-        if let Some(mut dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance()) {
+        if let Some(mut dto) = build_dto(
+            row,
+            &outcome,
+            &flags,
+            &reactions,
+            now,
+            state.instance(),
+            &originals,
+        ) {
             crate::quote::attach_built(&mut dto, &row.id, &quotes.links, &built_quotes);
             built_originals.insert(row.id.clone(), dto);
         }
     }
     let mut statuses = Vec::with_capacity(visible_rows.len());
     for row in &visible_rows {
-        let Some(mut dto) = build_dto(row, &outcome, &flags, &reactions, now, state.instance())
-        else {
+        let Some(mut dto) = build_dto(
+            row,
+            &outcome,
+            &flags,
+            &reactions,
+            now,
+            state.instance(),
+            &originals,
+        ) else {
             continue;
         };
         if let Some(original_id) = &row.reblog_of_id {
@@ -581,13 +608,25 @@ fn build_dto(
     reactions: &RowMap<Vec<ReactionCount>>,
     now: DateTime<Utc>,
     instance: &InstanceConfig,
+    originals: &HashMap<&str, &StatusRow>,
 ) -> Option<StatusDto> {
     let account = outcome.accounts.get(&row.account_id)?;
     let attachments = outcome
         .media_by_status
         .get(&row.id)
         .map_or(&[][..], Vec::as_slice);
-    let mut dto = StatusDto::from_row_with_media(row, account, instance, attachments);
+    let original = row
+        .reblog_of_id
+        .as_deref()
+        .and_then(|original_id| originals.get(original_id).copied())
+        .and_then(|original| {
+            outcome
+                .accounts
+                .get(&original.account_id)
+                .map(|original_account| (original, original_account))
+        });
+    let mut dto =
+        StatusDto::from_row_with_media_and_original(row, account, instance, attachments, original);
     dto.apply_account_pictures(&outcome.profile_pictures);
     if let Some(decorations) = outcome.decorations.get(&row.id) {
         crate::statuses::apply_decorations(&mut dto, decorations, instance);

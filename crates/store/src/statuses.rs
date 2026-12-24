@@ -1507,16 +1507,21 @@ pub async fn reblog(
 /// An inbound `Announce` names its activity id, so a remote actor's boost of a local status
 /// is stored under the deterministic id every instance derives for that announcement. A
 /// repeated delivery finds the active boost by `(reblog_of_id, account_id)` and returns it
-/// unchanged, exactly as [`reblog`] does.
+/// unchanged, exactly as [`reblog`] does. `uri` is the announcement's canonical identity
+/// when the peer published one; `None` leaves the wrapper without its own `uri` so the API
+/// falls back to the wrapped status's canonical URL.
 pub async fn reblog_with_id(
     pool: &PgPool,
     account_id: &str,
     original_id: &str,
     id: &str,
+    uri: Option<&str>,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
-    Ok(insert_reblog(pool, account_id, original_id, true, Some(id))
-        .await?
-        .map(|(row, _created)| row))
+    Ok(
+        insert_reblog(pool, account_id, original_id, true, Some(id), uri)
+            .await?
+            .map(|(row, _created)| row),
+    )
 }
 
 /// Copies a status into the booster's timeline, returning the active reblog row and
@@ -1526,7 +1531,7 @@ pub async fn reblog_status(
     account_id: &str,
     original_id: &str,
 ) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
-    insert_reblog(pool, account_id, original_id, true, None).await
+    insert_reblog(pool, account_id, original_id, true, None, None).await
 }
 
 /// The same row for a boost that happened on another instance.
@@ -1535,13 +1540,15 @@ pub async fn reblog_status(
 /// the row is marked `local = false`. It is idempotent for the same reason the local one
 /// is: an active boost of the same status by the same actor is the boost. `id` is the
 /// backfill's id for the boost, dated to when it was announced; `None` mints one now.
+/// `uri` carries the `Announce` activity's canonical identity when it has one.
 pub async fn reblog_remote_status(
     pool: &PgPool,
     account_id: &str,
     original_id: &str,
     id: Option<&str>,
+    uri: Option<&str>,
 ) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
-    insert_reblog(pool, account_id, original_id, false, id).await
+    insert_reblog(pool, account_id, original_id, false, id, uri).await
 }
 
 async fn insert_reblog(
@@ -1550,15 +1557,16 @@ async fn insert_reblog(
     original_id: &str,
     local: bool,
     id: Option<&str>,
+    uri: Option<&str>,
 ) -> Result<Option<(StatusRow, bool)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let visibility: Option<String> = sqlx::query_scalar(
-        "SELECT visibility FROM status WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    let original: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT visibility, uri FROM status WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(original_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(visibility) = visibility else {
+    let Some((visibility, original_uri)) = original else {
         return Ok(None);
     };
     if !Visibility::from_str(&visibility).is_ok_and(Visibility::boostable) {
@@ -1588,15 +1596,33 @@ async fn insert_reblog(
         .and_then(|parsed| i64::try_from(parsed.timestamp_ms()).ok())
         .and_then(DateTime::<Utc>::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
+    // The wrapper may carry the announcement's own URI, never the wrapped note's: reusing
+    // the target URI would collide with the original row's UNIQUE `uri` and make the
+    // wrapper and the original indistinguishable by URI. A taken candidate is dropped so
+    // the wrapper still renders from the original's canonical URL.
+    let wrapper_uri = match uri
+        .filter(|candidate| !candidate.is_empty() && Some(*candidate) != original_uri.as_deref())
+    {
+        Some(candidate) => {
+            let taken: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM status WHERE uri = $1)")
+                    .bind(candidate)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            (!taken).then_some(candidate)
+        }
+        None => None,
+    };
     let sql = format!(
-        "INSERT INTO status (id, account_id, content, content_html, content_format, \
+        "INSERT INTO status (id, account_id, uri, content, content_html, content_format, \
                              visibility, reblog_of_id, local, created_at) \
-         VALUES ($1, $2, '', '', 'html', $3, $4, $5, $6) \
+         VALUES ($1, $2, $3, '', '', 'html', $4, $5, $6, $7) \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     let row = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(id)
         .bind(account_id)
+        .bind(wrapper_uri)
         .bind(&visibility)
         .bind(original_id)
         .bind(local)
