@@ -1,4 +1,4 @@
-//! Anonymous read paths attach stored preview cards only.
+//! Anonymous and signed-in read paths attach stored preview cards only.
 //!
 //! A read may never open an outbound connection or enter the link-preview refresh path:
 //! the counting listener sees no TCP while the preview table stays untouched across the
@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 
 use nodus_server_store::link_previews;
 
-use support::{create_account, create_status, expect_ok, json_of, run_db_test, send_anon};
+use support::{
+    create_account, create_status, create_token, expect_ok, json_of, run_db_test, send, send_anon,
+};
 
 fn find_status<'a>(items: &'a [Value], id: &str) -> &'a Value {
     items
@@ -42,7 +44,12 @@ async fn counting_listener() -> (u16, Arc<AtomicUsize>) {
     (port, hits)
 }
 
-async fn anonymous_surfaces(app: &Router, status_id: &str, author_id: &str) -> Vec<String> {
+async fn read_surfaces(
+    app: &Router,
+    status_id: &str,
+    author_id: &str,
+    token: Option<&str>,
+) -> Vec<String> {
     let uris = [
         format!("/api/v1/statuses/{status_id}"),
         format!("/api/v1/statuses/{status_id}/context"),
@@ -56,18 +63,23 @@ async fn anonymous_surfaces(app: &Router, status_id: &str, author_id: &str) -> V
     ];
     let mut bodies = Vec::with_capacity(uris.len());
     for uri in uris {
-        let (status, body) = send_anon(app, "GET", &uri).await;
+        let (status, body) = match token {
+            Some(token) => send(app, token, "GET", &uri, None).await,
+            None => send_anon(app, "GET", &uri).await,
+        };
         bodies.push(expect_ok(status, &body, &uri));
     }
     bodies
 }
 
 #[tokio::test]
-async fn anonymous_reads_never_fetch_and_paint_only_stored_cards() {
+async fn public_and_signed_in_reads_never_fetch_and_paint_only_stored_cards() {
     run_db_test(|store, app| async move {
         let pool = store.pool();
         let (port, hits) = counting_listener().await;
         let author = create_account(pool, "preview-privacy").await;
+        let reader = create_account(pool, "preview-privacy-reader").await;
+        let token = create_token(pool, &reader, &["read", "write"]).await;
         let listener_link = format!("http://127.0.0.1:{port}/should-never-be-fetched");
         let link_status = create_status(
             pool,
@@ -106,12 +118,14 @@ async fn anonymous_reads_never_fetch_and_paint_only_stored_cards() {
         .await
         .expect("store private card");
 
-        let first = anonymous_surfaces(&app, &link_status, &author).await;
-        assert!(
-            !first.iter().any(|body| body.contains("Secret card")),
-            "a private post's stored card never reaches an anonymous surface"
-        );
-        let _ = anonymous_surfaces(&app, &account_status, &author).await;
+        for token in [None, Some(token.as_str())] {
+            let first = read_surfaces(&app, &link_status, &author, token).await;
+            assert!(
+                !first.iter().any(|body| body.contains("Secret card")),
+                "a private post's stored card never reaches a public or signed-in surface"
+            );
+            let _ = read_surfaces(&app, &account_status, &author, token).await;
+        }
         let (status, _) = send_anon(&app, "GET", &format!("/api/v1/statuses/{private_status}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "private status hidden");
 
@@ -120,14 +134,14 @@ async fn anonymous_reads_never_fetch_and_paint_only_stored_cards() {
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
-            "anonymous reads must not open any outbound connection"
+            "read paths must not open any outbound connection"
         );
         let stored = link_previews::by_statuses(pool, &[link_status.clone(), account_status])
             .await
             .expect("read stored previews");
         assert!(
             stored.is_empty(),
-            "anonymous reads must not enter the refresh path: {stored:?}"
+            "read paths must not enter the refresh path: {stored:?}"
         );
 
         let stored_card = json!({
@@ -141,29 +155,31 @@ async fn anonymous_reads_never_fetch_and_paint_only_stored_cards() {
             .await
             .expect("seed stored card");
 
-        let bodies = anonymous_surfaces(&app, &link_status, &author).await;
-        let status_body = json_of(&bodies[0]);
-        assert_eq!(status_body["card"]["title"], "Stored card");
-        let profile_body = json_of(&bodies[3]);
-        let profile_item = find_status(
-            profile_body["statuses"]
-                .as_array()
-                .expect("profile statuses"),
-            &link_status,
-        );
-        assert_eq!(profile_item["card"]["title"], "Stored card");
-        let page_body = json_of(&bodies[4]);
-        assert_eq!(page_body["status"]["card"]["title"], "Stored card");
-        let timeline_body = json_of(&bodies[5]);
-        let timeline_item = find_status(
-            timeline_body.as_array().expect("timeline array"),
-            &link_status,
-        );
-        assert_eq!(timeline_item["card"]["title"], "Stored card");
+        for token in [None, Some(token.as_str())] {
+            let bodies = read_surfaces(&app, &link_status, &author, token).await;
+            let status_body = json_of(&bodies[0]);
+            assert_eq!(status_body["card"]["title"], "Stored card");
+            let profile_body = json_of(&bodies[3]);
+            let profile_item = find_status(
+                profile_body["statuses"]
+                    .as_array()
+                    .expect("profile statuses"),
+                &link_status,
+            );
+            assert_eq!(profile_item["card"]["title"], "Stored card");
+            let page_body = json_of(&bodies[4]);
+            assert_eq!(page_body["status"]["card"]["title"], "Stored card");
+            let timeline_body = json_of(&bodies[5]);
+            let timeline_item = find_status(
+                timeline_body.as_array().expect("timeline array"),
+                &link_status,
+            );
+            assert_eq!(timeline_item["card"]["title"], "Stored card");
+        }
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
-            "stored-card reads still perform no outbound fetch"
+            "stored-card reads (public and signed-in) still perform no outbound fetch"
         );
     })
     .await;

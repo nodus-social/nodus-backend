@@ -113,5 +113,16 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
             Ok(count) => tracing::info!(accounts = count, "erased account tombstones"),
             Err(error) => tracing::warn!(%error, "could not purge account tombstones"),
         }
+        // Link-preview rows: the URL cache has a 7-day relevance window, and a preview
+        // row for a soft-deleted status is dead weight the status FK never cascades.
+        match nodus_server_store::link_previews::prune(store.pool()).await {
+            Ok((0, 0)) => {}
+            Ok((status_rows, url_rows)) => tracing::info!(
+                status_previews = status_rows,
+                cached_urls = url_rows,
+                "pruned stale link previews"
+            ),
+            Err(error) => tracing::warn!(%error, "could not prune stale link previews"),
+        }
     }
 }

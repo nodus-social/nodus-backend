@@ -267,15 +267,26 @@ pub async fn trending_statuses(
 ///
 /// The endpoint ranks stored cards rather than fetching new pages, so an anonymous read
 /// cannot turn into a crawl. Only public/unlisted posts contribute and each URL appears
-/// once at its newest read.
+/// once at its newest read. The candidate status ids go through the same public-listing
+/// moderation gate as the sibling trend and search surfaces.
 pub async fn trending_links(
     State(state): State<AppState>,
+    auth: MaybeAuth,
 ) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    let cards = nodus_server_store::link_previews::recent_link_cards(
-        state.store().pool(),
+    let pool = state.store().pool();
+    let recent = nodus_server_store::link_previews::recent_link_cards(
+        pool,
         i64::from(nodus_server_core::limits::PAGE_DEFAULT),
     )
     .await?;
+    let ids: Vec<String> = recent.iter().map(|item| item.status_id.clone()).collect();
+    let viewer = auth.0.as_ref().map(|auth| auth.0.account.id.as_str());
+    let hidden = nodus_server_store::statuses::public_hidden_status_ids(pool, &ids, viewer).await?;
+    let cards = recent
+        .into_iter()
+        .filter(|item| !hidden.contains(&item.status_id))
+        .map(|item| item.card)
+        .collect();
     Ok(Json(cards))
 }
 

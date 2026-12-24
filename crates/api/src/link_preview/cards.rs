@@ -48,14 +48,20 @@ pub(crate) struct PreviewCard {
 }
 
 /// The compact public status carried inside a `"status"` card.
+///
+/// A sensitive target omits `content` and `content_text` so a client cannot paint the
+/// body outside the content warning; the top-level description carries the spoiler text
+/// instead.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct StatusPreviewStatus {
     pub id: String,
     pub uri: String,
     pub url: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    pub content: String,
-    pub content_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_text: Option<String>,
     pub spoiler_text: String,
     pub sensitive: bool,
     pub visibility: String,
@@ -283,16 +289,22 @@ pub(super) fn status_card(
     } else {
         truncate_chars(account.display_name.trim(), TITLE_MAX_CHARS)
     };
-    let content_text = truncate_chars(
-        &crate::html::plain_text(&row.content_html),
-        STATUS_CARD_TEXT_MAX_CHARS,
-    );
-    let content = crate::html::sanitize_html(&truncate_chars(
-        &row.content_html,
-        STATUS_CARD_CONTENT_MAX_CHARS,
-    ));
-    let description = truncate_chars(&content_text, DESCRIPTION_MAX_CHARS);
     let spoiler_text = truncate_chars(row.spoiler_text.trim(), TITLE_MAX_CHARS);
+    let (content, content_text, description) = if row.sensitive {
+        let description = truncate_chars(&spoiler_text, DESCRIPTION_MAX_CHARS);
+        (None, None, description)
+    } else {
+        let content_text = truncate_chars(
+            &crate::html::plain_text(&row.content_html),
+            STATUS_CARD_TEXT_MAX_CHARS,
+        );
+        let content = crate::html::sanitize_html(&truncate_chars(
+            &row.content_html,
+            STATUS_CARD_CONTENT_MAX_CHARS,
+        ));
+        let description = truncate_chars(&content_text, DESCRIPTION_MAX_CHARS);
+        (Some(content), Some(content_text), description)
+    };
     let host = account
         .domain
         .clone()

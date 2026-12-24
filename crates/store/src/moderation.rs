@@ -891,6 +891,9 @@ pub(crate) async fn apply_core_in(
         .bind(account_id)
         .fetch_optional(&mut *conn)
         .await?;
+    if row.is_some() && matches!(action, Action::Suspend) {
+        crate::link_previews::purge_for_account(&mut *conn, account_id).await?;
+    }
     // A decision that changes nothing is not news. The audit row still records that the
     // button was pressed; the person does not need a second copy of an event they were
     // already told about.

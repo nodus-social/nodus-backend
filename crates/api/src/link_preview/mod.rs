@@ -19,7 +19,7 @@ mod resolve;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use nodus_server_store::hydrate::RowMap;
-use nodus_server_store::statuses::StatusRow;
+use nodus_server_store::statuses::{self, StatusRow};
 
 use crate::dto::StatusDto;
 use crate::state::AppState;
@@ -93,16 +93,161 @@ pub(crate) async fn attach_stored_for_dtos(state: &AppState, dtos: &mut [StatusD
 }
 
 async fn stored_cards_for_ids(state: &AppState, ids: &[String]) -> RowMap<Value> {
-    match nodus_server_store::link_previews::by_statuses(state.store().pool(), ids).await {
-        Ok(stored) => stored
-            .into_iter()
-            .map(|(id, preview)| (id, preview.card))
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "could not read stored link previews");
-            RowMap::new()
+    let cards: RowMap<Value> =
+        match nodus_server_store::link_previews::by_statuses(state.store().pool(), ids).await {
+            Ok(stored) => stored
+                .into_iter()
+                .map(|(id, preview)| (id, preview.card))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "could not read stored link previews");
+                return RowMap::new();
+            }
+        };
+    filter_visible_rich_cards(state, cards).await
+}
+
+/// The embedded target ids named by the rich cards in one read.
+struct RichCardTargets {
+    status_ids: Vec<String>,
+    account_ids: Vec<String>,
+}
+
+fn rich_card_targets(cards: &RowMap<Value>) -> RichCardTargets {
+    let mut targets = RichCardTargets {
+        status_ids: Vec::new(),
+        account_ids: Vec::new(),
+    };
+    for card in cards.values() {
+        match card.get("kind").and_then(Value::as_str) {
+            Some("status") => {
+                let Some(target) = card.get("status") else {
+                    continue;
+                };
+                if let Some(id) = target.get("id").and_then(Value::as_str) {
+                    targets.status_ids.push(id.to_owned());
+                }
+                if let Some(id) = target
+                    .get("account")
+                    .and_then(|account| account.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    targets.account_ids.push(id.to_owned());
+                }
+            }
+            Some("account") => {
+                if let Some(id) = card
+                    .get("account")
+                    .and_then(|account| account.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    targets.account_ids.push(id.to_owned());
+                }
+            }
+            _ => {}
         }
     }
+    targets.status_ids.sort_unstable();
+    targets.status_ids.dedup();
+    targets.account_ids.sort_unstable();
+    targets.account_ids.dedup();
+    targets
+}
+
+/// Drops stored rich cards whose embedded target is no longer a live public status or a
+/// live account.
+///
+/// Lifecycle seams purge a target's referring preview rows when it is deleted,
+/// quarantined or suspended; this read-side check is the second line of defence for a
+/// target that was narrowed later, was hidden by moderation on another surface, or had a
+/// stale row written before the purge existed.
+async fn filter_visible_rich_cards(state: &AppState, mut cards: RowMap<Value>) -> RowMap<Value> {
+    let RichCardTargets {
+        status_ids: target_status_ids,
+        account_ids: target_account_ids,
+    } = rich_card_targets(&cards);
+    if target_status_ids.is_empty() && target_account_ids.is_empty() {
+        return cards;
+    }
+
+    let pool = state.store().pool();
+    let public_statuses = match statuses::public_status_ids(pool, &target_status_ids).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "could not revalidate link preview status targets");
+            return drop_rich_cards(cards);
+        }
+    };
+    let hidden_statuses =
+        match statuses::public_hidden_status_ids(pool, &target_status_ids, None).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "could not revalidate link preview status visibility");
+                return drop_rich_cards(cards);
+            }
+        };
+    let live_accounts: HashSet<String> = if target_account_ids.is_empty() {
+        HashSet::new()
+    } else {
+        match state
+            .store()
+            .batch()
+            .accounts(&target_account_ids)
+            .run()
+            .await
+        {
+            Ok(outcome) => outcome
+                .accounts
+                .values()
+                .filter(|account| account.deleted_at.is_none() && account.suspended_at.is_none())
+                .map(|account| account.id.clone())
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "could not revalidate link preview account targets");
+                return drop_rich_cards(cards);
+            }
+        }
+    };
+
+    cards.retain(|_, card| match card.get("kind").and_then(Value::as_str) {
+        Some("status") => {
+            let Some(target) = card.get("status") else {
+                return false;
+            };
+            let Some(status_id) = target.get("id").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(account_id) = target
+                .get("account")
+                .and_then(|account| account.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            public_statuses.contains(status_id)
+                && !hidden_statuses.contains(status_id)
+                && live_accounts.contains(account_id)
+        }
+        Some("account") => card
+            .get("account")
+            .and_then(|account| account.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| live_accounts.contains(id)),
+        _ => true,
+    });
+    cards
+}
+
+fn drop_rich_cards(cards: RowMap<Value>) -> RowMap<Value> {
+    cards
+        .into_iter()
+        .filter(|(_, card)| {
+            !matches!(
+                card.get("kind").and_then(Value::as_str),
+                Some("status" | "account")
+            )
+        })
+        .collect()
 }
 
 /// Attaches one card map to a DTO tree (self, boost target and one-level quote).
@@ -169,9 +314,10 @@ fn any_dto_has_link(dto: &StatusDto, local_domain: &str, depth: u8) -> bool {
 
 /// Starts a bounded background refresh for a locally published status carrying a link.
 ///
-/// Read paths never call this: it runs only after a local create/edit, so remote posts
-/// and anonymous reads cannot turn link previews into an outbound fetch proxy. A full
-/// permit pool skips the refresh; a later edit or create retries for the same content.
+/// Read paths never call this: it runs only after a local create (including a scheduled
+/// publish), so remote posts and anonymous reads cannot turn link previews into an
+/// outbound fetch proxy. A full background pool or host gate skips the refresh; a later
+/// create retries for the same content.
 pub(crate) fn schedule_for_row(state: &AppState, row: &StatusRow) {
     if row.reblog_of_id.is_some() {
         return;
@@ -185,6 +331,10 @@ pub(crate) fn schedule_for_row(state: &AppState, row: &StatusRow) {
         return;
     };
     let Ok(permit) = BACKGROUND_GATE.clone().try_acquire_owned() else {
+        tracing::debug!(
+            host = %link.host,
+            "link preview refresh skipped: background permit pool is full"
+        );
         return;
     };
     let state = state.clone();
@@ -211,9 +361,16 @@ fn host_gate(host: &str) -> Option<Arc<Semaphore>> {
         return Some(Arc::clone(gate));
     }
     if gates.len() >= MAX_TRACKED_HOSTS {
-        gates.retain(|_, gate| gate.available_permits() > 0);
+        // Drop only gates nobody else holds, so the map tracks in-flight fetches and a
+        // saturated host keeps its existing semaphore instead of being replaced.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
     if gates.len() >= MAX_TRACKED_HOSTS {
+        tracing::warn!(
+            host,
+            tracked = gates.len(),
+            "link preview host gate map is full; skipping this host"
+        );
         return None;
     }
     let gate = Arc::new(Semaphore::new(PER_HOST_PERMITS));

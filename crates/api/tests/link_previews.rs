@@ -13,6 +13,7 @@ use sqlx::PgPool;
 
 use nodus_server_core::Id;
 use nodus_server_store::link_previews;
+use nodus_server_store::moderation::{self, Action};
 use nodus_server_store::quotes;
 use nodus_server_store::social;
 use nodus_server_store::statuses::{self, NewStatus};
@@ -433,6 +434,188 @@ async fn creating_a_post_with_a_blocked_link_returns_without_waiting_for_the_fet
         // The background refresh is best effort; the stored-only read is the deterministic path.
         let shown = wait_for_card(&app, &token, &created_id, "link").await;
         assert_eq!(shown["card"]["title"], "127.0.0.1");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_rich_card_is_withheld_once_its_target_turns_private_or_is_deleted() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let target = create_account(pool, "preview-stale-target").await;
+        let reader = create_account(pool, "preview-stale-reader").await;
+        let token = create_token(pool, &reader, &["read", "write"]).await;
+        let target_status = create_status(
+            pool,
+            &target,
+            "stale target secret body 731",
+            "public",
+            &[],
+            &[],
+        )
+        .await;
+        let referring = create_link_status(
+            &app,
+            &token,
+            &format!("see https://social.test/statuses/{target_status}"),
+        )
+        .await;
+
+        let body = wait_for_card(&app, &token, &referring, "status").await;
+        assert!(
+            body["card"]["status"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("stale target secret body 731")),
+            "the public target is embedded first: {body}"
+        );
+
+        // A visibility narrowing with no purge hook must still not paint the frozen body.
+        sqlx::query("UPDATE status SET visibility = 'private' WHERE id = $1")
+            .bind(&target_status)
+            .execute(pool)
+            .await
+            .expect("narrow target visibility");
+        let (status, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{referring}"),
+            None,
+        )
+        .await;
+        let body = json_of(&expect_ok(status, &body, "status after narrowing"));
+        assert!(
+            body["card"].is_null(),
+            "a rich card whose target turned private is withheld: {body}"
+        );
+        assert!(
+            !body.to_string().contains("stale target secret body 731"),
+            "the narrowed target body does not leak: {body}"
+        );
+
+        // Deleting the target purges the stored row so the same card never comes back.
+        assert!(statuses::delete_owned(pool, &target_status, &target)
+            .await
+            .expect("delete target"));
+        let stored = link_previews::by_statuses(pool, std::slice::from_ref(&referring))
+            .await
+            .expect("read referring preview");
+        assert!(
+            stored.is_empty(),
+            "deleting the target clears the card that embedded it"
+        );
+        let (status, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{referring}"),
+            None,
+        )
+        .await;
+        let body = json_of(&expect_ok(status, &body, "status after deletion"));
+        assert!(body["card"].is_null());
+        assert!(!body.to_string().contains("stale target secret body 731"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sensitive_target_status_card_omits_the_body_outside_its_warning() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let target = create_account(pool, "preview-sensitive-target").await;
+        let reader = create_account(pool, "preview-sensitive-reader").await;
+        let token = create_token(pool, &reader, &["read", "write"]).await;
+        let target_status = create_status(
+            pool,
+            &target,
+            "sensitive target secret body 914",
+            "public",
+            &[],
+            &[],
+        )
+        .await;
+        sqlx::query(
+            "UPDATE status SET sensitive = true, spoiler_text = 'CW warning 914' WHERE id = $1",
+        )
+        .bind(&target_status)
+        .execute(pool)
+        .await
+        .expect("mark target sensitive");
+        let referring = create_link_status(
+            &app,
+            &token,
+            &format!("see https://social.test/statuses/{target_status}"),
+        )
+        .await;
+
+        let body = wait_for_card(&app, &token, &referring, "status").await;
+        assert_eq!(body["card"]["status"]["sensitive"], true);
+        assert_eq!(body["card"]["status"]["spoiler_text"], "CW warning 914");
+        assert_eq!(body["card"]["description"], "CW warning 914");
+        assert!(
+            body["card"]["status"].get("content").is_none(),
+            "a sensitive status card omits content: {body}"
+        );
+        assert!(
+            body["card"]["status"].get("content_text").is_none(),
+            "a sensitive status card omits content_text: {body}"
+        );
+        assert!(
+            !body
+                .to_string()
+                .contains("sensitive target secret body 914"),
+            "the sensitive body never reaches the card: {body}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn trends_links_applies_the_public_listing_moderation_gate() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let author = create_account(pool, "preview-trend-author").await;
+        let status = create_status(
+            pool,
+            &author,
+            "trend link https://example.test/silenced",
+            "public",
+            &[],
+            &[],
+        )
+        .await;
+        let card = card("https://example.test/silenced", "Silenced link card");
+        link_previews::save(pool, &status, "https://example.test/silenced", &card, false)
+            .await
+            .expect("seed trend card");
+
+        let (status_code, body) = send_anon(&app, "GET", "/api/v1/trends/links").await;
+        let body = json_of(&expect_ok(
+            status_code,
+            &body,
+            "trends links before silence",
+        ));
+        assert!(
+            body.as_array()
+                .expect("trends array")
+                .iter()
+                .any(|item| item["url"] == "https://example.test/silenced"),
+            "a public author's link is listed first: {body}"
+        );
+
+        moderation::apply_action(pool, &author, Action::Silence)
+            .await
+            .expect("silence author");
+        let (status_code, body) = send_anon(&app, "GET", "/api/v1/trends/links").await;
+        let body = json_of(&expect_ok(status_code, &body, "trends links after silence"));
+        assert!(
+            body.as_array()
+                .expect("trends array")
+                .iter()
+                .all(|item| item["url"] != "https://example.test/silenced"),
+            "a silenced author's link is hidden from trends/links: {body}"
+        );
     })
     .await;
 }

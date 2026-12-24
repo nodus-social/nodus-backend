@@ -343,3 +343,57 @@ fn card_json_shape_is_serialisable() {
     let value: Value = cards::fallback_card("https://example.test/").to_json();
     assert!(value.is_object());
 }
+
+#[test]
+fn host_gate_evicts_idle_gates_and_preserves_in_flight_saturation() {
+    {
+        let mut gates = super::HOST_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.clear();
+    }
+    let saturated = super::host_gate("saturated.test").expect("saturated host gate");
+    let _permit_one = saturated
+        .clone()
+        .try_acquire_owned()
+        .expect("first in-flight permit");
+    let _permit_two = saturated
+        .clone()
+        .try_acquire_owned()
+        .expect("second in-flight permit");
+    assert_eq!(saturated.available_permits(), 0);
+
+    for index in 0..super::MAX_TRACKED_HOSTS - 1 {
+        assert!(
+            super::host_gate(&format!("idle-{index}.test")).is_some(),
+            "idle host {index} fits under the cap"
+        );
+    }
+    assert_eq!(
+        super::HOST_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        super::MAX_TRACKED_HOSTS
+    );
+
+    let fresh = super::host_gate("fresh.test").expect("new host after idle eviction");
+    assert_eq!(fresh.available_permits(), super::PER_HOST_PERMITS);
+    let again = super::host_gate("saturated.test").expect("saturated host stays tracked");
+    assert!(
+        std::sync::Arc::ptr_eq(&saturated, &again),
+        "an in-flight gate must not be replaced by a fresh semaphore"
+    );
+    assert_eq!(
+        again.available_permits(),
+        0,
+        "the saturated host keeps both in-flight permits"
+    );
+
+    {
+        let mut gates = super::HOST_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.clear();
+    }
+}

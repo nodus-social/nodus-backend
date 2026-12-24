@@ -389,8 +389,8 @@ pub async fn update_remote_content(
     let mut tx = pool.begin().await?;
     // The row's own text decides whether this is a revision: an Update that says what we
     // already have is not one.
-    let previous: Option<(String, String, bool)> = sqlx::query_as(
-        "SELECT content, spoiler_text, sensitive FROM status \
+    let previous: Option<(String, String, bool, String)> = sqlx::query_as(
+        "SELECT content, spoiler_text, sensitive, content_html FROM status \
           WHERE uri = $1 AND account_id = $2 AND NOT local AND deleted_at IS NULL",
     )
     .bind(uri)
@@ -412,9 +412,15 @@ pub async fn update_remote_content(
         .bind(sensitive)
         .fetch_optional(&mut *tx)
         .await?;
-    if let (Some((old_content, old_spoiler, old_sensitive)), Some(row)) = (previous, &row) {
-        if old_content != content || old_spoiler != spoiler_text || old_sensitive != sensitive {
+    if let (Some((old_content, old_spoiler, old_sensitive, old_html)), Some(row)) = (previous, &row)
+    {
+        let text_changed =
+            old_content != content || old_spoiler != spoiler_text || old_sensitive != sensitive;
+        if text_changed {
             record_edit(&mut tx, &row.id, content, spoiler_text, sensitive).await?;
+        }
+        if text_changed || old_html != content_html {
+            crate::link_previews::purge_for_status(&mut tx, &row.id).await?;
         }
     }
     tx.commit().await?;
@@ -479,6 +485,7 @@ pub async fn delete_remote(
         reblog_of_id.as_deref(),
     )
     .await?;
+    crate::link_previews::purge_for_status(&mut tx, &status_id).await?;
     // The tombstone leaves the account's live set, so the count has to follow it, exactly
     // as `delete_owned` does for a local author. Remote notes are never boosts, but the
     // predicate is spelled out so a future remote reblog cannot start counting.
@@ -516,6 +523,7 @@ pub async fn delete_remote_actor(pool: &PgPool, account_id: &str) -> Result<u64,
             reblog_of_id.as_deref(),
         )
         .await?;
+        crate::link_previews::purge_for_status(&mut tx, status_id).await?;
     }
     // One write for the whole tombstone rather than one per status: the account lost
     // exactly the rows that counted toward its count.
@@ -1103,6 +1111,7 @@ pub async fn delete_owned(
         deleted.reblog_of_id.as_deref(),
     )
     .await?;
+    crate::link_previews::purge_for_status(&mut tx, status_id).await?;
     // `statuses::reblog` does not increment `account.statuses_count`, whereas `statuses::create`
     // does (including Misskey notes/renotes, which always carry `content_source`).
     let counts_toward_statuses_count = deleted.reblog_of_id.is_none()
@@ -1153,13 +1162,18 @@ pub async fn mark_sensitive(pool: &PgPool, status_id: &str) -> Result<bool, sqlx
 /// `by_id` deliberately keeps returning it: a link someone already has still resolves, and
 /// the moderator deciding about the report has to be able to open what it is about.
 pub async fn quarantine(pool: &PgPool, status_id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let updated = sqlx::query(
         "UPDATE status SET quarantined_at = now() WHERE id = $1 AND quarantined_at IS NULL",
     )
     .bind(status_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    if updated > 0 {
+        crate::link_previews::purge_for_status(&mut tx, status_id).await?;
+    }
+    tx.commit().await?;
     Ok(updated > 0)
 }
 
@@ -1733,6 +1747,28 @@ pub async fn public_hidden_status_ids(
     viewer: Option<&str>,
 ) -> Result<HashSet<String>, sqlx::Error> {
     hidden_status_ids_with(pool, status_ids, viewer, true).await
+}
+
+/// The ids among `status_ids` that are still live public/unlisted rows.
+///
+/// Used to revalidate a stored rich preview card whose target snapshot must stay public;
+/// [`public_hidden_status_ids`] supplies the moderation predicate on top of this.
+pub async fn public_status_ids(
+    pool: &PgPool,
+    status_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    if status_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM status \
+          WHERE id = ANY($1) AND deleted_at IS NULL AND quarantined_at IS NULL \
+            AND visibility IN ('public', 'unlisted')",
+    )
+    .bind(status_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 async fn hidden_status_ids_with(

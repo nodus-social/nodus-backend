@@ -30,9 +30,8 @@ own build in `configuration.urls` and the `X-Nodus-Version` header — not in
 ```
 
 Features we report as unavailable are exactly the ones we do not implement:
-`translation.enabled: false`, no `v2` filters, no `/api/v1/trends/links`. An app
-that probes a capability and falls back is supported; an app that assumes every
-endpoint exists is not.
+`translation.enabled: false`, no `v2` filters. An app that probes a capability and
+falls back is supported; an app that assumes every endpoint exists is not.
 
 [1] Mastodon apps compare against `4.x` semver, including the web client shipped
 inside Mastodon itself.
@@ -59,6 +58,22 @@ store the sanitised form: allow `p`, `br`, `a[href,rel,class]`, `span[class]`,
 hashtags to `<a class="mention hashtag" href="…">#tag</a>`. Unknown tags are
 unwrapped, not deleted, so no text is lost. Links get
 `rel="nofollow noopener noreferrer"` and `target="_blank"`.
+
+## Link preview cards
+
+Status documents carry an optional `card` object built from stored previews; a read never
+fetches a remote page while rendering. Generic web cards and fediverse account/status
+cards share Mastodon's `PreviewCard` fields plus a `kind` discriminator (`link`, `account`
+or `status`), with `account` or `status` present for the rich forms. Rich cards embed a
+public snapshot and are withheld when the target is deleted, quarantined, suspended,
+purged or no longer public; delete, quarantine, suspension and purge also purge the
+stored rows that embed the target. A sensitive target omits `content`/`content_text` and
+carries its spoiler text as the card description.
+
+`GET /api/v1/trends/links` returns recent public generic link cards from stored previews
+only. It applies the same public-listing moderation gate as search and trends/statuses
+(hidden, quarantined, silenced or suspended authors and blocked or paused domains are
+excluded) and never performs an outbound fetch.
 
 ## Account documents
 
@@ -113,6 +128,7 @@ Each local tag is emitted as
 | Accounts | `/api/v1/accounts/:id`, `/verify_credentials`, `/update_credentials`, `/statuses`, `/followers`, `/following`, `/follow`, `/unfollow`, `/block`, `/mute`, `/relationships`, `/search`, `/lookup` | yes |
 | Statuses | `POST /api/v1/statuses`, `GET/DELETE /:id`, `/context`, `/reblog`, `/unreblog`, `/favourite`, `/unfavourite`, `/bookmark`, `/history`, `/source`, `PUT /:id` | yes |
 | Timelines | `/api/v1/timelines/home`, `/public`, `/tag/:hashtag`, `/list/:id` (M2) | yes |
+| Trends | `/api/v1/trends/tags`, `/statuses`, `/links` | yes |
 | Notifications | `/api/v1/notifications`, `/:id`, `/clear`, `/dismiss` | yes |
 | Media | `POST /api/v2/media`, `GET /api/v1/media/:id`, `PUT /api/v2/media/:id` | yes |
 | Streaming | `/api/v1/streaming` (SSE + WS): `user`, `public`, `public:local`, `direct`, `list` (M2) | yes |
@@ -132,8 +148,9 @@ Each local tag is emitted as
 
 ## Known deviations, stated up front
 
-- **No `/api/v1/trends/*` in M0.** Requires aggregation we have not designed; the
-  endpoint answers `404` and `configuration` does not advertise it.
+- **Trends are local.** `/api/v1/trends/tags` and `/statuses` rank stored engagement,
+  and `/api/v1/trends/links` ranks stored public generic link cards; it does not fetch
+  the linked pages.
 - **`/api/v1/statuses/:id/history`** returns the current version only until edit
   history lands; `edited_at` is still set, so apps show the edit marker.
 - **Streaming health**: the endpoint accepts both `Accept: text/event-stream` and a
