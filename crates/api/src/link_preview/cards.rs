@@ -66,6 +66,22 @@ pub(crate) struct StatusPreviewStatus {
     pub sensitive: bool,
     pub visibility: String,
     pub account: AccountDto,
+    /// The post's own attachments, so a status preview can show what the post carries.
+    /// Absent on a sensitive target and when the post has no media.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_attachments: Vec<PreviewMedia>,
+}
+
+/// One attachment carried by a `"status"` preview card.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PreviewMedia {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+    pub preview_url: String,
+    pub description: Option<String>,
+    pub blurhash: Option<String>,
+    pub sensitive: bool,
 }
 
 impl PreviewCard {
@@ -280,6 +296,7 @@ pub(super) fn status_card(
     account: &AccountRow,
     instance: &InstanceConfig,
     image: Option<String>,
+    media_attachments: Vec<PreviewMedia>,
 ) -> PreviewCard {
     let account_dto = AccountDto::from_row(account, instance);
     let url = crate::dto::status_url(row, account, instance, None);
@@ -324,6 +341,7 @@ pub(super) fn status_card(
         sensitive: row.sensitive,
         visibility: row.visibility.clone(),
         account: account_dto.clone(),
+        media_attachments,
     };
     PreviewCard {
         url: url.clone(),

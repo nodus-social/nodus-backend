@@ -14,7 +14,11 @@ use super::cards::{self, PreviewCard};
 use super::extract::{AccountTarget, ClassifiedLink, LinkTarget, StatusTarget};
 use super::fetch::{fetch_url, Fetched};
 use crate::backfill::Budget;
+use crate::dto::MediaAttachmentDto;
 use crate::state::AppState;
+
+/// The most attachments one status preview carries.
+const PREVIEW_MEDIA_MAX: usize = 4;
 
 pub(super) struct ResolvedCard {
     pub card: Option<PreviewCard>,
@@ -84,9 +88,19 @@ async fn resolve_status_card(
 ) -> ResolvedCard {
     match resolve_status(state, target).await {
         StatusLookup::Public(row, account) => {
-            let image = first_media_url(state, &row).await;
+            let media = preview_media(state, &row).await;
+            let image = media
+                .first()
+                .map(|first| first.preview_url.clone())
+                .filter(|url| !url.is_empty());
             ResolvedCard {
-                card: Some(cards::status_card(&row, &account, state.instance(), image)),
+                card: Some(cards::status_card(
+                    &row,
+                    &account,
+                    state.instance(),
+                    image,
+                    media,
+                )),
                 failed: false,
             }
         }
@@ -294,12 +308,38 @@ fn alternate_status_uri(parsed: &url::Url) -> Option<String> {
     None
 }
 
-async fn first_media_url(state: &AppState, row: &StatusRow) -> Option<String> {
-    let rows = media::by_status(state.store().pool(), &row.id).await.ok()?;
-    let first = rows.into_iter().next()?;
-    Some(first.remote_url.unwrap_or_else(|| {
-        state
-            .instance()
-            .url(&format!("/media/{}/preview", first.id))
-    }))
+/// The attachments a status preview carries, and the one used for the card's own image.
+///
+/// A sensitive target's body stays behind its warning, so its attachments are left out of
+/// the preview the same way its content is; the web paint draws the warning instead.
+async fn preview_media(state: &AppState, row: &StatusRow) -> Vec<cards::PreviewMedia> {
+    if row.sensitive {
+        return Vec::new();
+    }
+    let Ok(rows) = media::by_status(state.store().pool(), &row.id).await else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .take(PREVIEW_MEDIA_MAX)
+        .map(|media| {
+            let url = media.remote_url.clone().unwrap_or_else(|| {
+                state
+                    .instance()
+                    .url(&format!("/media/{}/compressed", media.id))
+            });
+            let preview_url = media.remote_url.clone().unwrap_or_else(|| {
+                state
+                    .instance()
+                    .url(&format!("/media/{}/preview", media.id))
+            });
+            cards::PreviewMedia {
+                kind: MediaAttachmentDto::kind_name(&media.content_type).to_owned(),
+                url,
+                preview_url,
+                description: (!media.description.is_empty()).then_some(media.description),
+                blurhash: media.blurhash,
+                sensitive: media.sensitive,
+            }
+        })
+        .collect()
 }

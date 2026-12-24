@@ -220,7 +220,7 @@ async fn batch(
                 .await?;
                 let items = documents
                     .into_iter()
-                    .map(|document| serde_json::to_value(document))
+                    .map(serde_json::to_value)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| serialise_error(&error))?;
                 (Some(serde_json::Value::Array(items)), None)

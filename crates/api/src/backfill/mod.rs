@@ -86,15 +86,14 @@ pub(crate) async fn refresh_metadata_within(
     let Some(left) = budget.left() else {
         return Ok(account);
     };
-    let _flight = match tokio::time::timeout(left, gate.lock_owned()).await {
-        Ok(guard) => guard,
-        Err(_) => {
-            tracing::debug!(
-                account = %account.id,
-                "profile refresh already in flight; serving stored row"
-            );
-            return Ok(account);
-        }
+    let _flight = if let Ok(guard) = tokio::time::timeout(left, gate.lock_owned()).await {
+        guard
+    } else {
+        tracing::debug!(
+            account = %account.id,
+            "profile refresh already in flight; serving stored row"
+        );
+        return Ok(account);
     };
     let account = match state.store().account(&account.id).await {
         Ok(Some(current)) => current,
