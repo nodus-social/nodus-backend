@@ -164,13 +164,22 @@ pub fn router(state: AppState) -> axum::Router {
             post(statuses::favourite).delete(statuses::unfavourite),
         )
         .route(
+            "/api/v1/statuses/{id}/unfavourite",
+            post(statuses::unfavourite),
+        )
+        .route(
             "/api/v1/statuses/{id}/bookmark",
             post(statuses::bookmark).delete(statuses::unbookmark),
+        )
+        .route(
+            "/api/v1/statuses/{id}/unbookmark",
+            post(statuses::unbookmark),
         )
         .route(
             "/api/v1/statuses/{id}/reblog",
             post(statuses::reblog).delete(statuses::unreblog),
         )
+        .route("/api/v1/statuses/{id}/unreblog", post(statuses::unreblog))
         .route("/api/v1/statuses/{id}/context", get(statuses::context))
         .route("/api/v1/statuses/{id}/history", get(statuses::history))
         .route(

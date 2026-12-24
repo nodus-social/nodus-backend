@@ -3,8 +3,6 @@
 //! Everything here is additive. A Mastodon client never calls it; a client that
 //! negotiated `nodus-1` uses it to replace a timeline refresh with a diff.
 
-use std::collections::HashMap;
-
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,7 +13,7 @@ use nodus_server_core::pagination::PageParams;
 use nodus_server_sdk::nodus::{
     BatchCall, BatchResponse, BatchResult, SyncDiff, SyncEvent, SyncRoot, Verb, CONTRACT_VERSION,
 };
-use nodus_server_store::{accounts, events, statuses};
+use nodus_server_store::{events, statuses};
 
 use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
@@ -174,10 +172,10 @@ async fn batch(
             Verb::Status { id } => match statuses::by_id(state.store().pool(), &id).await? {
                 Some(row) if crate::statuses::can_view(&state, Some(&auth), &row).await? => {
                     match state.store().account(&row.account_id).await? {
-                        Some(account) => (
+                        Some(_) => (
                             Some(
                                 serde_json::to_value(
-                                    status_document(&state, &row, &account).await?,
+                                    crate::statuses::dto(&state, &row, Some(&auth)).await?,
                                 )
                                 .map_err(|error| serialise_error(&error))?,
                             ),
@@ -212,70 +210,19 @@ async fn batch(
                     Some(&auth.0.account.id),
                 )
                 .await?;
-                let mut original_ids: Vec<String> = page
-                    .items
-                    .iter()
-                    .filter_map(|row| row.reblog_of_id.clone())
-                    .collect();
-                original_ids.sort_unstable();
-                original_ids.dedup();
-                let originals = statuses::by_ids(state.store().pool(), &original_ids).await?;
-                let original_rows: HashMap<&str, &statuses::StatusRow> =
-                    originals.iter().map(|row| (row.id.as_str(), row)).collect();
-                let mut author_ids: Vec<String> = page
-                    .items
-                    .iter()
-                    .map(|row| row.account_id.clone())
-                    .collect();
-                author_ids.extend(originals.iter().map(|row| row.account_id.clone()));
-                author_ids.sort_unstable();
-                author_ids.dedup();
-                let mut status_ids: Vec<String> =
-                    page.items.iter().map(|row| row.id.clone()).collect();
-                status_ids.extend(originals.iter().map(|row| row.id.clone()));
-                status_ids.sort_unstable();
-                status_ids.dedup();
-                let hydrated = state
-                    .store()
-                    .batch()
-                    .accounts(&author_ids)
-                    .reactions(&status_ids)
-                    .run()
-                    .await?;
-                let authors = hydrated.accounts;
-                let reactions = hydrated.reactions.unwrap_or_default();
-                let mut documents = Vec::with_capacity(page.items.len());
-                for row in &page.items {
-                    if let Some(account) = authors.get(&row.account_id) {
-                        let original = row
-                            .reblog_of_id
-                            .as_deref()
-                            .and_then(|original_id| original_rows.get(original_id).copied())
-                            .and_then(|original| {
-                                authors
-                                    .get(&original.account_id)
-                                    .map(|original_account| (original, original_account))
-                            });
-                        let mut document = crate::dto::StatusDto::from_row_with_media_and_original(
-                            row,
-                            account,
-                            state.instance(),
-                            &[],
-                            original,
-                        );
-                        if let Some(counts) = reactions.get(&row.id) {
-                            document.reactions.clone_from(counts);
-                        }
-                        documents.push(document);
-                    }
-                }
-                crate::link_preview::attach_stored_for_dtos(&state, &mut documents).await;
-                let mut items = Vec::with_capacity(documents.len());
-                for document in documents {
-                    items.push(
-                        serde_json::to_value(document).map_err(|error| serialise_error(&error))?,
-                    );
-                }
+                let (documents, _, _) = crate::pages::hydrate_public_statuses(
+                    &state,
+                    page.items,
+                    Some(&auth.0.account.id),
+                    &[],
+                    None,
+                )
+                .await?;
+                let items = documents
+                    .into_iter()
+                    .map(|document| serde_json::to_value(document))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| serialise_error(&error))?;
                 (Some(serde_json::Value::Array(items)), None)
             }
             Verb::Context { .. } => (
@@ -297,40 +244,6 @@ fn serialise_error(error: &serde_json::Error) -> ApiError {
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         error.to_string(),
     )
-}
-
-async fn status_document(
-    state: &AppState,
-    row: &statuses::StatusRow,
-    account: &accounts::AccountRow,
-) -> ApiResult<crate::dto::StatusDto> {
-    let original = match &row.reblog_of_id {
-        Some(original_id) => match statuses::by_id(state.store().pool(), original_id).await? {
-            Some(original) => state
-                .store()
-                .account(&original.account_id)
-                .await?
-                .map(|original_account| (original, original_account)),
-            None => None,
-        },
-        None => None,
-    };
-    let mut dto = crate::dto::StatusDto::from_row_with_media_and_original(
-        row,
-        account,
-        state.instance(),
-        &[],
-        original
-            .as_ref()
-            .map(|(original, original_account)| (original, original_account)),
-    );
-    let pool = state.store().pool();
-    dto.reactions = statuses::reactions(pool, &row.id).await?;
-    if let Some(reblog) = dto.reblog.as_mut() {
-        reblog.reactions = statuses::reactions(pool, &reblog.id).await?;
-    }
-    crate::link_preview::attach_stored_for_dtos(state, std::slice::from_mut(&mut dto)).await;
-    Ok(dto)
 }
 
 #[derive(Debug, Deserialize)]

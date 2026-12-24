@@ -612,8 +612,10 @@ pub async fn favourite(
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusDto>> {
     auth.require_scope("write:favourites")?;
-    let row = visible_status(&state, Some(&auth), &id).await?;
-    nodus_server_store::social::favourite(state.store().pool(), &auth.0.account.id, &id).await?;
+    let mut row = visible_status(&state, Some(&auth), &id).await?;
+    row.favourites_count =
+        nodus_server_store::social::favourite(state.store().pool(), &auth.0.account.id, &id)
+            .await?;
     crate::outbox::deliver_reaction(
         &state,
         &auth.0.account.id,
@@ -631,8 +633,10 @@ pub async fn unfavourite(
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusDto>> {
     auth.require_scope("write:favourites")?;
-    let row = visible_status(&state, Some(&auth), &id).await?;
-    nodus_server_store::social::unfavourite(state.store().pool(), &auth.0.account.id, &id).await?;
+    let mut row = visible_status(&state, Some(&auth), &id).await?;
+    row.favourites_count =
+        nodus_server_store::social::unfavourite(state.store().pool(), &auth.0.account.id, &id)
+            .await?;
     crate::outbox::deliver_reaction(
         &state,
         &auth.0.account.id,
