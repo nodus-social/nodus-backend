@@ -84,9 +84,11 @@ pub(crate) fn outbox_next(document: &Value, actor_uri: &str) -> Option<String> {
 pub(crate) enum OutboxItem {
     /// A note the account published: a `Create` with the object inline, or the note itself.
     Note(Value),
-    /// A boost: the URL of the note being announced, when it was announced, and the note
-    /// itself when the `Announce` embedded it.
+    /// A boost: the `Announce` activity's own id when it published one, the URL of the
+    /// note being announced, when it was announced, and the note itself when the `Announce`
+    /// embedded it.
     Boost {
+        activity_id: Option<String>,
         target: String,
         published: Option<String>,
         embedded: Option<Value>,
@@ -121,6 +123,7 @@ fn item_of(member: &Value) -> Option<OutboxItem> {
         Some("Announce") => {
             let object = member.get("object")?;
             Some(OutboxItem::Boost {
+                activity_id: member.get("id").and_then(Value::as_str).map(str::to_owned),
                 target: announce_target(object)?,
                 published: member
                     .get("published")

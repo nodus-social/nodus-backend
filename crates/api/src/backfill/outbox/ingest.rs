@@ -31,9 +31,9 @@ const ENRICHMENT_BUDGET: StdDuration = StdDuration::from_secs(2);
 /// How much of the request budget must be left after the page read before optional side
 /// fetches are attempted at all: a slow page replies with the inline posts it has.
 const ENRICHMENT_RESERVE: StdDuration = StdDuration::from_secs(3);
-/// How far ahead of this instance's clock a peer's publication time may be before a fresh
-/// id is minted instead. Minutes of skew are normal; a date far in the future would pin a
-/// post to the top of the account's profile for good.
+/// How far ahead of this instance's clock a peer's publication time may be before the
+/// row is placed at the Unix epoch instead. Minutes of skew are normal; a date far in the
+/// future would pin a post to the top of the account's profile for good.
 const FUTURE_SKEW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// How many object fetches one walk has spent, so a page of boosts cannot become a crawl.
@@ -46,6 +46,7 @@ pub(super) struct Fetches {
 /// One `Announce` reduced to the fields storing a boost needs.
 #[derive(Clone, Copy)]
 struct BoostParts<'a> {
+    activity_id: Option<&'a str>,
     target: &'a str,
     embedded: Option<&'a Value>,
     published: Option<&'a str>,
@@ -76,11 +77,13 @@ pub(super) async fn ingest_page(
                 store_note(state, account, note, signer, &enrichment, fetches).await?
             }
             OutboxItem::Boost {
+                activity_id,
                 target,
                 published,
                 embedded,
             } => {
                 let boost = BoostParts {
+                    activity_id: activity_id.as_deref(),
                     target,
                     embedded: embedded.as_ref(),
                     published: published.as_deref(),
@@ -145,30 +148,73 @@ async fn ingest_published(
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> ApiResult<()> {
-    let id = published_id(note.get("published").and_then(Value::as_str));
+    let id = note
+        .get("id")
+        .and_then(Value::as_str)
+        .map(|uri| published_id(uri, note.get("published").and_then(Value::as_str)));
     let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
     crate::activitypub::ingest_note_with_id(state, author, note, id.as_deref(), quote_fetch).await
 }
 
-/// The id a backfilled row is stored under: the time it was published.
+/// The deterministic id a remote note is stored under: publication time in the timestamp
+/// bits and a hash of its canonical URI in the entropy bits.
 ///
 /// A profile page orders by id, and an id is otherwise minted when the row is written — so
 /// a note fetched months late would sort above every note already here, and the `max_id` a
 /// client sends back for "load older" would name the wrong boundary once the older page
-/// was stored. Putting the publication time in the id (`ULID` timestamp plus fresh random
-/// bits) makes the ordering the account's chronology, which is also what lets the page read
-/// be repeated after an older outbox page is stored. `None` — a document with no usable
-/// time, or one dated in the far future — falls back to a freshly minted id.
-pub(crate) fn published_id(published: Option<&str>) -> Option<String> {
-    let at = chrono::DateTime::parse_from_rfc3339(published?).ok()?;
-    let millis = u64::try_from(at.timestamp_millis()).ok()?;
-    if millis > Id::MAX_TIMESTAMP_MS || millis > future_limit_ms() {
-        return None;
-    }
-    Some(Id::at(millis, Id::new().as_u128()).to_string())
+/// was stored. Hashing the canonical URI makes every Nodus instance derive the same id for
+/// the same note, so `/@handle@host/<id>` links stay replicable instead of naming one
+/// instance's random state. `published` is parsed as RFC 3339; a missing, unreadable or
+/// far-future time places the row at the Unix epoch, which keeps the id deterministic
+/// without pinning a peer's bad clock to the top of the profile.
+pub(crate) fn published_id(uri: &str, published: Option<&str>) -> String {
+    Id::deterministic(uri, published_millis(published)).to_string()
 }
 
-/// The newest publication time whose id this instance will accept.
+/// The deterministic id a remote boost wrapper is stored under.
+///
+/// The `Announce` activity's own id names it when the peer published one; otherwise the
+/// boosted note and publication time name it. The booster is always part of the identity,
+/// so another actor reusing an activity id cannot collide with this row, and the distinct
+/// `announce:` prefix keeps a boost from sharing an id with the note it wraps. The
+/// timestamp is the announcement's publication time, so a backfilled boost sorts beside
+/// the account's own chronology.
+pub(crate) fn boost_id(
+    activity_id: Option<&str>,
+    actor_uri: &str,
+    target_uri: &str,
+    published: Option<&str>,
+) -> String {
+    let identity = match activity_id.filter(|id| !id.is_empty()) {
+        Some(id) => format!("announce:{actor_uri}\n{id}"),
+        None => format!(
+            "announce:{actor_uri}\n{target_uri}\n{}",
+            published.unwrap_or_default()
+        ),
+    };
+    published_id(&identity, published)
+}
+
+/// Publication milliseconds for a deterministic id, or `0` when the time is unusable.
+///
+/// `0` is the Unix epoch: a row with no trustworthy time sorts at the bottom instead of
+/// the top. A date more than [`FUTURE_SKEW_MS`] ahead of this instance's clock is treated
+/// the same way, because a peer whose clock runs fast must not pin its post to the top of
+/// the profile; a value past [`Id::MAX_TIMESTAMP_MS`] cannot be encoded in a ULID at all.
+fn published_millis(published: Option<&str>) -> u64 {
+    let Some(millis) = published
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+    else {
+        return 0;
+    };
+    if millis > Id::MAX_TIMESTAMP_MS || millis > future_limit_ms() {
+        return 0;
+    }
+    millis
+}
+
+/// The newest publication time whose id this instance will accept as a date.
 fn future_limit_ms() -> u64 {
     let now = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
     now.saturating_add(u64::try_from(FUTURE_SKEW_MS).unwrap_or(0))
@@ -188,6 +234,7 @@ async fn store_boost(
     fetches: &mut Fetches,
 ) -> ApiResult<Option<StatusRow>> {
     let BoostParts {
+        activity_id,
         target,
         embedded,
         published,
@@ -203,9 +250,10 @@ async fn store_boost(
     let Some(original) = original else {
         return Ok(None);
     };
-    let id = published_id(published);
+    let actor_uri = account.uri.as_deref().unwrap_or(&account.id);
+    let id = boost_id(activity_id, actor_uri, target, published);
     let Some((row, created)) =
-        statuses::reblog_remote_status(pool, &account.id, &original.id, id.as_deref()).await?
+        statuses::reblog_remote_status(pool, &account.id, &original.id, Some(&id)).await?
     else {
         return Ok(None);
     };

@@ -17,6 +17,7 @@ use std::sync::Mutex;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 /// Monotonicity inside a millisecond needs shared state, so the generator is a
@@ -70,6 +71,37 @@ impl Id {
 
     /// The largest `timestamp_ms` [`Id::at`] accepts: the 48 bits a `ULID` timestamp has.
     pub const MAX_TIMESTAMP_MS: u64 = (1 << 48) - 1;
+
+    /// A deterministic id for a remote object named by `key`, placed at `timestamp_ms`.
+    ///
+    /// Remote rows must get the same id on every Nodus instance: a link like
+    /// `/@handle@host/<id>` has to resolve on another instance or after a server move, and
+    /// a per-instance random id makes that link local state. Local rows keep using
+    /// [`Id::new`] and stay random.
+    ///
+    /// The 48 timestamp bits are `timestamp_ms` clamped to [`Id::MAX_TIMESTAMP_MS`]; the 80
+    /// entropy bits are the first 80 bits of the `SHA-256` of `key` (the canonical remote
+    /// `uri`, or a composed boost identity). Same key and time always give the same id.
+    ///
+    /// The mapping is one-way: an id does not reveal the remote `uri` beyond its timestamp.
+    /// Collision resistance is bounded by the 80 entropy bits a `ULID` leaves: two distinct
+    /// keys at the same timestamp collide with probability 2^-80, and a birthday collision
+    /// becomes likely around 2^40 keys. A different encoded timestamp gives different
+    /// leading 48 bits unless both values clamp to [`Id::MAX_TIMESTAMP_MS`]. The status
+    /// `uri` unique constraint remains the authority on duplicate remote rows; this helper
+    /// only keeps ids stable.
+    #[must_use]
+    pub fn deterministic(key: &str, timestamp_ms: u64) -> Self {
+        let digest = Sha256::digest(key.as_bytes());
+        // `Ulid::from_parts` keeps the low 80 bits of the entropy argument, so the digest's
+        // first 80 bits sit in the last ten bytes of the 128-bit value.
+        let mut entropy = [0u8; 16];
+        entropy[6..].copy_from_slice(&digest[..10]);
+        Self::at(
+            timestamp_ms.min(Self::MAX_TIMESTAMP_MS),
+            u128::from_be_bytes(entropy),
+        )
+    }
 }
 
 impl Default for Id {
@@ -158,6 +190,39 @@ mod tests {
         assert_eq!(
             Id::at(Id::MAX_TIMESTAMP_MS, 0).timestamp_ms(),
             Id::MAX_TIMESTAMP_MS
+        );
+    }
+
+    #[test]
+    fn a_deterministic_id_is_stable_and_picks_both_halves() {
+        let key = "https://remote.test/notes/1";
+        let at = 1_700_000_000_000;
+        let id = Id::deterministic(key, at);
+        assert_eq!(
+            id,
+            Id::deterministic(key, at),
+            "the same input is the same id"
+        );
+        assert_eq!(id.timestamp_ms(), at);
+        assert_eq!(
+            Id::from_str(&id.to_string()).expect("a valid ULID"),
+            id,
+            "the rendered id parses back"
+        );
+        assert_ne!(
+            Id::deterministic("https://remote.test/notes/2", at),
+            id,
+            "the key decides the entropy bits"
+        );
+        assert_ne!(
+            Id::deterministic(key, at + 1),
+            id,
+            "the timestamp decides the leading bits"
+        );
+        assert_eq!(
+            Id::deterministic(key, u64::MAX).timestamp_ms(),
+            Id::MAX_TIMESTAMP_MS,
+            "a timestamp past 48 bits is clamped instead of truncated"
         );
     }
 

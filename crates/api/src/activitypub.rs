@@ -612,7 +612,8 @@ async fn ingest_activity(state: &AppState, activity: &Activity) -> ApiResult<()>
         }
         ActivityKind::Announce => {
             if let Some(target) = activity_target_id(activity) {
-                boost_local(state, &remote, target).await?;
+                let published = activity.extra.get("published").and_then(Value::as_str);
+                boost_local(state, &remote, target, activity.id.as_deref(), published).await?;
             }
         }
         ActivityKind::Create => {
@@ -1600,7 +1601,13 @@ async fn undo_reaction(
     Ok(())
 }
 
-async fn boost_local(state: &AppState, remote: &AccountRow, target: &str) -> ApiResult<()> {
+async fn boost_local(
+    state: &AppState,
+    remote: &AccountRow,
+    target: &str,
+    activity_id: Option<&str>,
+    published: Option<&str>,
+) -> ApiResult<()> {
     let Some(row) = nodus_server_store::statuses::by_uri(state.store().pool(), target).await?
     else {
         return Ok(());
@@ -1608,7 +1615,10 @@ async fn boost_local(state: &AppState, remote: &AccountRow, target: &str) -> Api
     if !row.local {
         return Ok(());
     }
-    nodus_server_store::statuses::reblog(state.store().pool(), &remote.id, &row.id).await?;
+    let actor_uri = remote.uri.as_deref().unwrap_or(&remote.id);
+    let id = crate::backfill::boost_id(activity_id, actor_uri, target, published);
+    nodus_server_store::statuses::reblog_with_id(state.store().pool(), &remote.id, &row.id, &id)
+        .await?;
     nodus_server_store::social::notify(
         state.store().pool(),
         &row.account_id,
@@ -1643,9 +1653,10 @@ pub(crate) async fn ingest_note(
 
 /// The same ingest under an id the caller chose.
 ///
-/// The remote-profile backfill is the one caller that passes one: a profile page pages by
-/// id, so a note fetched months late belongs at the time it was published rather than
-/// above everything already stored. An id minted here is what an inbound delivery gets.
+/// The remote-profile and thread backfill pass one: a profile page orders by id, so a note
+/// fetched months late belongs at the time it was published rather than above everything
+/// already stored. A `None` here still derives the same deterministic id from the note's
+/// canonical URI and `published` time, so an inbound delivery and a backfill agree.
 pub(crate) async fn ingest_note_with_id(
     state: &AppState,
     remote: &AccountRow,
@@ -1721,11 +1732,11 @@ async fn ingest_note_document(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
-    let minted = nodus_server_core::Id::new().to_string();
+    let derived = crate::backfill::published_id(&note.id, Some(&note.published));
     let row = statuses::upsert_remote(
         state.store().pool(),
         &statuses::NewRemoteStatus {
-            id: id.unwrap_or(&minted),
+            id: id.unwrap_or(&derived),
             account_id: &remote.id,
             uri: &note.id,
             content: &content,
@@ -3026,6 +3037,11 @@ mod tests {
                 .await
                 .expect("lookup target")
                 .expect("target stored");
+            assert_eq!(
+                target_row.id,
+                Id::deterministic(target_uri, 1_767_225_600_000).to_string(),
+                "a quoted target derives its id from its canonical uri and published time"
+            );
 
             let source_uri = "https://misskey.io/notes/av3fvlm6misl3fzj";
             let source = serde_json::json!({
@@ -4894,5 +4910,76 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn independent_ingests_of_the_same_remote_note_derive_the_same_id() {
+        use std::sync::{Arc, Mutex};
+
+        if std::env::var("DATABASE_URL").is_err() {
+            return;
+        }
+        let note_uri = "https://remote.test/notes/deterministic";
+        let published = "2026-01-01T00:00:00Z";
+        let ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            let ids = Arc::clone(&ids);
+            with_isolated_state(move |store, state| async move {
+                let remote = seed_remote(&store, "https://remote.test/users/mallory").await;
+                let note = serde_json::json!({
+                    "id": note_uri,
+                    "type": "Note",
+                    "attributedTo": "https://remote.test/users/mallory",
+                    "published": published,
+                    "content": "<p>the same note on every instance</p>"
+                });
+                ingest_note(&state, &remote, &note)
+                    .await
+                    .expect("ingest note");
+                let stored = statuses::by_uri(store.pool(), note_uri)
+                    .await
+                    .expect("lookup")
+                    .expect("stored status");
+                ids.lock().expect("lock ids").push(stored.id);
+
+                let explicit_id = Id::new().to_string();
+                let explicit_uri = "https://remote.test/notes/explicit";
+                crate::activitypub::ingest_note_with_id(
+                    &state,
+                    &remote,
+                    &serde_json::json!({
+                        "id": explicit_uri,
+                        "type": "Note",
+                        "attributedTo": "https://remote.test/users/mallory",
+                        "published": published,
+                        "content": "<p>explicit id</p>"
+                    }),
+                    Some(&explicit_id),
+                    crate::quote::QuoteFetch::LocalOnly,
+                )
+                .await
+                .expect("ingest explicit id");
+                let explicit_row = statuses::by_uri(store.pool(), explicit_uri)
+                    .await
+                    .expect("lookup explicit")
+                    .expect("stored explicit status");
+                assert_eq!(
+                    explicit_row.id, explicit_id,
+                    "an explicit id still wins over the derived one"
+                );
+            })
+            .await;
+        }
+        let ids = ids.lock().expect("lock ids");
+        assert_eq!(ids.len(), 2, "both isolated ingests ran");
+        assert_eq!(
+            ids[0], ids[1],
+            "two independent ingest calls derive the same remote note id"
+        );
+        assert_eq!(
+            ids[0],
+            Id::deterministic(note_uri, 1_767_225_600_000).to_string(),
+            "the id is the canonical uri and published-time hash, not random state"
+        );
     }
 }

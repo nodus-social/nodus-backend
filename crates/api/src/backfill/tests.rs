@@ -11,10 +11,9 @@ use super::actor::{
     actor_facts, fields_json, first_page_url, has_members, plain_row, profile_rows, total_items,
 };
 use super::misskey::{actor_is_misskey, shown_user};
-use super::outbox::ingest::published_id;
 use super::outbox::may_read_next;
 use super::outbox::page::{outbox_next, page_items, OutboxItem};
-use super::{fetchable_url, same_origin_url};
+use super::{boost_id, fetchable_url, published_id, same_origin_url};
 
 const ACTOR: &str = "https://misskey.io/users/9abc";
 
@@ -286,6 +285,7 @@ fn an_outbox_page_yields_the_notes_and_boosts_it_publishes() {
     assert_eq!(
         items[1],
         OutboxItem::Boost {
+            activity_id: Some("https://misskey.io/notes/2/activity".to_owned()),
             target: "https://other.test/notes/2".to_owned(),
             published: Some("2026-01-02T00:00:00Z".to_owned()),
             embedded: None,
@@ -294,6 +294,7 @@ fn an_outbox_page_yields_the_notes_and_boosts_it_publishes() {
     assert_eq!(
         items[2],
         OutboxItem::Boost {
+            activity_id: None,
             target: "https://other.test/notes/3".to_owned(),
             published: None,
             embedded: Some(json!({ "id": "https://other.test/notes/3", "type": "Note" })),
@@ -344,22 +345,76 @@ fn an_outbox_next_page_must_stay_on_the_accounts_own_origin() {
 
 #[test]
 fn a_backfilled_row_is_dated_by_its_publication_time() {
-    let older = published_id(Some("2026-01-01T00:00:00Z")).expect("a past date is usable");
-    let newer = published_id(Some("2026-02-01T00:00:00Z")).expect("a past date is usable");
+    let uri = "https://misskey.test/notes/1";
+    let older = published_id(uri, Some("2026-01-01T00:00:00Z"));
+    let newer = published_id(uri, Some("2026-02-01T00:00:00Z"));
     assert!(
         older < newer,
         "the row's place in an id-ordered page is when it was published"
     );
     assert_eq!(
-        published_id(None),
-        None,
-        "a note with no published time keeps a freshly minted id"
+        published_id(uri, Some("2026-01-01T00:00:00Z")),
+        older,
+        "the same canonical note and time always derive the same id"
     );
-    assert_eq!(published_id(Some("last tuesday")), None);
+    assert_ne!(
+        published_id("https://misskey.test/notes/2", Some("2026-01-01T00:00:00Z")),
+        older,
+        "another note at the same time is another id"
+    );
+    let unparseable = published_id(uri, Some("last tuesday"));
+    let missing = published_id(uri, None);
     assert_eq!(
-        published_id(Some("2999-01-01T00:00:00Z")),
-        None,
-        "a date in the far future would pin a post to the top of the profile"
+        unparseable, missing,
+        "a missing or unreadable time lands on the Unix epoch, not a random id"
+    );
+    assert_eq!(
+        published_id(uri, Some("2999-01-01T00:00:00Z")),
+        unparseable,
+        "a far-future date cannot pin a post to the top of the profile"
+    );
+    assert_eq!(
+        missing
+            .parse::<nodus_server_core::Id>()
+            .expect("a valid ULID")
+            .timestamp_ms(),
+        0,
+        "the unusable date sorts at the bottom"
+    );
+}
+
+#[test]
+fn a_boost_id_is_derived_from_the_announce_not_the_wrapped_note() {
+    let target = "https://other.test/notes/1";
+    let actor = "https://misskey.test/users/alice";
+    let published = Some("2026-01-02T00:00:00Z");
+    let announce = Some("https://misskey.test/notes/activity/1");
+    let from_announce = boost_id(announce, actor, target, published);
+    assert_eq!(
+        from_announce,
+        boost_id(announce, actor, target, published),
+        "the same announcement always derives the same boost id"
+    );
+    assert_ne!(
+        from_announce,
+        published_id(target, published),
+        "the boost wrapper never collides with the note it wraps"
+    );
+    let without_id = boost_id(None, actor, target, published);
+    assert_eq!(
+        without_id,
+        boost_id(None, actor, target, published),
+        "the fallback identity is deterministic too"
+    );
+    assert_ne!(
+        without_id,
+        boost_id(None, "https://misskey.test/users/bob", target, published),
+        "another booster is another boost"
+    );
+    assert_ne!(
+        without_id,
+        boost_id(None, actor, "https://other.test/notes/2", published),
+        "another boosted note is another boost"
     );
 }
 

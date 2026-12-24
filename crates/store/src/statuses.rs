@@ -1502,6 +1502,23 @@ pub async fn reblog(
         .map(|(row, _created)| row))
 }
 
+/// Copies a status into the booster's timeline under an id the caller derived.
+///
+/// An inbound `Announce` names its activity id, so a remote actor's boost of a local status
+/// is stored under the deterministic id every instance derives for that announcement. A
+/// repeated delivery finds the active boost by `(reblog_of_id, account_id)` and returns it
+/// unchanged, exactly as [`reblog`] does.
+pub async fn reblog_with_id(
+    pool: &PgPool,
+    account_id: &str,
+    original_id: &str,
+    id: &str,
+) -> Result<Option<StatusRow>, sqlx::Error> {
+    Ok(insert_reblog(pool, account_id, original_id, true, Some(id))
+        .await?
+        .map(|(row, _created)| row))
+}
+
 /// Copies a status into the booster's timeline, returning the active reblog row and
 /// whether it was newly created (`false` when an active reblog already existed).
 pub async fn reblog_status(

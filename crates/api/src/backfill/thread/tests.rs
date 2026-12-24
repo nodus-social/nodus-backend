@@ -10,6 +10,7 @@ use super::ancestors::AncestorWalk;
 use super::misskey::parse::{children_notes, note_document, note_route, note_uri};
 use super::parse::{self, RepliesSource, ReplyEntry};
 use super::MAX_ANCESTOR_DEPTH;
+use crate::backfill::published_id;
 
 const NOTE: &str = "https://remote.test/notes/1";
 const ACTOR: &str = "https://remote.test/users/alice";
@@ -219,6 +220,37 @@ fn misskey_children_payload_maps_to_notes_and_documents() {
     assert_eq!(
         note_uri(&notes[0], "https://misskey.io").as_deref(),
         Some("https://misskey.io/notes/av1")
+    );
+}
+
+#[test]
+fn a_misskey_fallback_note_derives_its_id_from_the_canonical_uri_and_time() {
+    let note = json!({
+        "id": "av9",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "text": "hello",
+        "user": { "id": "u1", "username": "bob", "host": null }
+    });
+    let fallback = note_document(&note, "https://misskey.io", None).expect("fallback note");
+    let canonical = parse::note_uri(&fallback).expect("canonical uri");
+    assert_eq!(canonical, "https://misskey.io/notes/av9");
+    let published = fallback["published"].as_str();
+    let id = published_id(canonical, published);
+    assert_eq!(
+        id,
+        published_id(canonical, Some("2026-01-01T00:00:00Z")),
+        "the fallback document's canonical uri and publication time pick the id"
+    );
+    assert_eq!(id, published_id("https://misskey.io/notes/av9", published));
+    assert_ne!(
+        id,
+        published_id("https://misskey.io/notes/av10", published),
+        "another note at the same time is another id"
+    );
+    assert_ne!(
+        id,
+        published_id(canonical, Some("2026-01-02T00:00:00Z")),
+        "the same note at another time is another id"
     );
 }
 

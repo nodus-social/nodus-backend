@@ -13,7 +13,7 @@ use nodus_server_store::statuses;
 
 use super::parse::{self, RepliesSource, ReplyEntry};
 use super::{Crawl, ReplyTask, MAX_REPLIES, MAX_REPLY_DEPTH};
-use crate::backfill::outbox::ingest::published_id;
+use crate::backfill::published_id;
 
 /// Reads one note's replies collection and queues its direct replies for their own walk.
 pub(super) async fn collect_replies(
@@ -186,7 +186,7 @@ pub(super) async fn ingest_reply(
         crawl.fetch_failed("a reply author could not be fetched");
         return false;
     };
-    let id = published_id(document.get("published").and_then(Value::as_str));
+    let id = published_id(uri, document.get("published").and_then(Value::as_str));
     let quote_fetch = crate::quote::QuoteFetch::Follow {
         signer: crawl.signer,
         budget: crawl.budget,
@@ -195,7 +195,7 @@ pub(super) async fn ingest_reply(
         crawl.state,
         &author,
         document,
-        id.as_deref(),
+        Some(&id),
         quote_fetch,
     )
     .await

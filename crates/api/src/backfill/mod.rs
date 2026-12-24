@@ -18,6 +18,7 @@ mod outbox;
 mod tests;
 mod thread;
 
+pub(crate) use outbox::ingest::{boost_id, published_id};
 pub(crate) use thread::prepare_thread;
 
 pub(crate) use actor::{collection_total, total_items};

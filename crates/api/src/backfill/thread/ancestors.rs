@@ -14,7 +14,7 @@ use nodus_server_store::statuses;
 
 use super::parse;
 use super::{Crawl, MAX_ANCESTOR_DEPTH};
-use crate::backfill::outbox::ingest::published_id;
+use crate::backfill::published_id;
 
 /// Tracks the upward chain so a cycle or a hostile depth cannot run forever.
 #[derive(Debug, Default)]
@@ -104,7 +104,7 @@ async fn ingest_known_author(crawl: &mut Crawl<'_>, document: &Value, author: &A
             return;
         }
     }
-    let id = published_id(document.get("published").and_then(Value::as_str));
+    let id = published_id(uri, document.get("published").and_then(Value::as_str));
     let quote_fetch = crate::quote::QuoteFetch::Follow {
         signer: crawl.signer,
         budget: crawl.budget,
@@ -113,7 +113,7 @@ async fn ingest_known_author(crawl: &mut Crawl<'_>, document: &Value, author: &A
         crawl.state,
         author,
         document,
-        id.as_deref(),
+        Some(&id),
         quote_fetch,
     )
     .await

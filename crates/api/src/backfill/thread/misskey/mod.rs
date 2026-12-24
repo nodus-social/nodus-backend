@@ -20,7 +20,7 @@ use nodus_server_store::statuses;
 use self::parse::{children_notes, note_document, note_route, note_uri};
 use super::parse as ap_parse;
 use super::{Crawl, ReplyTask, MAX_ANCESTOR_DEPTH, MAX_REPLIES, MAX_REPLY_DEPTH};
-use crate::backfill::outbox::ingest::published_id;
+use crate::backfill::published_id;
 
 const CHILDREN_PATH: &str = "/api/notes/children";
 const CONVERSATION_PATH: &str = "/api/notes/conversation";
@@ -222,7 +222,7 @@ async fn ingest_document(crawl: &mut Crawl<'_>, document: &Value) {
         crawl.fetch_failed("a Misskey ancestor author could not be fetched");
         return;
     };
-    let id = published_id(document.get("published").and_then(Value::as_str));
+    let id = published_id(uri, document.get("published").and_then(Value::as_str));
     let quote_fetch = crate::quote::QuoteFetch::Follow {
         signer: crawl.signer,
         budget: crawl.budget,
@@ -231,7 +231,7 @@ async fn ingest_document(crawl: &mut Crawl<'_>, document: &Value) {
         crawl.state,
         &author,
         document,
-        id.as_deref(),
+        Some(&id),
         quote_fetch,
     )
     .await
