@@ -60,6 +60,18 @@ pub(crate) async fn refresh_metadata(
     state: &AppState,
     account: AccountRow,
 ) -> ApiResult<AccountRow> {
+    // A profile already backfilled once answers from storage while a stale copy is
+    // revalidated in the background; a profile never read still waits for the peer so the
+    // first view is not an empty shell.
+    if account.domain.is_some() && account.remote_backfill_at.is_some() && profile_due(&account) {
+        let state = state.clone();
+        let stale = account.clone();
+        tokio::spawn(async move {
+            let budget = Budget::start(REQUEST_BUDGET);
+            let _ = refresh_metadata_within(&state, stale, &budget).await;
+        });
+        return Ok(account);
+    }
     let budget = Budget::start(REQUEST_BUDGET);
     refresh_metadata_within(state, account, &budget).await
 }
@@ -171,6 +183,17 @@ pub(crate) async fn prepare_profile(
         return Ok(account);
     }
     let want = PageSize::default_max(params.limit).get();
+    // A profile whose outbox was walked before serves its stored page and walks another
+    // page in the background when the TTL lapses; an account with nothing stored yet
+    // walks inline so the first page is not empty.
+    if account.remote_outbox_at.is_some() && account.statuses_count > 0 {
+        let state = state.clone();
+        let stale = account.clone();
+        tokio::spawn(async move {
+            let _ = outbox::refresh(&state, stale, want).await;
+        });
+        return Ok(account);
+    }
     outbox::refresh(state, account, want).await
 }
 

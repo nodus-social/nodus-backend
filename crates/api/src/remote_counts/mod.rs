@@ -53,6 +53,25 @@ pub(crate) fn inline_counts(value: &serde_json::Value) -> RemoteStatusCounts {
 /// written back so the caller's DTO carries the fresh totals; the boost target and both
 /// authors are refreshed into the store, which the DTO reads after this returns.
 pub(crate) async fn refresh_show(state: &AppState, row: &mut StatusRow) {
+    // A status whose counts were read before serves its stored numbers immediately and
+    // revalidates in the background when the TTL lapses; only a status never counted
+    // blocks the read to ask the origin.
+    if row.remote_counts_at.is_some() {
+        if status_due(row) {
+            let state = state.clone();
+            let stale = row.clone();
+            tokio::spawn(async move {
+                let mut stale = stale;
+                refresh_show_inline(&state, &mut stale).await;
+            });
+        }
+        return;
+    }
+    refresh_show_inline(state, row).await;
+}
+
+/// The blocking half of [`refresh_show`].
+async fn refresh_show_inline(state: &AppState, row: &mut StatusRow) {
     let budget = Budget::start(STATUS_BUDGET);
     let mut rows = vec![row.clone()];
     if let Some(original_id) = row.reblog_of_id.as_deref() {
@@ -67,6 +86,28 @@ pub(crate) async fn refresh_show(state: &AppState, row: &mut StatusRow) {
 
 /// Refreshes the remote statuses and remote authors of one thread/context page.
 pub(crate) async fn refresh_thread(state: &AppState, rows: &mut [StatusRow]) {
+    // Once every due row already has stored counts, the thread serves those and refreshes
+    // in the background; a row the origin has never counted still asks inline.
+    let any_never_counted = rows
+        .iter()
+        .any(|row| !row.local && row.remote_counts_at.is_none() && status_due(row));
+    if !any_never_counted {
+        let any_due = rows.iter().any(|row| !row.local && status_due(row));
+        if any_due {
+            let state = state.clone();
+            let stale = rows.to_vec();
+            tokio::spawn(async move {
+                let mut stale = stale;
+                refresh_thread_inline(&state, &mut stale).await;
+            });
+        }
+        return;
+    }
+    refresh_thread_inline(state, rows).await;
+}
+
+/// The blocking half of [`refresh_thread`].
+async fn refresh_thread_inline(state: &AppState, rows: &mut [StatusRow]) {
     let budget = Budget::start(THREAD_BUDGET);
     refresh_rows_within(state, rows, THREAD_STATUS_MAX, &budget).await;
     refresh_authors_within(state, rows, THREAD_AUTHOR_MAX, &budget).await;

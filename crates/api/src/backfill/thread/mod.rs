@@ -71,6 +71,33 @@ pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResu
     if !remote_thread_backfill::due(pool, &focal.id).await? {
         return Ok(());
     }
+    let attempted = remote_thread_backfill::state(pool, &focal.id)
+        .await?
+        .is_some();
+    if attempted {
+        // The thread was fetched once already: serve its stored ancestors and replies and
+        // refresh the crawl in the background when the TTL lapses.
+        let state = state.clone();
+        let row = row.clone();
+        tokio::spawn(async move {
+            let _ = prepare_thread_inline(&state, &row).await;
+        });
+        return Ok(());
+    }
+    prepare_thread_inline(state, row).await
+}
+
+/// The blocking half of [`prepare_thread`]: one bounded crawl, recorded against the focal
+/// status.
+async fn prepare_thread_inline(state: &AppState, row: &StatusRow) -> ApiResult<()> {
+    let focal = focal_status(state, row).await?;
+    if focal.local {
+        return Ok(());
+    }
+    let Some(focal_uri) = focal.uri.as_deref() else {
+        return Ok(());
+    };
+    let pool = state.store().pool();
     let signer = signer(state).await;
     let budget = Budget::start(THREAD_REQUEST_BUDGET);
     let mut crawl = Crawl::new(state, signer.as_ref(), &budget);
