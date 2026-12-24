@@ -248,18 +248,23 @@ health checks and the authenticated write API, are not classified and carry no
 `crates/api/src/remote_budget` puts one guard in front of request-triggered outbound
 fetches: profile metadata refresh and outbox revisit, actor resolution, remote status
 counts, quote fetches, media hashing for content sets, thread backfill, Misskey API
-reads, and collection reads linked from actor documents. Inbox activity handling keeps
-its unguarded actor resolution and outbox delivery/background loops use their own client,
-so a crawler exhausting this budget cannot stop federation delivery or signature checks.
+reads, and collection reads linked from actor documents. The detached link-preview
+refresh a local publish starts also takes a slot from this guard before fetching; link
+previews keep their own background/per-host semaphores and per-task time budget as a
+stricter local ceiling, while read paths still serve stored cards only and never fetch.
+Inbox activity handling keeps its unguarded actor resolution and outbox delivery uses its
+own client, so a crawler exhausting this budget cannot stop federation delivery or
+signature checks.
 
 The guard combines a bounded concurrency semaphore, a per-host token bucket, a
 whole-process token bucket, bounded host/gate maps, and single-flight gates keyed by the
 account id or resolution target so parallel views of one account collapse into one
 fetch. When a fetch is refused, the attempt is treated as local truncation rather than a
 peer failure: stored rows and stored counts are still served, optional
-enrichment/thread/count refresh is skipped, no peer-failure retry window is recorded, and
-the request does not become a `500`, `502` or `503`. Refusals are counted and logged at
-`debug` (`request-triggered outbound fetch skipped: budget exhausted`).
+enrichment/thread/count refresh is skipped, a link-preview refresh is skipped without
+recording a failed card, no peer-failure retry window is recorded, and the request does
+not become a `500`, `502` or `503`. Refusals are counted and logged at `debug`
+(`request-triggered outbound fetch skipped: budget exhausted`).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

@@ -144,8 +144,11 @@ async fn resolve_account(
         (Some(username), true) => format!("@{username}@{}", target.host),
         _ => target.url.clone(),
     };
-    let actor = match tokio::time::timeout(left, crate::remote::resolve(&term, signer.as_ref()))
-        .await
+    let actor = match tokio::time::timeout(
+        left,
+        crate::remote::resolve(state, &term, signer.as_ref()),
+    )
+    .await
     {
         Ok(Ok(actor)) => actor,
         Ok(Err(error)) => {

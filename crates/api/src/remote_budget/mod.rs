@@ -6,12 +6,12 @@
 //! token bucket, a whole-process token bucket, and a per-key single-flight gate so two
 //! parallel views of the same account collapse into one refresh.
 //!
-//! The guard is deliberately only in request-triggered enrichment. Outbox delivery and
-//! background workers use [`crate::outbox`]'s own client and never pass through here, so a
-//! crawler cannot starve federation delivery. When the guard denies a fetch, callers treat
-//! it as local truncation rather than a peer failure: stored rows stay served, optional
-//! counts/thread enrichment is skipped, no peer-failure retry window is recorded, and the
-//! request does not become a `500`, `502` or `503`.
+//! The guard covers request-triggered enrichment and the detached link-preview refresh a
+//! local publish starts. Outbox delivery keeps its own client and never passes through
+//! here, so a crawler cannot stop federation delivery. When the guard denies a fetch,
+//! callers treat it as local truncation rather than a peer failure: stored rows stay
+//! served, optional counts/thread enrichment is skipped, no peer-failure retry window is
+//! recorded, and the request does not become a `500`, `502` or `503`.
 //!
 //! The state is process-local on purpose. With `N` replicas the fleet allows `N` times
 //! the configured budget; deployment docs say to pair this with a reverse-proxy limit.

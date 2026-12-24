@@ -34,9 +34,10 @@ use crate::state::AppState;
 
 /// How many detached local-publish refreshes may run at once.
 ///
-/// These process-local gates are the seam the hardening worker's global/per-host
-/// `RemoteBudget` replaces: the background task acquires them before any outbound read,
-/// so routing both through that budget later changes this one module, not the callers.
+/// These process-local semaphores stay the link-preview-specific ceiling alongside the
+/// hardening guard's global/per-host `RemoteBudget`: the background task takes both
+/// before any outbound read, so a request-triggered crawler and a burst of local posts
+/// share one outbound ceiling without either taking the other's path to federation.
 const BACKGROUND_PERMITS: usize = 4;
 /// How many refreshes one host may have in flight at once.
 const PER_HOST_PERMITS: usize = 2;
@@ -338,11 +339,23 @@ pub(crate) fn schedule_for_row(state: &AppState, row: &StatusRow) {
         return;
     };
     let state = state.clone();
+    let host = link.host;
     let row = row.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let Ok(Ok(_host_permit)) = tokio::time::timeout(HOST_WAIT, host_gate.acquire_owned()).await
         else {
+            return;
+        };
+        // A budget refusal is local truncation, not a peer failure: skip the refresh and
+        // leave the stored card or retry state untouched rather than recording a failed
+        // fetch. Account links resolved inside the refresh also pass through the guarded
+        // remote client, which takes its own slot for that fetch.
+        let Some(_budget) = state.remote_budget().acquire(&host).await else {
+            tracing::debug!(
+                host = %host,
+                "link preview refresh skipped: outbound fetch budget exhausted"
+            );
             return;
         };
         let _ = hydrate::refresh_cards_for_rows(
