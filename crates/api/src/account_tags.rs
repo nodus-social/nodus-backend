@@ -5,9 +5,10 @@
 //! repeated form fields, a comma-separated string, or a JSON array; each occurrence is
 //! split on commas, sanitised to plain text, trimmed, deduplicated and capped.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::error::{ApiError, ApiResult};
@@ -18,6 +19,10 @@ pub(crate) const ACCOUNT_TAGS_MAX_COUNT: usize = 16;
 
 /// Characters one local tag may hold after trimming.
 pub(crate) const ACCOUNT_TAG_MAX_CHARS: usize = 32;
+
+/// The most tag fragments inspected before the request is refused, bounding sanitising
+/// and deduplicating work while still allowing repeated copies of the maximum tag list.
+const ACCOUNT_TAGS_SCAN_MAX: usize = ACCOUNT_TAGS_MAX_COUNT * 8;
 
 /// Accepts a `tags` value as a JSON array of strings or one comma-separated string.
 pub(crate) fn deserialize_tags<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
@@ -73,8 +78,14 @@ where
             A: SeqAccess<'de>,
         {
             let mut values = Vec::new();
-            while let Some(value) = seq.next_element::<String>()? {
+            while values.len() < ACCOUNT_TAGS_SCAN_MAX {
+                let Some(value) = seq.next_element::<String>()? else {
+                    return Ok(Some(values));
+                };
                 values.push(value);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(ACCOUNT_TAGS_SCAN_MAX + 1, &self));
             }
             Ok(Some(values))
         }
@@ -85,9 +96,15 @@ where
 
 /// Validates the raw `tags` values and turns them into the stored `account.roles` array.
 pub(crate) fn to_stored(values: &[String]) -> ApiResult<Value> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::with_capacity(ACCOUNT_TAGS_MAX_COUNT);
+    let mut seen: HashSet<String> = HashSet::with_capacity(ACCOUNT_TAGS_MAX_COUNT);
+    let mut scanned = 0usize;
     for value in values {
         for part in value.split(',') {
+            scanned += 1;
+            if scanned > ACCOUNT_TAGS_SCAN_MAX {
+                return Err(too_many_tags(scanned));
+            }
             let name = roles::plain_text(part);
             if name.is_empty() {
                 continue;
@@ -95,16 +112,13 @@ pub(crate) fn to_stored(values: &[String]) -> ApiResult<Value> {
             if name.chars().count() > ACCOUNT_TAG_MAX_CHARS {
                 return Err(tag_too_long());
             }
-            if !names.contains(&name) {
+            if seen.insert(name.clone()) {
+                if seen.len() > ACCOUNT_TAGS_MAX_COUNT {
+                    return Err(too_many_tags(seen.len()));
+                }
                 names.push(name);
             }
         }
-    }
-    if names.len() > ACCOUNT_TAGS_MAX_COUNT {
-        return Err(ApiError::unprocessable(format!(
-            "an account may carry at most {ACCOUNT_TAGS_MAX_COUNT} tags; {} were sent",
-            names.len()
-        )));
     }
     let roles: Vec<AccountRole> = names
         .into_iter()
@@ -122,6 +136,12 @@ pub(crate) fn to_stored(values: &[String]) -> ApiResult<Value> {
 fn tag_too_long() -> ApiError {
     ApiError::unprocessable(format!(
         "a tag must be at most {ACCOUNT_TAG_MAX_CHARS} characters"
+    ))
+}
+
+fn too_many_tags(sent: usize) -> ApiError {
+    ApiError::unprocessable(format!(
+        "an account may carry at most {ACCOUNT_TAGS_MAX_COUNT} tags; {sent} were sent"
     ))
 }
 

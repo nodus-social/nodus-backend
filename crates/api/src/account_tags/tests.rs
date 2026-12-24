@@ -3,7 +3,10 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{deserialize_tags, to_stored, ACCOUNT_TAGS_MAX_COUNT, ACCOUNT_TAG_MAX_CHARS};
+use super::{
+    deserialize_tags, to_stored, ACCOUNT_TAGS_MAX_COUNT, ACCOUNT_TAGS_SCAN_MAX,
+    ACCOUNT_TAG_MAX_CHARS,
+};
 
 #[derive(Debug, Deserialize)]
 struct TagsBody {
@@ -57,7 +60,9 @@ fn an_overlong_tag_is_refused() {
     let long = "x".repeat(ACCOUNT_TAG_MAX_CHARS + 1);
     let error = to_stored(&[long]).expect_err("overlong tag");
     assert!(
-        error.message().contains("32 characters"),
+        error
+            .message()
+            .contains(&format!("{ACCOUNT_TAG_MAX_CHARS} characters")),
         "{}",
         error.message()
     );
@@ -70,7 +75,9 @@ fn more_than_the_maximum_number_of_tags_is_refused_after_deduplication() {
         .collect();
     let error = to_stored(&many).expect_err("too many tags");
     assert!(
-        error.message().contains("at most 16 tags"),
+        error
+            .message()
+            .contains(&format!("at most {ACCOUNT_TAGS_MAX_COUNT} tags")),
         "{}",
         error.message()
     );
@@ -84,6 +91,63 @@ fn more_than_the_maximum_number_of_tags_is_refused_after_deduplication() {
             .map(Vec::len),
         Some(ACCOUNT_TAGS_MAX_COUNT)
     );
+}
+
+#[test]
+fn a_large_repeated_tag_list_is_refused_at_the_scan_bound() {
+    let repeated = vec!["tag0".to_owned(); ACCOUNT_TAGS_SCAN_MAX * 100];
+    let error = to_stored(&repeated).expect_err("repeated tags hit the scan limit");
+    assert!(
+        error
+            .message()
+            .contains(&format!("at most {ACCOUNT_TAGS_MAX_COUNT} tags")),
+        "{}",
+        error.message()
+    );
+
+    let joined = "tag0,".repeat(ACCOUNT_TAGS_SCAN_MAX * 100);
+    let error = to_stored(&[joined]).expect_err("a long comma list hits the scan limit");
+    assert!(
+        error
+            .message()
+            .contains(&format!("at most {ACCOUNT_TAGS_MAX_COUNT} tags")),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn a_large_unique_tag_list_is_refused_at_the_count_bound() {
+    let unique: Vec<String> = (0..10_000).map(|index| format!("tag{index}")).collect();
+    let error = to_stored(&unique).expect_err("too many unique tags");
+    assert!(
+        error
+            .message()
+            .contains(&format!("at most {ACCOUNT_TAGS_MAX_COUNT} tags")),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn the_json_deserializer_refuses_an_array_larger_than_the_scan_bound() {
+    let at_limit = format!(
+        r#"{{"tags":[{}]}}"#,
+        vec!["\"tag\""; ACCOUNT_TAGS_SCAN_MAX].join(",")
+    );
+    let parsed: TagsBody = serde_json::from_str(&at_limit).expect("array at the scan limit");
+    assert_eq!(
+        parsed.tags.map(|tags| tags.len()),
+        Some(ACCOUNT_TAGS_SCAN_MAX)
+    );
+
+    let oversized = format!(
+        r#"{{"tags":[{}]}}"#,
+        vec!["\"tag\""; ACCOUNT_TAGS_SCAN_MAX * 100].join(",")
+    );
+    let error = serde_json::from_str::<TagsBody>(&oversized)
+        .expect_err("an oversized array is refused during deserialization");
+    assert!(error.to_string().contains("invalid length"), "{error}");
 }
 
 #[test]

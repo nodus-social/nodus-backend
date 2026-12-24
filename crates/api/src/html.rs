@@ -181,6 +181,12 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_keeps_a_bare_angle_bracket() {
+        assert_eq!(plain_text("1 < 2 and me <3 you"), "1 < 2 and me <3 you");
+        assert_eq!(plain_text("a <_> b"), "a <_> b");
+    }
+
+    #[test]
     fn unescapes_stored_plain_text_once() {
         assert_eq!(
             unescape_text("Cats &amp; dogs, Don&#39;t spoil, 1 &lt; 2 &gt; 0 &quot;ok&quot;"),
