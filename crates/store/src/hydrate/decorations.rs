@@ -70,11 +70,13 @@ pub(super) async fn fetch_decorations<'e>(
                                                          'domain', a.domain::text) \
                                       ORDER BY a.id) \
                        FROM status_mention m JOIN account a ON a.id = m.account_id \
-                      WHERE m.status_id = r.status_id) AS mentions \
+                      WHERE m.status_id = r.status_id) AS mentions, \
+                    (SELECT s.remote_reaction_emojis FROM status s WHERE s.id = r.status_id) AS reaction_emojis \
                FROM requested r \
          ) \
-         SELECT status_id, tags, emojis, mentions FROM decorated \
-          WHERE tags IS NOT NULL OR emojis IS NOT NULL OR mentions IS NOT NULL",
+         SELECT status_id, tags, emojis, mentions, reaction_emojis FROM decorated \
+          WHERE tags IS NOT NULL OR emojis IS NOT NULL OR mentions IS NOT NULL \
+             OR (reaction_emojis IS NOT NULL AND reaction_emojis <> '{}'::jsonb)",
     )
     .bind(status_ids)
     .fetch_all(executor)
@@ -82,9 +84,17 @@ pub(super) async fn fetch_decorations<'e>(
     Ok(rows
         .into_iter()
         .map(|row| {
+            let mut emojis: Vec<StatusEmoji> =
+                row.emojis.map(|Json(emojis)| emojis).unwrap_or_default();
+            let extra = crate::statuses::reaction_emojis_from(row.reaction_emojis.as_ref());
+            for emoji in extra {
+                if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
+                    emojis.push(emoji);
+                }
+            }
             let decorations = StatusDecorations {
                 tags: row.tags.unwrap_or_default(),
-                emojis: row.emojis.map(|Json(emojis)| emojis).unwrap_or_default(),
+                emojis,
                 mentions: row
                     .mentions
                     .map(|Json(mentions)| mentions)
@@ -102,4 +112,5 @@ struct DecorationsRow {
     tags: Option<Vec<String>>,
     emojis: Option<Json<Vec<StatusEmoji>>>,
     mentions: Option<Json<Vec<MentionRow>>>,
+    reaction_emojis: Option<serde_json::Value>,
 }

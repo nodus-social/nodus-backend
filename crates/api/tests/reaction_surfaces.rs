@@ -143,6 +143,7 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
                         .into_iter()
                         .collect(),
                 ),
+                reaction_emojis: None,
             },
         )
         .await

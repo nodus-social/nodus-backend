@@ -370,6 +370,7 @@ async fn a_status_read_serves_stored_data_when_the_outbound_budget_is_full() {
                 reblogs_count: Some(3),
                 replies_count: Some(2),
                 reactions: None,
+                reaction_emojis: None,
             },
         )
         .await
@@ -444,6 +445,7 @@ async fn a_profile_list_exposes_stored_counts_without_a_request_per_post() {
                 reblogs_count: Some(15),
                 replies_count: Some(4),
                 reactions: None,
+                reaction_emojis: None,
             },
         )
         .await

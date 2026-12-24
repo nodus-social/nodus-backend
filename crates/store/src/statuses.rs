@@ -171,6 +171,45 @@ pub async fn emojis_of(pool: &PgPool, status_id: &str) -> Result<Vec<StatusEmoji
     .await
 }
 
+/// The origin's emoji pictures for the reactions it reported, as status custom emoji.
+///
+/// Each reaction key `:name@host:` needs the emoji declared under the full token so a
+/// renderer expands it; the stored map already keys by that token.
+pub async fn reaction_emojis_of(
+    pool: &PgPool,
+    status_id: &str,
+) -> Result<Vec<StatusEmoji>, sqlx::Error> {
+    let map: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
+            .bind(status_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    Ok(reaction_emojis_from(map.as_ref()))
+}
+
+/// Turns a stored reaction emoji map into custom emoji entries, dropping unusable URLs.
+pub(crate) fn reaction_emojis_from(map: Option<&serde_json::Value>) -> Vec<StatusEmoji> {
+    let Some(object) = map.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<StatusEmoji> = object
+        .iter()
+        .filter_map(|(name, url)| {
+            let url = url.as_str()?.trim();
+            let safe = !name.trim().is_empty()
+                && (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+            safe.then(|| StatusEmoji {
+                shortcode: name.trim().to_owned(),
+                url: url.to_owned(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.shortcode.cmp(&b.shortcode));
+    out
+}
+
 /// Replaces the custom emoji a remote status uses.
 pub async fn replace_emojis(
     pool: &PgPool,

@@ -82,11 +82,19 @@ async fn note_decorations(
 ) -> ApiResult<nodus_server_store::StatusDecorations> {
     match reads {
         Some(reads) => Ok(reads.decorations.get(&row.id).cloned().unwrap_or_default()),
-        None => Ok(nodus_server_store::StatusDecorations {
-            tags: statuses::tags_of(state.store().pool(), &row.id).await?,
-            emojis: statuses::emojis_of(state.store().pool(), &row.id).await?,
-            mentions: Vec::new(),
-        }),
+        None => {
+            let mut emojis = statuses::emojis_of(state.store().pool(), &row.id).await?;
+            for emoji in statuses::reaction_emojis_of(state.store().pool(), &row.id).await? {
+                if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
+                    emojis.push(emoji);
+                }
+            }
+            Ok(nodus_server_store::StatusDecorations {
+                tags: statuses::tags_of(state.store().pool(), &row.id).await?,
+                emojis,
+                mentions: Vec::new(),
+            })
+        }
     }
 }
 

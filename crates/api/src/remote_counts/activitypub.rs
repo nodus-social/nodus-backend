@@ -34,6 +34,7 @@ impl NoteCounts {
             reblogs_count: self.reblogs_count,
             replies_count: self.replies_count,
             reactions: None,
+            reaction_emojis: None,
         }
     }
 }
@@ -134,6 +135,7 @@ pub(super) async fn counts_with_collections(
         reblogs_count,
         replies_count,
         reactions: None,
+        reaction_emojis: None,
     }
 }
 

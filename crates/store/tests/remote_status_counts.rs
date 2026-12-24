@@ -86,6 +86,7 @@ fn counts(
         reblogs_count: reblogs,
         replies_count: replies,
         reactions: None,
+        reaction_emojis: None,
     }
 }
 

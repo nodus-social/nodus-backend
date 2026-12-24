@@ -32,6 +32,9 @@ pub struct RemoteStatusCounts {
     /// origin's counts only; local reaction rows are overlaid at read time, so the merged
     /// chip total can exceed the Mastodon favourite count that stays origin-only.
     pub reactions: Option<BTreeMap<String, i64>>,
+    /// The origin's picture URLs for custom emoji in its reaction map, keyed by the
+    /// `name@host` token between the colons. `None` keeps what was stored before.
+    pub reaction_emojis: Option<BTreeMap<String, String>>,
 }
 
 impl RemoteStatusCounts {
@@ -42,6 +45,7 @@ impl RemoteStatusCounts {
             && self.reblogs_count.is_none()
             && self.replies_count.is_none()
             && self.reactions.is_none()
+            && self.reaction_emojis.is_none()
     }
 }
 
@@ -60,6 +64,7 @@ pub async fn save(
              remote_reblogs_count = COALESCE($3, remote_reblogs_count), \
              remote_replies_count = COALESCE($4, remote_replies_count), \
              remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END, \
+             remote_reaction_emojis = CASE WHEN $6::jsonb IS NULL THEN remote_reaction_emojis ELSE $6::jsonb END, \
              remote_counts_at = now(), remote_counts_failed = false \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
@@ -70,6 +75,7 @@ pub async fn save(
         .bind(counts.reblogs_count)
         .bind(counts.replies_count)
         .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
+        .bind(counts.reaction_emojis.as_ref().map(|map| Json(map.clone())))
         .fetch_optional(pool)
         .await
 }
@@ -91,7 +97,8 @@ pub async fn record_inline(
              remote_favourites_count = COALESCE($2, remote_favourites_count), \
              remote_reblogs_count = COALESCE($3, remote_reblogs_count), \
              remote_replies_count = COALESCE($4, remote_replies_count), \
-             remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END \
+             remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END, \
+             remote_reaction_emojis = CASE WHEN $6::jsonb IS NULL THEN remote_reaction_emojis ELSE $6::jsonb END \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL",
     )
     .bind(status_id)
@@ -99,6 +106,7 @@ pub async fn record_inline(
     .bind(counts.reblogs_count)
     .bind(counts.replies_count)
     .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
+    .bind(counts.reaction_emojis.as_ref().map(|map| Json(map.clone())))
     .execute(pool)
     .await?;
     Ok(())

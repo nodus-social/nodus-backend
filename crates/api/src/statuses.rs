@@ -1082,7 +1082,12 @@ async fn decorate(
     dto.poll = crate::polls::status_poll(state, status_id, viewer_id).await?;
     dto.reactions = statuses::reactions(pool, status_id).await?;
     let tags = nodus_server_store::statuses::tags_of(pool, status_id).await?;
-    let emojis = nodus_server_store::statuses::emojis_of(pool, status_id).await?;
+    let mut emojis = nodus_server_store::statuses::emojis_of(pool, status_id).await?;
+    for emoji in nodus_server_store::statuses::reaction_emojis_of(pool, status_id).await? {
+        if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
+            emojis.push(emoji);
+        }
+    }
     let mut mentions = Vec::new();
     for account_id in nodus_server_store::statuses::mentions_of(pool, status_id).await? {
         let Some(account) = state.store().account(&account_id).await? else {

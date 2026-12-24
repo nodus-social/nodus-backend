@@ -112,6 +112,7 @@ fn counts(reactions: &[(&str, i64)]) -> RemoteStatusCounts {
                 .map(|(reaction, count)| ((*reaction).to_owned(), *count))
                 .collect(),
         ),
+        reaction_emojis: None,
     }
 }
 

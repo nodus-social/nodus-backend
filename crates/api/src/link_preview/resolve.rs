@@ -18,7 +18,7 @@ use crate::dto::MediaAttachmentDto;
 use crate::state::AppState;
 
 /// The most attachments one status preview carries.
-const PREVIEW_MEDIA_MAX: usize = 4;
+const PREVIEW_MEDIA_MAX: usize = 10;
 
 pub(super) struct ResolvedCard {
     pub card: Option<PreviewCard>,

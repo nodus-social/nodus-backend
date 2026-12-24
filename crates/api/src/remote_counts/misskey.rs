@@ -116,7 +116,33 @@ pub(super) fn shown_note(answer: &Value) -> RemoteStatusCounts {
         reblogs_count: count(answer, "renoteCount"),
         replies_count: count(answer, "repliesCount"),
         reactions,
+        reaction_emojis: parse_reaction_emojis(answer.get("reactionEmojis")),
     }
+}
+
+/// Parses Misskey's `reactionEmojis`: custom emoji token (`name@host`) to picture URL.
+///
+/// The keys are the reaction key without its surrounding colons. Anything that is not a
+/// plain token or a plain `http(s)` URL is dropped rather than stored.
+fn parse_reaction_emojis(value: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let map = value?.as_object()?;
+    let entries: BTreeMap<String, String> = map
+        .iter()
+        .filter_map(|(name, url)| {
+            let name = name.trim();
+            let url = url.as_str()?.trim();
+            let safe_name = !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '@'));
+            let safe_url = (url.starts_with("https://") || url.starts_with("http://"))
+                && url.len() <= 1024
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+            (safe_name && safe_url).then(|| (name.to_owned(), url.to_owned()))
+        })
+        .collect();
+    Some(entries)
 }
 
 fn reaction_total(answer: &Value) -> Option<i64> {
