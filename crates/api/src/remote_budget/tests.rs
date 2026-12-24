@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{BudgetDenial, RemoteBudget, RemoteBudgetConfig, MAX_HOST_BUCKETS};
+use super::{
+    BudgetDenial, RemoteBudget, RemoteBudgetConfig, MAX_FLIGHT_GATES, MAX_FLIGHT_KEY_LEN,
+    MAX_HOST_BUCKETS,
+};
 
 fn generous() -> RemoteBudgetConfig {
     RemoteBudgetConfig {
@@ -122,4 +125,71 @@ async fn the_same_logical_key_shares_one_flight_gate() {
     );
     drop(held);
     assert!(two.try_lock().is_ok());
+}
+
+#[test]
+fn a_full_gate_map_keeps_in_flight_gates_and_uses_an_unshared_overflow_gate() {
+    let budget = RemoteBudget::new(generous());
+    let held = budget.single_flight("held");
+    let held_guard = held.try_lock().expect("hold the in-flight gate");
+    let mut others = Vec::new();
+    for index in 0..MAX_FLIGHT_GATES - 1 {
+        others.push(budget.single_flight(&format!("key-{index}")));
+    }
+    assert_eq!(
+        budget
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        MAX_FLIGHT_GATES
+    );
+
+    let overflow = budget.single_flight("overflow");
+    let overflow_again = budget.single_flight("overflow");
+    assert!(
+        !Arc::ptr_eq(&overflow, &overflow_again),
+        "a full map never clears in-flight gates; overflow gets an unshared fallback"
+    );
+    let same_held = budget.single_flight("held");
+    assert!(
+        Arc::ptr_eq(&held, &same_held),
+        "the in-flight gate stays shared while the map is full"
+    );
+    assert!(
+        same_held.try_lock().is_err(),
+        "the overflow fallback did not disturb the held gate"
+    );
+    let gates = budget
+        .flights
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(gates.len(), MAX_FLIGHT_GATES, "the map stays bounded");
+    drop(gates);
+    drop(held_guard);
+    drop(others);
+}
+
+#[test]
+fn a_long_single_flight_key_is_capped_before_lookup_and_storage() {
+    let budget = RemoteBudget::new(generous());
+    let long = "x".repeat(MAX_FLIGHT_KEY_LEN + 500);
+    let gate = budget.single_flight(&long);
+    let prefix: String = long.chars().take(MAX_FLIGHT_KEY_LEN).collect();
+    let same = budget.single_flight(&prefix);
+    assert!(
+        Arc::ptr_eq(&gate, &same),
+        "keys are compared after the length cap"
+    );
+    let gates = budget
+        .flights
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(gates.len(), 1);
+    assert!(
+        gates
+            .keys()
+            .all(|key| key.chars().count() <= MAX_FLIGHT_KEY_LEN),
+        "no stored key exceeds the length cap"
+    );
 }

@@ -241,7 +241,7 @@ health checks and the authenticated write API, are not classified and carry no
 | `NODUS_RATE_LIMIT_RESOLVE_BURST` | `5` | `resolve=true` burst capacity |
 | `NODUS_RATE_LIMIT_INTERNAL_RPM` | `600` | internal SSR lane refill per minute |
 | `NODUS_RATE_LIMIT_INTERNAL_BURST` | `100` | internal SSR lane burst capacity |
-| `NODUS_INTERNAL_SOURCES` | `127.0.0.1/32,::1/128` | comma-separated observed peer IPs/CIDRs that receive the internal lane |
+| `NODUS_INTERNAL_SOURCES` | `127.0.0.1/32,::1/128` | comma-separated observed peer IPs/CIDRs that receive the internal lane; empty keeps the default |
 
 ### Outbound request-triggered fetch budget
 
@@ -255,10 +255,11 @@ so a crawler exhausting this budget cannot stop federation delivery or signature
 The guard combines a bounded concurrency semaphore, a per-host token bucket, a
 whole-process token bucket, bounded host/gate maps, and single-flight gates keyed by the
 account id or resolution target so parallel views of one account collapse into one
-fetch. When a fetch is refused, callers treat it exactly like a peer that did not answer:
-stored rows and stored counts are still served, optional enrichment/thread/count refresh
-is skipped, and the request does not become a `500` or `503`. Refusals are counted and
-logged at `debug` (`request-triggered outbound fetch skipped: budget exhausted`).
+fetch. When a fetch is refused, the attempt is treated as local truncation rather than a
+peer failure: stored rows and stored counts are still served, optional
+enrichment/thread/count refresh is skipped, no peer-failure retry window is recorded, and
+the request does not become a `500`, `502` or `503`. Refusals are counted and logged at
+`debug` (`request-triggered outbound fetch skipped: budget exhausted`).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

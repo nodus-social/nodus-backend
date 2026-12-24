@@ -20,6 +20,7 @@ mod tests;
 pub use config::{IpCidr, RateLimitConfig};
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -33,6 +34,10 @@ use crate::state::AppState;
 
 pub use self::limiter::RateLimiter;
 use self::limiter::{retry_seconds, LimitDecision, LimitScope, LimitTier};
+
+/// Every request without a `ConnectInfo` peer shares the `peer:unknown` bucket, so warn
+/// once rather than letting an operator discover it only from a surprising `429` blast.
+static WARNED_MISSING_PEER: AtomicBool = AtomicBool::new(false);
 
 /// Account names that sit in the `/accounts/{...}` namespace but are not account ids.
 const ACCOUNT_RESERVED_SEGMENTS: [&str; 6] = [
@@ -59,6 +64,12 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip());
+    if peer.is_none() && !WARNED_MISSING_PEER.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            identity = "peer:unknown",
+            "rate-limited request has no ConnectInfo peer; all such requests share the peer:unknown bucket"
+        );
+    }
     let internal = state.rate_limiter().is_internal(peer);
     let account_id = resolve_account(&state, &mut request, now).await;
     let identity = if let Some(account_id) = account_id {

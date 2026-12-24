@@ -57,21 +57,37 @@ impl<'a> Crawl<'a> {
         self.failed = true;
     }
 
-    /// Records a fetch failure unless the crawl stopped cleanly at its request cap.
+    /// Stops cleanly at a local boundary (a cap, a local budget refusal or spent time).
+    /// Partial rows stay, and the attempt is not recorded as a peer failure.
+    pub(super) fn truncate(&mut self) {
+        self.truncated = true;
+    }
+
+    /// Records a fetch failure unless the crawl stopped cleanly at its request cap or a
+    /// local refusal.
     pub(super) fn fetch_failed(&mut self, reason: &'static str) {
         if !self.truncated {
             self.fail(reason);
         }
     }
 
+    /// What is left of the request time budget, truncating the crawl when it is spent.
+    pub(super) fn left(&mut self) -> Option<std::time::Duration> {
+        let left = self.budget.left();
+        if left.is_none() {
+            self.truncate();
+        }
+        left
+    }
+
     /// Reserves one outbound request, or `false` once time or the request cap is spent.
     pub(super) fn begin_request(&mut self) -> bool {
-        if self.budget.left().is_none() {
-            self.fail("thread backfill ran out of time");
+        if self.left().is_none() {
+            tracing::debug!("thread backfill ran out of time");
             return false;
         }
         if self.requests >= MAX_REQUESTS {
-            self.truncated = true;
+            self.truncate();
             tracing::debug!(
                 requests = self.requests,
                 "thread backfill reached its request cap"
@@ -107,11 +123,16 @@ impl<'a> Crawl<'a> {
         if !self.begin_request() {
             return None;
         }
-        within(
+        let before = self.budget.refusals();
+        let fetched = within(
             self.budget,
             remote::get(self.state, url, &host, DOCUMENT_ACCEPT, self.signer),
         )
-        .await
+        .await;
+        if fetched.is_none() && self.budget.refused_since(before) {
+            self.truncate();
+        }
+        fetched
     }
 
     pub(super) async fn ensure_actor(&mut self, actor_uri: &str) -> Option<AccountRow> {
@@ -128,10 +149,15 @@ impl<'a> Crawl<'a> {
         if !self.begin_request() {
             return None;
         }
-        within(
+        let before = self.budget.refusals();
+        let actor = within(
             self.budget,
             crate::activitypub::ensure_remote_actor_guarded(self.state, actor_uri),
         )
-        .await
+        .await;
+        if actor.is_none() && self.budget.refused_since(before) {
+            self.truncate();
+        }
+        actor
     }
 }

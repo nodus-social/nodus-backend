@@ -137,11 +137,10 @@ async fn walk_replies(crawl: &mut Crawl<'_>, focal_document: Option<Value>, foca
             continue;
         }
         if crawl.replies >= MAX_REPLIES {
-            crawl.truncated = true;
+            crawl.truncate();
             break;
         }
-        if crawl.budget.left().is_none() {
-            crawl.fail("thread backfill ran out of time");
+        if crawl.left().is_none() {
             break;
         }
         let source = task

@@ -83,7 +83,10 @@ pub(super) async fn show_user(
     budget: &Budget,
 ) -> Option<ShownUser> {
     let url = url::Url::parse(&format!("{origin}{SHOW_USER_PATH}")).ok()?;
-    let _permit = state.remote_budget().acquire(host).await?;
+    let Some(_permit) = state.remote_budget().acquire(host).await else {
+        budget.refuse();
+        return None;
+    };
     let client = remote::client_for(&url).await.ok()?;
     let body = serde_json::json!({ "username": username, "host": Value::Null }).to_string();
     let mut request = client

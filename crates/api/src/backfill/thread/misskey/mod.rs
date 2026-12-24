@@ -55,7 +55,7 @@ pub(super) async fn collect_children(
     };
     let remaining = MAX_REPLIES.saturating_sub(crawl.replies);
     if remaining == 0 {
-        crawl.truncated = true;
+        crawl.truncate();
         return;
     }
     let limit = remaining.min(CHILDREN_LIMIT_MAX);
@@ -67,11 +67,10 @@ pub(super) async fn collect_children(
     let child_level = level + 1;
     for note in notes {
         if crawl.replies >= MAX_REPLIES {
-            crawl.truncated = true;
+            crawl.truncate();
             break;
         }
-        if crawl.budget.left().is_none() {
-            crawl.fail("thread backfill ran out of time");
+        if crawl.left().is_none() {
             break;
         }
         let Some(uri) = note_uri(&note, &origin) else {
@@ -268,11 +267,24 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
     if !crawl.begin_request() {
         return None;
     }
-    let _permit = crawl.state.remote_budget().acquire(&host).await?;
-    let client = tokio::time::timeout(crawl.budget.left()?, crate::remote::client_for(&url))
-        .await
-        .ok()?
-        .ok()?;
+    let _permit = match crawl.state.remote_budget().acquire(&host).await {
+        Some(permit) => permit,
+        None => {
+            crawl.budget.refuse();
+            crawl.truncate();
+            return None;
+        }
+    };
+    let left = crawl.left()?;
+    let client = match tokio::time::timeout(left, crate::remote::client_for(&url)).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            crawl.budget.refuse();
+            crawl.truncate();
+            return None;
+        }
+    };
     let payload = body.to_string();
     let mut request = client
         .post(url.as_str())
@@ -287,15 +299,27 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
             }
         }
     }
-    let response = tokio::time::timeout(crawl.budget.left()?, request.body(payload).send())
-        .await
-        .ok()?
-        .ok()?;
+    let left = crawl.left()?;
+    let response = match tokio::time::timeout(left, request.body(payload).send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            crawl.budget.refuse();
+            crawl.truncate();
+            return None;
+        }
+    };
     if !response.status().is_success() {
         return None;
     }
-    tokio::time::timeout(crawl.budget.left()?, response.json())
-        .await
-        .ok()?
-        .ok()
+    let left = crawl.left()?;
+    match tokio::time::timeout(left, response.json()).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            crawl.budget.refuse();
+            crawl.truncate();
+            None
+        }
+    }
 }

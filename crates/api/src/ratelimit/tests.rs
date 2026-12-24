@@ -25,6 +25,28 @@ fn test_config() -> RateLimitConfig {
 }
 
 #[test]
+fn rate_limit_config_defaults_match_the_documented_values_and_loopback_sources() {
+    let config = RateLimitConfig::default();
+    assert_eq!(config.public_per_minute, 120);
+    assert_eq!(config.public_burst, 30);
+    assert_eq!(config.resolve_per_minute, 10);
+    assert_eq!(config.resolve_burst, 5);
+    assert_eq!(config.internal_per_minute, 600);
+    assert_eq!(config.internal_burst, 100);
+    assert_eq!(
+        config.internal_sources,
+        vec![
+            IpCidr::parse("127.0.0.1/32").expect("loopback v4"),
+            IpCidr::parse("::1/128").expect("loopback v6"),
+        ]
+    );
+    assert!(config.is_internal_source(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))));
+    assert!(config.is_internal_source(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
+    assert!(!config.is_internal_source(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))));
+    assert!(!config.is_internal_source(None));
+}
+
+#[test]
 fn remote_expansion_surfaces_are_classified_and_other_routes_are_not() {
     let get = axum::http::Method::GET;
     assert_eq!(

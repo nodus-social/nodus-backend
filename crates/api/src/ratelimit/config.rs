@@ -152,13 +152,14 @@ impl RateLimitConfig {
     /// source entry is not an IP/CIDR.
     pub fn from_env() -> Result<Self, String> {
         let defaults = Self::default();
-        let sources = match std::env::var("NODUS_INTERNAL_SOURCES") {
-            Ok(raw) => parse_sources(&raw)?,
-            Err(std::env::VarError::NotPresent) => defaults.internal_sources.clone(),
+        let raw_sources = match std::env::var("NODUS_INTERNAL_SOURCES") {
+            Ok(raw) => Some(raw),
+            Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err("NODUS_INTERNAL_SOURCES is not valid UTF-8".to_owned())
             }
         };
+        let sources = internal_sources_from(raw_sources.as_deref(), &defaults.internal_sources)?;
         Ok(Self {
             public_per_minute: positive_u32(
                 "NODUS_RATE_LIMIT_PUBLIC_RPM",
@@ -185,6 +186,17 @@ impl RateLimitConfig {
     /// Whether an observed peer is an internal SSR source.
     pub(crate) fn is_internal_source(&self, peer: Option<IpAddr>) -> bool {
         peer.is_some_and(|ip| self.internal_sources.iter().any(|cidr| cidr.contains(ip)))
+    }
+}
+
+/// The internal-source allowlist from the raw `NODUS_INTERNAL_SOURCES` value.
+///
+/// An unset or trimmed-empty value keeps the documented loopback defaults rather than
+/// silently turning the internal SSR lane into an empty allowlist.
+fn internal_sources_from(raw: Option<&str>, defaults: &[IpCidr]) -> Result<Vec<IpCidr>, String> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => parse_sources(raw),
+        _ => Ok(defaults.to_vec()),
     }
 }
 
@@ -217,4 +229,31 @@ fn positive_u32(name: &str, default: u32) -> Result<u32, String> {
         return Err(format!("{name} must be at least 1"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_internal_sources_setting_keeps_the_loopback_defaults() {
+        let defaults = RateLimitConfig::default().internal_sources;
+        assert_eq!(
+            internal_sources_from(None, &defaults).expect("unset"),
+            defaults
+        );
+        assert_eq!(
+            internal_sources_from(Some(""), &defaults).expect("empty"),
+            defaults
+        );
+        assert_eq!(
+            internal_sources_from(Some("   \t "), &defaults).expect("whitespace"),
+            defaults
+        );
+        let custom = internal_sources_from(Some("10.0.1.0/24"), &defaults).expect("custom");
+        assert_eq!(
+            custom,
+            vec![IpCidr::parse("10.0.1.0/24").expect("valid CIDR")]
+        );
+    }
 }

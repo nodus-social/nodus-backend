@@ -9,8 +9,9 @@
 //! The guard is deliberately only in request-triggered enrichment. Outbox delivery and
 //! background workers use [`crate::outbox`]'s own client and never pass through here, so a
 //! crawler cannot starve federation delivery. When the guard denies a fetch, callers treat
-//! it like a peer that did not answer: stored rows stay served, optional counts/thread
-//! enrichment is skipped, and the request does not become a `500` or `503`.
+//! it as local truncation rather than a peer failure: stored rows stay served, optional
+//! counts/thread enrichment is skipped, no peer-failure retry window is recorded, and the
+//! request does not become a `500`, `502` or `503`.
 //!
 //! The state is process-local on purpose. With `N` replicas the fleet allows `N` times
 //! the configured budget; deployment docs say to pair this with a reverse-proxy limit.
@@ -34,6 +35,8 @@ use crate::token_bucket::{make_room, BucketSpec, TokenBucket};
 const MAX_HOST_BUCKETS: usize = 1024;
 /// How many single-flight gates one process keeps before dropping idle ones.
 const MAX_FLIGHT_GATES: usize = 1024;
+/// Longest single-flight key kept in memory; a caller-supplied URL is otherwise unbounded.
+const MAX_FLIGHT_KEY_LEN: usize = 256;
 
 /// A borrowed-out outbound fetch slot. Dropping it releases the concurrency permit.
 #[derive(Debug)]
@@ -131,19 +134,24 @@ impl RemoteBudget {
     /// refresh, and only then perform the fetch. The map is bounded by dropping gates no
     /// task currently holds.
     pub(crate) fn single_flight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key: String = key.chars().take(MAX_FLIGHT_KEY_LEN).collect();
         let mut gates = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(gate) = gates.get(key) {
+        if let Some(gate) = gates.get(&key) {
             return Arc::clone(gate);
         }
         if gates.len() >= MAX_FLIGHT_GATES {
             gates.retain(|_, gate| Arc::strong_count(gate) > 1);
-            if gates.len() >= MAX_FLIGHT_GATES {
-                gates.clear();
-            }
         }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        gates.insert(key.to_owned(), Arc::clone(&gate));
-        gate
+        if gates.len() < MAX_FLIGHT_GATES {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            gates.insert(key, Arc::clone(&gate));
+            return gate;
+        }
+        // The map is full of gates somebody still holds. Never clear them: an in-flight
+        // caller depends on later callers joining its gate. This caller gets an unshared
+        // gate instead, so the map stays bounded without breaking collapsing already in
+        // progress.
+        Arc::new(tokio::sync::Mutex::new(()))
     }
 
     /// The token-bucket half of [`Self::acquire`], split out so tests can supply a clock.

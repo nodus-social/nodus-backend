@@ -539,7 +539,10 @@ pub(crate) async fn get(
     signer: Option<&Signer>,
 ) -> ApiResult<Value> {
     let Some(_permit) = state.remote_budget().acquire(host).await else {
-        return Err(unavailable());
+        return Err(ApiError::local_refusal(
+            StatusCode::BAD_GATEWAY,
+            "That instance did not answer.",
+        ));
     };
     let client = client_for(url).await?;
     let mut request = client

@@ -105,7 +105,15 @@ async fn refresh_rows_within(
 
 /// Reads one due status's counts and stores them, or records the failed read.
 async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -> StatusRow {
+    let before = budget.refusals();
     let Some(counts) = fetch_counts(state, &row, budget).await else {
+        if budget.refused_since(before) {
+            tracing::debug!(
+                status = %row.id,
+                "remote status count refresh truncated by local budget"
+            );
+            return record_truncated(state, row).await;
+        }
         record_failure(state, &row.id).await;
         return row;
     };
@@ -114,6 +122,25 @@ async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -
         Ok(None) => row,
         Err(error) => {
             tracing::warn!(status = %row.id, %error, "could not store remote status counts");
+            row
+        }
+    }
+}
+
+/// Stamps a locally truncated count read on the regular TTL without the failure flag, so
+/// the stored counts stay served and the next view does not retry the denied fetch at once.
+async fn record_truncated(state: &AppState, row: StatusRow) -> StatusRow {
+    match store_counts::save(
+        state.store().pool(),
+        &row.id,
+        &RemoteStatusCounts::default(),
+    )
+    .await
+    {
+        Ok(Some(updated)) => updated,
+        Ok(None) => row,
+        Err(error) => {
+            tracing::warn!(status = %row.id, %error, "could not stamp a truncated count refresh");
             row
         }
     }

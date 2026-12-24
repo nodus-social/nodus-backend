@@ -23,6 +23,7 @@ pub(crate) use thread::prepare_thread;
 
 pub(crate) use actor::{collection_total, total_items};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
 use axum::http::StatusCode;
@@ -107,11 +108,39 @@ pub(crate) async fn refresh_metadata_within(
         return Ok(account);
     }
     let signer = signer(state).await;
+    let before = budget.refusals();
     let failure = match actor::fetch_and_store(state, &account, signer.as_ref(), budget).await {
         Ok(Some(row)) => return Ok(row),
         Ok(None) => "the peer did not answer with an actor document".to_owned(),
         Err(error) => error.message().to_owned(),
     };
+    if budget.refused_since(before) {
+        // A local refusal (the outbound fetch budget or this request's own time budget)
+        // is truncation, not a peer failure: serve the stored profile and stamp the
+        // regular TTL without the shorter failure retry window.
+        tracing::debug!(
+            account = %account.id,
+            "remote profile refresh truncated by local budget; serving stored row"
+        );
+        return match accounts::save_remote_backfill(
+            state.store().pool(),
+            &account.id,
+            &accounts::RemoteBackfill::default(),
+        )
+        .await
+        {
+            Ok(Some(row)) => Ok(row),
+            Ok(None) => Ok(account),
+            Err(error) => {
+                tracing::warn!(
+                    account = %account.id,
+                    %error,
+                    "could not stamp a truncated profile refresh"
+                );
+                Ok(account)
+            }
+        };
+    }
     tracing::warn!(
         account = %account.id,
         domain = ?account.domain,
@@ -244,7 +273,9 @@ async fn hidden_by_moderation(state: &AppState, account: &AccountRow) -> bool {
 /// nothing", so the gap is reported instead. Two ways the walk leaves one: it failed, or it
 /// spent its page budget without reaching a post and still has pages left. Stored rows are
 /// served whenever there are any — a profile with history is not broken by a failed
-/// refresh — and an outbox that really ended with nothing in it stays an empty page.
+/// refresh — and an outbox that really ended with nothing in it stays an empty page. A
+/// locally truncated walk clears a stored-empty account's cursor, so a budget refusal
+/// answers the stored empty page rather than this error.
 fn missing_posts_error(account: &AccountRow) -> ApiResult<()> {
     let reported = account.remote_statuses_count.unwrap_or(0);
     if reported == 0 || account.statuses_count > 0 {
@@ -356,12 +387,18 @@ pub(crate) async fn misskey_roles(
 /// up to half a minute.
 pub(crate) struct Budget {
     deadline: tokio::time::Instant,
+    /// How many fetches were refused locally (outbound budget, expired time budget or a
+    /// timed-out fetch) instead of failing at the peer. Callers compare this counter
+    /// around one operation so a local refusal degrades/truncates without recording a
+    /// peer failure.
+    refusals: AtomicU64,
 }
 
 impl Budget {
     pub(crate) fn start(limit: StdDuration) -> Self {
         Self {
             deadline: tokio::time::Instant::now() + limit,
+            refusals: AtomicU64::new(0),
         }
     }
 
@@ -370,6 +407,21 @@ impl Budget {
         self.deadline
             .checked_duration_since(tokio::time::Instant::now())
             .filter(|left| !left.is_zero())
+    }
+
+    /// Records that a local refusal cut this attempt short.
+    pub(crate) fn refuse(&self) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The local-refusal counter at a point in time, for [`Self::refused_since`].
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
+    }
+
+    /// Whether any local refusal was recorded after `before`.
+    pub(crate) fn refused_since(&self, before: u64) -> bool {
+        self.refusals() > before
     }
 
     /// A share of this budget for optional side fetches: at most `limit`, and nothing at
@@ -419,8 +471,10 @@ fn link_allowed(raw: &str) -> bool {
 
 /// Reads one JSON document through the outbound guard, inside what is left of `budget`.
 ///
-/// `None` for every failure — an expired budget, a refused host, a peer that answered
-/// `403` — because a profile backfill treats all of them as "this peer did not tell us".
+/// `None` for every failure — a local refusal, an expired budget, a refused host, a peer
+/// that answered `403` — because a profile backfill treats all of them as "this peer did
+/// not tell us". A local refusal is recorded on `budget` so callers can tell truncation
+/// from a peer failure.
 pub(crate) async fn get_json(
     state: &AppState,
     url: &url::Url,
@@ -437,12 +491,28 @@ pub(crate) async fn get_json(
 
 /// Runs one fetch inside what is left of the budget.
 ///
-/// `None` when the budget is spent or the fetch did not finish in time, which the callers
-/// treat exactly like a peer that did not answer.
+/// `None` when the budget is spent, the fetch did not finish in time, or the fetch was
+/// refused locally; those cases are recorded on `budget` as local refusals. A peer failure
+/// also returns `None` but leaves the counters alone, so callers can distinguish the two.
 pub(crate) async fn within<T>(
     budget: &Budget,
     fetch: impl std::future::Future<Output = ApiResult<T>>,
 ) -> Option<T> {
-    let left = budget.left()?;
-    tokio::time::timeout(left, fetch).await.ok()?.ok()
+    let Some(left) = budget.left() else {
+        budget.refuse();
+        return None;
+    };
+    match tokio::time::timeout(left, fetch).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            if error.is_local_refusal() {
+                budget.refuse();
+            }
+            None
+        }
+        Err(_) => {
+            budget.refuse();
+            None
+        }
+    }
 }

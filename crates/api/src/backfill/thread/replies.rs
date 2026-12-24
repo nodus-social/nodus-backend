@@ -45,8 +45,7 @@ pub(super) async fn collect_replies(
         if crawl.truncated || crawl.failed {
             return;
         }
-        if crawl.budget.left().is_none() {
-            crawl.fail("thread backfill ran out of time");
+        if crawl.left().is_none() {
             return;
         }
         let Some(next) = parse::collection_next(&page, parent_uri) else {
@@ -104,11 +103,10 @@ async fn process_entries(
     let child_level = level + 1;
     for entry in parse::reply_entries(page) {
         if crawl.replies >= MAX_REPLIES {
-            crawl.truncated = true;
+            crawl.truncate();
             return;
         }
-        if crawl.budget.left().is_none() {
-            crawl.fail("thread backfill ran out of time");
+        if crawl.left().is_none() {
             return;
         }
         let document = match entry {

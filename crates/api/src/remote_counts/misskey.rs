@@ -63,7 +63,10 @@ pub(super) async fn show_note(
     budget: &Budget,
 ) -> Option<RemoteStatusCounts> {
     let url = url::Url::parse(&format!("{}{}", target.origin, SHOW_NOTE_PATH)).ok()?;
-    let _permit = state.remote_budget().acquire(&target.host).await?;
+    let Some(_permit) = state.remote_budget().acquire(&target.host).await else {
+        budget.refuse();
+        return None;
+    };
     let client = remote::client_for(&url).await.ok()?;
     let body = serde_json::json!({ "noteId": target.note_id }).to_string();
     let mut request = client

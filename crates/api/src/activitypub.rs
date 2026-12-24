@@ -1282,7 +1282,8 @@ async fn ensure_remote_actor_inner(
     let row = if budgeted {
         let host = domain.to_ascii_lowercase();
         let Some(_permit) = state.remote_budget().acquire(&host).await else {
-            return Err(ApiError::unprocessable(
+            return Err(ApiError::local_refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
                 "That account's instance could not be reached right now.",
             ));
         };

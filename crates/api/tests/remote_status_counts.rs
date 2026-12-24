@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::remote_counts::{self, RemoteStatusCounts};
+use nodus_server_store::remote_thread_backfill;
 use nodus_server_store::statuses::{self, NewRemoteStatus};
 use support::{
     create_account, create_status, create_token, json_of, run_db_test, run_db_test_with_budget,
@@ -165,12 +166,16 @@ async fn outbox() -> Json<Value> {
 }
 
 async fn seed_remote(pool: &PgPool, base: &str, name: &str) -> String {
+    seed_remote_on(pool, base, PEER, name).await
+}
+
+async fn seed_remote_on(pool: &PgPool, base: &str, domain: &str, name: &str) -> String {
     accounts::upsert_remote(
         pool,
         &RemoteAccount {
             uri: &format!("{base}/users/{name}"),
             username: name,
-            domain: PEER,
+            domain,
             display_name: name,
             note: "",
             avatar_url: None,
@@ -369,6 +374,11 @@ async fn a_status_read_serves_stored_data_when_the_outbound_budget_is_full() {
         )
         .await
         .expect("seed stored counts");
+        sqlx::query("UPDATE status SET remote_counts_at = NULL WHERE id = $1")
+            .bind(&status)
+            .execute(pool)
+            .await
+            .expect("make counts due");
         let held = state
             .remote_budget()
             .acquire(PEER)
@@ -389,6 +399,14 @@ async fn a_status_read_serves_stored_data_when_the_outbound_budget_is_full() {
             notes_calls.load(Ordering::SeqCst),
             0,
             "no outbound request is made while the budget is full"
+        );
+        let stored = statuses::by_id(pool, &status)
+            .await
+            .expect("read status")
+            .expect("status exists");
+        assert!(
+            !stored.remote_counts_failed,
+            "a budget refusal must not record a peer failure"
         );
         drop(held);
     })
@@ -440,6 +458,65 @@ async fn a_profile_list_exposes_stored_counts_without_a_request_per_post() {
             0,
             "a profile list must not ask the origin about every row"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_outbound_budget_truncates_the_thread_without_peer_failure() {
+    let budget = RemoteBudgetConfig {
+        concurrency: 1,
+        acquire_timeout: Duration::from_millis(20),
+        ..RemoteBudgetConfig::default()
+    };
+    run_db_test_with_budget(budget, |store, state, app| async move {
+        let pool = store.pool();
+        // An `https` origin passes the thread backfill's URL gate; the held slot denies the
+        // fetch before any network lookup happens.
+        let alice = seed_remote_on(pool, "https://remote.test", "remote.test", "alice").await;
+        let root = seed_note(pool, &alice, "https://remote.test/notes/9abc", None).await;
+        let reply = seed_note(pool, &alice, "https://remote.test/notes/2", Some(&root)).await;
+        let held = state
+            .remote_budget()
+            .acquire("remote.test")
+            .await
+            .expect("hold the only outbound slot");
+
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/statuses/{root}/context")).await;
+        assert_eq!(code.as_u16(), 200, "context read: {body}");
+        let context = json_of(&body);
+        assert_eq!(
+            context["descendants"][0]["id"], reply,
+            "stored replies are still served: {body}"
+        );
+        let thread = remote_thread_backfill::state(pool, &root)
+            .await
+            .expect("read thread state")
+            .expect("thread state written");
+        assert!(
+            !thread.failed,
+            "a budget refusal is truncation, not a peer failure: {thread:?}"
+        );
+        assert_eq!(thread.last_error, None);
+        let stored_reply = statuses::by_id(pool, &reply)
+            .await
+            .expect("read reply")
+            .expect("reply exists");
+        assert!(
+            !stored_reply.remote_counts_failed,
+            "a denied count refresh must not mark the reply failed"
+        );
+        let author = store
+            .account(&alice)
+            .await
+            .expect("read author")
+            .expect("author exists");
+        assert!(
+            !author.remote_backfill_failed,
+            "a denied author refresh must not mark the profile failed"
+        );
+        drop(held);
     })
     .await;
 }

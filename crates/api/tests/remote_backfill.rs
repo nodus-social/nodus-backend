@@ -18,6 +18,7 @@ mod outbox_peer;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -27,10 +28,11 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
 use outbox_peer::{announce, announce_embedded, start_outbox_peer};
-use support::{create_account, json_of, run_db_test, send_anon};
+use support::{create_account, json_of, run_db_test, run_db_test_with_budget, send_anon};
 
 /// The peer name the tests allow: a dot, a name, and an `/etc/hosts` alias for loopback.
 const PEER: &str = "localhost.localdomain";
@@ -556,6 +558,91 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
             None,
             "the embedded boost was stored without fetching its target"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_peer_failure() {
+    allow_peer();
+    let budget = RemoteBudgetConfig {
+        concurrency: 1,
+        acquire_timeout: Duration::from_millis(20),
+        ..RemoteBudgetConfig::default()
+    };
+    run_db_test_with_budget(budget, |store, state, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(
+            pool,
+            "https://unreachable.invalid/users/carol",
+            "unreachable.invalid",
+            "carol",
+        )
+        .await;
+        accounts::save_remote_backfill(
+            pool,
+            &id,
+            &RemoteBackfill {
+                followers_count: Some(7),
+                following_count: Some(8),
+                statuses_count: Some(42),
+                display_name: Some("Stored Carol"),
+                ..RemoteBackfill::default()
+            },
+        )
+        .await
+        .expect("seed stored profile")
+        .expect("remote account");
+        // Keep the stored columns while making the profile due again, so the request
+        // below really reaches the denied fetch path.
+        sqlx::query("UPDATE account SET remote_backfill_at = NULL WHERE id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await
+            .expect("make profile due");
+        let held = state
+            .remote_budget()
+            .acquire("unreachable.invalid")
+            .await
+            .expect("hold the only outbound slot");
+
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{id}")).await;
+        assert_eq!(status.as_u16(), 200, "account read: {body}");
+        let account = json_of(&body);
+        assert_eq!(account["display_name"], "Stored Carol");
+        assert_eq!(account["followers_count"], 7);
+        assert_eq!(account["statuses_count"], 42);
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            !stored.remote_backfill_failed,
+            "a budget refusal must not mark the peer failed"
+        );
+
+        let (status, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        assert_eq!(json_of(&body), json!([]));
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            !stored.remote_outbox_failed,
+            "a budget refusal must not mark the outbox failed"
+        );
+        assert_eq!(stored.remote_outbox_next, None);
+
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/pages/profile/{id}")).await;
+        assert_eq!(status.as_u16(), 200, "profile page: {body}");
+        let page = json_of(&body);
+        assert_eq!(page["account"]["display_name"], "Stored Carol");
+        assert_eq!(page["statuses"], json!([]));
+        drop(held);
     })
     .await;
 }

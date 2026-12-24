@@ -79,25 +79,33 @@ pub(super) async fn walk(
     // `{actor}/outbox` is where both Mastodon and Misskey publish the outbox, so it is the
     // first read; a stored page takes precedence, which is how a walk resumes.
     let derived = format!("{}/outbox", actor_uri.trim_end_matches('/'));
-    let mut cursor = account
+    let stored_next = account
         .remote_outbox_next
         .as_deref()
         .and_then(|next| super::same_origin_url(next, actor_uri))
-        .map_or_else(|| Some(derived.clone()), |url| Some(url.to_string()));
+        .map(|url| url.to_string());
+    let mut cursor = stored_next.clone().or_else(|| Some(derived.clone()));
     let mut tried_actor_link = cursor.as_deref() != Some(derived.as_str());
     let mut failed = false;
+    let mut truncated = false;
     let mut walked = 0usize;
     let mut stored = 0usize;
     let mut fetches = Fetches::default();
     while let Some(page_url) = cursor.clone() {
-        if !may_read_next(walked, stored) || stored >= limit || budget.left().is_none() {
+        if !may_read_next(walked, stored) || stored >= limit {
             break;
         }
+        if budget.left().is_none() {
+            truncated = true;
+            break;
+        }
+        let before = budget.refusals();
         if let Some(document) =
             read_page(state, &page_url, actor_uri, &host, signer.as_ref(), &budget).await
         {
             walked += 1;
             cursor = next_page(&document, actor_uri);
+            let before_ingest = budget.refusals();
             stored += ingest_page(
                 state,
                 account,
@@ -107,12 +115,25 @@ pub(super) async fn walk(
                 &mut fetches,
             )
             .await?;
+            if budget.refused_since(before_ingest) {
+                truncated = true;
+                break;
+            }
+        } else if budget.refused_since(before) {
+            // A local refusal (outbound budget or spent request time) is truncation, not
+            // a peer failure: keep the cursor we had and leave the retry window unpoisoned.
+            truncated = true;
+            break;
         } else if !tried_actor_link {
             tried_actor_link = true;
+            let before = budget.refusals();
             if let Ok(link) =
                 actor_outbox(state, &actor, actor_uri, &host, signer.as_ref(), &budget).await
             {
                 cursor = link;
+            } else if budget.refused_since(before) {
+                truncated = true;
+                break;
             } else {
                 // `cursor` still names the page that failed, so the retry resumes there
                 // instead of starting the history over.
@@ -124,9 +145,22 @@ pub(super) async fn walk(
             break;
         }
     }
-    let saved =
-        accounts::save_remote_outbox(state.store().pool(), &account.id, cursor.as_deref(), failed)
-            .await?
-            .unwrap_or_else(|| account.clone());
+    // A locally truncated walk keeps its resume point; a stored-empty account drops a
+    // cursor that would otherwise make the empty page answer `502` (`missing_posts_error`)
+    // even though this instance, not the peer, refused the fetch.
+    let next = if truncated {
+        if account.statuses_count == 0 && stored == 0 {
+            None
+        } else if walked == 0 {
+            stored_next.as_deref()
+        } else {
+            cursor.as_deref()
+        }
+    } else {
+        cursor.as_deref()
+    };
+    let saved = accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
+        .await?
+        .unwrap_or_else(|| account.clone());
     Ok(saved)
 }

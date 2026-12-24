@@ -14,6 +14,10 @@ use serde_json::json;
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// This instance refused the outbound operation locally (its own budget or time
+    /// budget) instead of the peer failing. Backfill callers use this to truncate and
+    /// keep stored rows without recording a peer failure.
+    local_refusal: bool,
 }
 
 impl ApiError {
@@ -23,6 +27,12 @@ impl ApiError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Whether this error is a local refusal rather than a peer failure.
+    #[must_use]
+    pub(crate) fn is_local_refusal(&self) -> bool {
+        self.local_refusal
+    }
 }
 
 impl ApiError {
@@ -31,6 +41,18 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            local_refusal: false,
+        }
+    }
+
+    /// A local refusal: the request was not answered because this instance chose not to
+    /// spend an outbound fetch, not because the peer failed.
+    #[must_use]
+    pub(crate) fn local_refusal(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            local_refusal: true,
         }
     }
 
