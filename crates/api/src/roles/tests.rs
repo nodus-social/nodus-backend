@@ -109,7 +109,7 @@ fn unsafe_colors_urls_and_names_are_sanitised() {
         "roles": [
             {
                 "id": "ok",
-                "name": "  <b>Staff</b> & Friends  ",
+                "name": "  <b>Staff</b> & Friends\u{0}  ",
                 "color": "#A1B2C3",
                 "iconUrl": "https://misskey.test/roles/staff.png",
                 "description": "<p>Hi <script>alert(1)</script>&amp; bye</p>"
@@ -141,13 +141,18 @@ fn unsafe_colors_urls_and_names_are_sanitised() {
     .expect("role list");
 
     assert_eq!(roles.len(), 4, "the empty-named role is dropped");
-    assert_eq!(roles[0].name, "Staff &amp; Friends");
+    assert_eq!(roles[0].name, "Staff & Friends");
     assert_eq!(roles[0].color.as_deref(), Some("#A1B2C3"));
     assert_eq!(
         roles[0].icon_url.as_deref(),
         Some("https://misskey.test/roles/staff.png")
     );
-    assert_eq!(roles[0].description, "Hi &amp; bye");
+    assert_eq!(roles[0].description, "Hi & bye");
+    assert_eq!(
+        dto_list(&stored(&roles))[0]["name"],
+        serde_json::json!("Staff & Friends"),
+        "the DTO carries the plain text unchanged, not HTML-escaped"
+    );
     assert_eq!(roles[1].color, None);
     assert_eq!(roles[1].icon_url, None);
     assert_eq!(roles[1].description, "");
@@ -217,6 +222,69 @@ fn stored_json_and_dto_share_the_documented_shape() {
     assert_eq!(
         dto_list(&json!([{ "name": "" }, { "description": "no name" }])),
         Vec::<serde_json::Value>::new()
+    );
+}
+
+#[test]
+fn eighteen_plus_badge_roles_keep_plain_names_and_display_order() {
+    let roles = from_misskey_show(&json!({
+        "roles": [
+            {
+                "id": "adult",
+                "name": "18+",
+                "color": "#ff0000",
+                "description": "Adults only",
+                "displayOrder": 20
+            },
+            {
+                "id": "member",
+                "name": "Member",
+                "description": "plain",
+                "displayOrder": 30
+            }
+        ],
+        "badgeRoles": [
+            {
+                "id": "adult",
+                "name": "18+",
+                "color": "#ff0000",
+                "description": "Adults only",
+                "displayOrder": 20
+            },
+            {
+                "id": "crossed",
+                "name": "crossed-18",
+                "description": "Crossed 18",
+                "displayOrder": 10
+            }
+        ]
+    }))
+    .expect("the answer carries role lists");
+    assert_eq!(
+        roles,
+        vec![
+            AccountRole {
+                name: "crossed-18".to_owned(),
+                color: None,
+                icon_url: None,
+                description: "Crossed 18".to_owned(),
+                badge: true,
+            },
+            AccountRole {
+                name: "18+".to_owned(),
+                color: Some("#ff0000".to_owned()),
+                icon_url: None,
+                description: "Adults only".to_owned(),
+                badge: true,
+            },
+            AccountRole {
+                name: "Member".to_owned(),
+                color: None,
+                icon_url: None,
+                description: "plain".to_owned(),
+                badge: false,
+            },
+        ]
     );
 }
 

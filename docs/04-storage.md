@@ -24,7 +24,8 @@ a remote status must be addressable by the id its origin gave it. Local statuses
 
 ```text
 account(id, username, domain NULL, display_name, note, avatar_ref, header_ref,
-        fields jsonb, locked, bot, created_at, suspended_at, silenced_at,
+        fields jsonb, emojis jsonb, roles jsonb, locked, bot, created_at,
+        suspended_at, silenced_at,
         last_status_at, followers_count, following_count, statuses_count,
         remote_followers_count NULL, remote_following_count NULL,
         remote_statuses_count NULL, remote_backfill_at NULL, remote_backfill_failed,
@@ -60,6 +61,13 @@ where the outbox walk stopped. NULL means the peer has not told us, which is not
 the DTO prefers a `remote_*` count for a remote account and falls back to the stored
 column when it is absent. A row a profile load backfilled carries an id dated to when it
 was published, so a paged profile stays in the account's chronological order.
+
+`emojis` stores the custom emoji an actor published as `{shortcode, url}` entries.
+`roles` stores profile roles/tags as `{name, color, icon_url, description, badge}`, with
+`name` and `description` kept as plain text. Remote accounts fill both from the actor
+document or Misskey's `users/show`; local accounts use `roles` for the tags their owner
+sets through `update_credentials`. `purge_due` erases both columns with the rest of a
+tombstone's profile.
 
 ## Fan-out: the big-account problem
 

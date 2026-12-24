@@ -14,7 +14,7 @@ use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::social::{FollowOutcome, Relationship};
 
 use crate::auth::{Auth, RecoveryAuth};
-use crate::body::{JsonOrForm, OptionalJsonOrForm};
+use crate::body::OptionalJsonOrForm;
 use crate::dto::{accounts_with_pictures, own_account_with_pictures, AccountDto};
 use crate::error::{ApiError, ApiResult};
 use crate::mastodon::PageQuery;
@@ -51,7 +51,17 @@ pub struct UpdateCredentials {
     /// has no nested keys, so a form post cannot set rows.
     #[serde(default)]
     pub fields: Option<Vec<ProfileFieldInput>>,
+    /// Local profile tags, stored as `badge: true` entries in `account.roles`. A save
+    /// replaces the whole list; omit the member to leave the tags alone, and send an empty
+    /// list or empty value to clear them. JSON accepts an array or a comma-separated
+    /// string; multipart and form bodies accept repeated `tags` fields, each a
+    /// comma-separated list. Only local accounts may set them.
+    #[serde(default, deserialize_with = "crate::account_tags::deserialize_tags")]
+    pub tags: Option<Vec<String>>,
 }
+
+/// The largest urlencoded credentials form read, matching the optional-form extractor.
+const CREDENTIALS_FORM_MAX_BYTES: usize = 256 * 1024;
 
 /// One file part from a multipart credentials form.
 ///
@@ -94,17 +104,15 @@ impl FromRequest<AppState> for CredentialsBody {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
-        let multipart = request
+        let content_type = request
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("multipart/form-data")
-            });
-        if multipart {
+            .map(|value| value.trim_start().to_ascii_lowercase());
+        if content_type
+            .as_deref()
+            .is_some_and(|value| value.starts_with("multipart/form-data"))
+        {
             let multipart = <Multipart as FromRequest<AppState>>::from_request(request, state)
                 .await
                 .map_err(IntoResponse::into_response)?;
@@ -112,13 +120,75 @@ impl FromRequest<AppState> for CredentialsBody {
                 .await
                 .map_err(IntoResponse::into_response);
         }
-        let JsonOrForm(values) =
-            JsonOrForm::<UpdateCredentials>::from_request(request, state).await?;
+        if content_type
+            .as_deref()
+            .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"))
+        {
+            let bytes = axum::body::to_bytes(request.into_body(), CREDENTIALS_FORM_MAX_BYTES)
+                .await
+                .map_err(|_| {
+                    ApiError::unprocessable("Could not read the credentials form").into_response()
+                })?;
+            return read_form(&bytes).map_err(IntoResponse::into_response);
+        }
+        let Json(values) = Json::<UpdateCredentials>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
         Ok(Self {
             values,
             uploads: ProfileUploads::default(),
         })
     }
+}
+
+/// Reads the urlencoded credentials form.
+///
+/// `tags` is read as a list so repeated `tags` fields and comma-separated values both
+/// reach the validator; every scalar member matches the multipart form below.
+fn read_form(bytes: &[u8]) -> ApiResult<CredentialsBody> {
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(bytes).map_err(|error| {
+        ApiError::unprocessable(format!("that form body does not fit: {error}"))
+    })?;
+    let mut values = UpdateCredentials::default();
+    for (name, text) in pairs {
+        if is_fields_part(&name) {
+            return Err(fields_refused());
+        }
+        apply_form_field(&mut values, &name, &text)?;
+    }
+    Ok(CredentialsBody {
+        values,
+        uploads: ProfileUploads::default(),
+    })
+}
+
+fn fields_refused() -> ApiError {
+    ApiError::unprocessable(
+        "Profile fields cannot be sent in a form body: form parts have no nested keys, so the rows would be lost. Send the fields in a JSON body; the picture upload may stay multipart.",
+    )
+}
+
+/// Applies one scalar credentials form field, shared by multipart and urlencoded bodies.
+///
+/// Unknown scalar parameters are ignored, the way Rails ignores the permit-list's
+/// leftovers, so an older client stays usable.
+fn apply_form_field(values: &mut UpdateCredentials, name: &str, text: &str) -> ApiResult<()> {
+    match name {
+        "display_name" => values.display_name = Some(text.to_owned()),
+        "note" => values.note = Some(text.to_owned()),
+        "locked" => values.locked = Some(parse_form_bool(name, text)?),
+        "bot" => values.bot = Some(parse_form_bool(name, text)?),
+        "discoverable" => values.discoverable = Some(parse_form_bool(name, text)?),
+        "indexable" => values.indexable = Some(parse_form_bool(name, text)?),
+        "avatar" => values.avatar = Some(text.to_owned()),
+        "header" => values.header = Some(text.to_owned()),
+        "tags" => values
+            .tags
+            .get_or_insert_with(Vec::new)
+            .push(text.to_owned()),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Reads a profile form, keeping file parts in memory until the handler has validated
@@ -137,9 +207,7 @@ async fn read_multipart(mut multipart: Multipart) -> ApiResult<CredentialsBody> 
     {
         let name = field.name().unwrap_or_default().to_owned();
         if is_fields_part(&name) {
-            return Err(ApiError::unprocessable(
-                "Profile fields cannot be sent in a multipart body: multipart parts have no nested keys, so the rows would be lost. Send the fields in a JSON body; the picture upload may stay multipart.",
-            ));
+            return Err(fields_refused());
         }
         match name.as_str() {
             "avatar" | "header" => {
@@ -184,17 +252,7 @@ async fn read_multipart(mut multipart: Multipart) -> ApiResult<CredentialsBody> 
                     .text()
                     .await
                     .map_err(|_| ApiError::unprocessable(format!("Could not read {name}")))?;
-                match name.as_str() {
-                    "display_name" => values.display_name = Some(text),
-                    "note" => values.note = Some(text),
-                    "locked" => values.locked = Some(parse_form_bool(&name, &text)?),
-                    "bot" => values.bot = Some(parse_form_bool(&name, &text)?),
-                    "discoverable" => values.discoverable = Some(parse_form_bool(&name, &text)?),
-                    "indexable" => values.indexable = Some(parse_form_bool(&name, &text)?),
-                    // Unknown scalar parameters are ignored, the way Rails ignores the
-                    // permit-list's leftovers, so an older client stays usable.
-                    _ => {}
-                }
+                apply_form_field(&mut values, &name, &text)?;
             }
         }
     }
@@ -221,6 +279,16 @@ pub async fn update_credentials(
     }: CredentialsBody,
 ) -> ApiResult<Json<AccountDto>> {
     auth.require_scope("write:accounts")?;
+    if values.tags.is_some() && !auth.0.account.local {
+        return Err(ApiError::forbidden(
+            "Remote account roles cannot be edited here",
+        ));
+    }
+    let tags = values
+        .tags
+        .as_deref()
+        .map(crate::account_tags::to_stored)
+        .transpose()?;
     if let Some(upload) = uploads.avatar.as_ref() {
         let media = crate::media::ingest_upload(&state, &auth, upload.as_upload()).await?;
         values.avatar = Some(media.id);
@@ -271,6 +339,14 @@ pub async fn update_credentials(
         &update,
     )
     .await?;
+    let row = match tags.as_ref() {
+        Some(tags) => {
+            nodus_server_store::accounts::set_local_tags(state.store().pool(), &row.id, tags)
+                .await?
+                .ok_or_else(|| ApiError::not_found("Record not found"))?
+        }
+        None => row,
+    };
     // Peers cache the actor document, so the change is only visible to them once it is
     // announced. Identity is established first because the queued activity is signed with
     // the account's key when the worker sends it.
@@ -1095,3 +1171,6 @@ pub async fn export(
     });
     Ok(Json(document).into_response())
 }
+
+#[cfg(test)]
+mod tests;

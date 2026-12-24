@@ -200,8 +200,13 @@ pub struct AccountDto {
     pub last_status_at: Option<String>,
     pub noindex: bool,
     pub emojis: Vec<serde_json::Value>,
-    /// Remote account roles/tags (Misskey `roles` and `badgeRoles`), each shaped
-    /// `{name, color, icon_url, description, badge}`. Local accounts keep this empty.
+    /// Account roles/tags, each shaped `{name, color, icon_url, description, badge}`.
+    ///
+    /// A remote account carries what its Misskey profile publishes (`roles` and the
+    /// `badgeRoles` subset); a local account carries the tags its owner set through
+    /// `update_credentials`. `name` and `description` are plain text, not HTML: a renderer
+    /// must HTML-escape them before inserting them into a document. This is profile
+    /// decoration, distinct from the staff `role`/`staff_role` fields below.
     pub roles: Vec<serde_json::Value>,
     pub fields: Vec<serde_json::Value>,
     pub moved: Option<serde_json::Value>,

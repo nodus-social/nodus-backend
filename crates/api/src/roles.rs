@@ -1,9 +1,10 @@
 //! Account roles and tags a Misskey profile publishes.
 //!
 //! Misskey's `users/show` answer carries `roles` and the `badgeRoles` subset shown as tags
-//! beside the name. Names and descriptions are plain escaped text, colours must be CSS
-//! hex colours and icons `http`/`https` URLs without credentials. Entries merge by id (or
-//! name), mark badge membership, sort by `displayOrder` and are capped.
+//! beside the name. Names and descriptions are stored and emitted as plain text, not
+//! escaped HTML: a renderer must escape them when inserting into HTML. Colours must be
+//! CSS hex colours and icons `http`/`https` URLs without credentials. Entries merge by id
+//! (or name), mark badge membership, sort by `displayOrder` and are capped.
 
 use std::collections::{HashMap, HashSet};
 
@@ -170,11 +171,22 @@ fn sanitize_role(item: &Value) -> Option<AccountRole> {
     })
 }
 
-/// Plain escaped text capped at `max_chars`.
+/// Plain text for a role field: markup stripped, entities unescaped, control characters
+/// removed and surrounding whitespace trimmed. It is stored and emitted unescaped.
+pub(crate) fn plain_text(raw: &str) -> String {
+    crate::html::plain_text(raw)
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Plain text capped at `max_chars` and trimmed after the cut.
 fn bounded_text(raw: &str, max_chars: usize) -> String {
-    let text = crate::html::plain_text(raw);
-    let bounded: String = text.trim().chars().take(max_chars).collect();
-    crate::html::escape_text(bounded.trim())
+    let text = plain_text(raw);
+    let bounded: String = text.chars().take(max_chars).collect();
+    bounded.trim().to_owned()
 }
 
 fn raw_id(item: &Value) -> Option<String> {

@@ -60,6 +60,50 @@ hashtags to `<a class="mention hashtag" href="…">#tag</a>`. Unknown tags are
 unwrapped, not deleted, so no text is lost. Links get
 `rel="nofollow noopener noreferrer"` and `target="_blank"`.
 
+## Account documents
+
+Every account document — `/api/v1/accounts/:id`, `/api/v1/accounts/verify_credentials`,
+the self document returned by `/api/v1/accounts/update_credentials`, and accounts
+embedded in statuses — carries `roles`: an array of
+`{ "name", "color", "icon_url", "description", "badge" }` entries.
+
+- `name` and `description` are **plain text**, not HTML. Markup is stripped and entities
+  are unescaped on write; a renderer must HTML-escape them before inserting them into an
+  HTML document.
+- `color` is a CSS hex colour (`#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`) or `null`;
+  `icon_url` is an `http`/`https` URL without credentials or `null`.
+- `badge` is `true` for an entry the profile shows beside its name: a Misskey
+  `badgeRoles` member, or any local account tag.
+- A remote account's list comes from Misskey's `users/show` `roles` and `badgeRoles`,
+  merged by id/name, ordered by `displayOrder` with unordered entries last, and capped at
+  64 entries. A local account's list holds the tags its owner set through
+  `update_credentials`.
+
+`roles` is distinct from Mastodon's staff `role` (mirrored as nodus's `staff_role` on the
+account's own document): `role` is the moderation role (`Admin` / `Moderator`), while
+`roles` are profile badges/tags and carry no authorization meaning.
+
+### Local account tags on `update_credentials`
+
+`PATCH` / `POST /api/v1/accounts/update_credentials` accepts `tags` to replace a local
+account's profile tags (stored in `account.roles`):
+
+- JSON bodies accept an array of strings (`"tags": ["Rust", "Art"]`) or a
+  comma-separated string (`"tags": "Rust, Art"`).
+- `multipart/form-data` and `application/x-www-form-urlencoded` bodies accept repeated
+  `tags` fields, each a comma-separated list: `tags=Rust&tags=Art` or `tags=Rust,Art`.
+- Each occurrence is split on commas, stripped to plain text (markup and control
+  characters removed), trimmed, deduplicated, capped at 32 characters per tag and 16
+  unique tags per account, with empty entries dropped. A tag longer than 32 characters or
+  more than 16 unique non-empty tags is refused with `422`.
+- Omitting `tags` leaves the stored tags alone; sending `[]` or an empty value clears
+  them.
+- Only local accounts may set tags. A remote account's roles cannot be edited through
+  this endpoint and are refused with `403`.
+
+Each local tag is emitted as
+`{ "name": tag, "color": null, "icon_url": null, "description": "", "badge": true }`.
+
 ## Surface
 
 | Group | Endpoints | M0 |

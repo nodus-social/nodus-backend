@@ -7,6 +7,7 @@
 
 pub mod abuse;
 pub mod account_move;
+mod account_tags;
 pub mod accounts;
 pub mod activitypub;
 pub mod admin;

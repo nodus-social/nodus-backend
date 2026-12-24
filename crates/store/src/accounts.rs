@@ -35,9 +35,10 @@ pub struct AccountRow {
     /// Custom emoji the account's actor document published, stored as a JSONB array of
     /// `{shortcode, url}`. Local accounts start empty; remote actors replace it on refresh.
     pub emojis: Value,
-    /// Roles/tags a Misskey profile published, stored as a JSONB array of
-    /// `{name, color, icon_url, description, badge}`. Local and Mastodon accounts keep
-    /// this empty.
+    /// Roles/tags a profile carries, stored as a JSONB array of
+    /// `{name, color, icon_url, description, badge}`. Remote accounts get them from the
+    /// actor document or Misskey's `users/show`; local accounts carry the tags their
+    /// owner set through `update_credentials`.
     pub roles: Value,
     pub client_metadata: Value,
     pub locked: bool,
@@ -320,6 +321,7 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
             AND (a.display_name <> '' OR a.note <> '' OR a.avatar_ref IS NOT NULL \
                  OR a.header_ref IS NOT NULL OR a.avatar_url IS NOT NULL \
                  OR a.header_url IS NOT NULL OR a.fields <> '[]'::jsonb \
+                 OR a.emojis <> '[]'::jsonb OR a.roles <> '[]'::jsonb \
                  OR a.client_metadata <> '{}'::jsonb OR a.inbox_url IS NOT NULL \
                  OR a.shared_inbox_url IS NOT NULL OR a.public_key_pem IS NOT NULL \
                  OR a.private_key_pem IS NOT NULL OR a.moved_to IS NOT NULL \
@@ -340,7 +342,8 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
         let row = sqlx::query(
             "UPDATE account SET display_name = '', note = '', avatar_ref = NULL, \
                  header_ref = NULL, avatar_url = NULL, header_url = NULL, \
-                 fields = '[]'::jsonb, client_metadata = '{}'::jsonb, \
+                 fields = '[]'::jsonb, emojis = '[]'::jsonb, roles = '[]'::jsonb, \
+                 client_metadata = '{}'::jsonb, \
                  discoverable = false, indexable = false, moved_to = NULL, \
                  also_known_as = '{}', inbox_url = NULL, shared_inbox_url = NULL, \
                  public_key_pem = NULL, private_key_pem = NULL, updated_at = now() \
@@ -550,6 +553,26 @@ pub async fn set_roles(
     );
     sqlx::query_as::<_, AccountRow>(&sql)
         .bind(uri)
+        .bind(roles)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Replaces the owner-set tags on a local account.
+///
+/// Stored in `account.roles` in the same shape remote roles use. `None` means the id
+/// names no live local account; remote rows are never written through this path.
+pub async fn set_local_tags(
+    pool: &PgPool,
+    id: &str,
+    roles: &Value,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET roles = $2, updated_at = now() \
+          WHERE id = $1 AND local AND deleted_at IS NULL RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
         .bind(roles)
         .fetch_optional(pool)
         .await
