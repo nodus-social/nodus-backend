@@ -43,21 +43,6 @@ pub async fn set_reaction(
     Ok(())
 }
 
-/// One account's current reaction on a status, when it has one.
-pub async fn reaction_of(
-    pool: &PgPool,
-    status_id: &str,
-    account_id: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT reaction FROM status_reaction WHERE status_id = $1 AND account_id = $2",
-    )
-    .bind(status_id)
-    .bind(account_id)
-    .fetch_optional(pool)
-    .await
-}
-
 /// Removes an account's reaction, if it has one.
 pub async fn remove_reaction(
     pool: &PgPool,
@@ -157,6 +142,9 @@ struct StatusTally {
 /// glyph, while a stored remote account's glyph only counts when the origin's map does
 /// not mention that glyph at all. That keeps an inbound federated reaction visible before
 /// the next origin read without counting it twice after one.
+///
+/// The overlay only changes reaction chips: the status's `favourites_count` stays at the
+/// origin's total, so the chips can sum higher than the Mastodon favourite count.
 fn merge_tally(tally: &StatusTally) -> Vec<ReactionCount> {
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     for (reaction, count) in &tally.remote {

@@ -124,8 +124,8 @@ fn reaction_total(answer: &Value) -> Option<i64> {
 /// Parses a Misskey `reactions` object: safe emoji or shortcode keys and positive counts.
 ///
 /// Invalid keys and non-positive/non-integer values are dropped rather than rejecting the
-/// whole answer; the control-character and markup checks match [`Reaction::parse`], and a
-/// `:name@.:` custom shortcode Misskey uses for local emoji is accepted as well.
+/// whole answer. Keys follow [`Reaction::parse`], plus Misskey's local custom emoji form
+/// `:name@.:`, whose bare `.` host the SDK parser rejects.
 fn parse_reactions(value: Option<&Value>) -> Option<BTreeMap<String, i64>> {
     let map = value?.as_object()?;
     let mut entries: Vec<(String, i64)> = map
@@ -156,28 +156,22 @@ fn reactions_sum(reactions: &BTreeMap<String, i64>) -> Option<i64> {
 }
 
 fn reaction_key_safe(reaction: &str) -> bool {
-    if reaction.is_empty() || reaction.len() > 64 {
-        return false;
+    if Reaction::parse(reaction).is_ok() {
+        return true;
     }
-    if reaction.chars().any(|character| {
-        character.is_whitespace()
-            || character.is_control()
-            || matches!(character, '<' | '>' | '"' | '\'' | '&')
-    }) {
-        return false;
-    }
-    if let Some(shortcode) = reaction
+    let Some(shortcode) = reaction
         .strip_prefix(':')
         .and_then(|rest| rest.strip_suffix(':'))
-    {
-        let name = shortcode.split('@').next().unwrap_or_default();
-        return !name.is_empty()
-            && shortcode.chars().all(|character| {
-                character.is_ascii_alphanumeric()
-                    || matches!(character, '_' | '-' | '+' | '@' | '.')
-            });
-    }
-    Reaction::parse(reaction).is_ok()
+    else {
+        return false;
+    };
+    let Some(name) = shortcode.strip_suffix("@.") else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'))
 }
 
 fn count(answer: &Value, key: &str) -> Option<i64> {

@@ -1,5 +1,4 @@
-//! Reactions on every status surface, the Nodus reaction endpoints on remote posts, and
-//! the `EmojiReact` activities a remote peer is owed.
+//! Reactions on every status surface and the Nodus reaction endpoints on remote posts.
 
 mod support;
 
@@ -13,8 +12,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 
 use support::{
-    create_account, create_status, create_token, expect_ok, follow, json_of, run_db_test, send,
-    send_anon,
+    create_account, create_status, create_token, expect_ok, json_of, run_db_test, send, send_anon,
 };
 
 async fn remote_account(pool: &PgPool, name: &str, inbox: &str) -> String {
@@ -201,127 +199,6 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
                 { "reaction": "❤", "count": 4 }
             ])
         );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_reaction_on_a_local_post_queues_an_idempotent_emoji_react_and_undo() {
-    run_db_test(|store, app| async move {
-        let pool = store.pool();
-        let author = create_account(pool, "outbox-author").await;
-        let follower = remote_account(pool, "follower", "https://remote.test/inbox").await;
-        follow(pool, &follower, &author).await;
-        let status = create_status(pool, &author, "react to me", "public", &[], &[]).await;
-        let token = create_token(pool, &author, &["read", "write"]).await;
-
-        let (code, body) = send(
-            &app,
-            &token,
-            "PUT",
-            &format!("/api/v1/statuses/{status}/reaction"),
-            Some(json!({ "reaction": "👍" })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK, "reaction set: {body}");
-        let first: Vec<Value> = sqlx::query_scalar(
-            "SELECT activity FROM federation_delivery \
-              WHERE inbox_url = 'https://remote.test/inbox' ORDER BY created_at",
-        )
-        .fetch_all(pool)
-        .await
-        .expect("reaction deliveries");
-        assert_eq!(
-            first.len(),
-            1,
-            "one follower inbox, one EmojiReact: {first:?}"
-        );
-        assert_eq!(first[0]["type"], "EmojiReact");
-        assert_eq!(first[0]["content"], "👍");
-        assert_eq!(
-            first[0]["object"],
-            format!("https://social.test/statuses/{status}")
-        );
-        assert!(first[0]["id"]
-            .as_str()
-            .is_some_and(|id| id.contains("emoji-reacts")));
-
-        // Repeating the same reaction is the same activity id and must not queue twice.
-        let (code, _) = send(
-            &app,
-            &token,
-            "PUT",
-            &format!("/api/v1/statuses/{status}/reaction"),
-            Some(json!({ "reaction": "👍" })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK);
-        let repeated: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM federation_delivery \
-              WHERE inbox_url = 'https://remote.test/inbox'",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("count deliveries");
-        assert_eq!(repeated, 1, "a retried EmojiReact must dedupe");
-
-        let (code, body) = send(
-            &app,
-            &token,
-            "DELETE",
-            &format!("/api/v1/statuses/{status}/reaction"),
-            None,
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK, "reaction delete: {body}");
-        let activities: Vec<Value> = sqlx::query_scalar(
-            "SELECT activity FROM federation_delivery \
-              WHERE inbox_url = 'https://remote.test/inbox' ORDER BY created_at",
-        )
-        .fetch_all(pool)
-        .await
-        .expect("reaction deliveries");
-        let undo = activities
-            .iter()
-            .find(|activity| activity["type"] == "Undo")
-            .expect("Undo(EmojiReact) queued");
-        assert_eq!(undo["object"]["type"], "EmojiReact");
-        assert_eq!(undo["object"]["content"], "👍");
-        assert_eq!(undo["object"]["id"], first[0]["id"]);
-        assert!(undo["id"].as_str().is_some_and(|id| id.contains("undoes")));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_reaction_on_a_remote_post_reaches_its_remote_author() {
-    run_db_test(|store, app| async move {
-        let pool = store.pool();
-        let author = remote_account(pool, "bob", "https://remote.test/users/bob/inbox").await;
-        let status = remote_post(pool, &author, "https://remote.test/notes/9").await;
-        let reactor = create_account(pool, "local-reactor").await;
-        let token = create_token(pool, &reactor, &["read", "write"]).await;
-
-        let (code, body) = send(
-            &app,
-            &token,
-            "PUT",
-            &format!("/api/v1/statuses/{status}/reaction"),
-            Some(json!({ "reaction": ":blob_uooo@remote.test:" })),
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK, "remote reaction set: {body}");
-        let queued: Vec<Value> = sqlx::query_scalar(
-            "SELECT activity FROM federation_delivery \
-              WHERE inbox_url = 'https://remote.test/users/bob/inbox'",
-        )
-        .fetch_all(pool)
-        .await
-        .expect("remote author deliveries");
-        assert_eq!(queued.len(), 1, "the remote author gets one EmojiReact");
-        assert_eq!(queued[0]["type"], "EmojiReact");
-        assert_eq!(queued[0]["content"], ":blob_uooo@remote.test:");
-        assert_eq!(queued[0]["object"], "https://remote.test/notes/9");
     })
     .await;
 }

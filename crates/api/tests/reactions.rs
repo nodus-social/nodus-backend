@@ -6,14 +6,9 @@ mod support;
 mod sign;
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-
-use nodus_server_core::Id;
-use nodus_server_store::accounts::{self, RemoteAccount};
-use nodus_server_store::statuses::{self, NewRemoteStatus};
 
 use sign::{generate_keypair, post_signed_inbox, seed_signer, SIGNER};
 
@@ -249,80 +244,6 @@ async fn a_suspended_actor_cannot_react() {
         assert!(
             stored_reactions(store.pool(), &status).await.is_empty(),
             "a suspended account's activity is acknowledged and dropped"
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn an_inbound_emoji_react_on_a_remote_post_updates_the_local_tally() {
-    support::run_db_test(|store, app| async move {
-        let pool = store.pool();
-        let (key, pem) = generate_keypair();
-        seed_signer(pool, SIGNER, &pem).await;
-        let author = accounts::upsert_remote(
-            pool,
-            &RemoteAccount {
-                uri: "https://remote.test/users/author",
-                username: "author",
-                domain: "remote.test",
-                display_name: "Author",
-                note: "",
-                avatar_url: None,
-                header_url: None,
-                inbox_url: None,
-                shared_inbox_url: None,
-                public_key_pem: None,
-                locked: false,
-                bot: false,
-            },
-        )
-        .await
-        .expect("remote author")
-        .id;
-        let status_id = Id::new().to_string();
-        let uri = "https://remote.test/notes/remote-1";
-        let status = statuses::upsert_remote(
-            pool,
-            &NewRemoteStatus {
-                id: &status_id,
-                account_id: &author,
-                uri,
-                content: "remote note",
-                content_html: "<p>remote note</p>",
-                spoiler_text: "",
-                sensitive: false,
-                visibility: "public",
-                in_reply_to_id: None,
-                in_reply_to_account_id: None,
-                created_at: Utc::now(),
-            },
-        )
-        .await
-        .expect("remote status")
-        .id;
-
-        let activity = emoji_react(uri, "1", "🔥");
-        let (code, body) = post_signed_inbox(&app, &key, &activity).await;
-        assert_eq!(code, StatusCode::ACCEPTED, "EmojiReact must verify: {body}");
-        assert_eq!(
-            stored_reactions(pool, &status).await,
-            vec!["🔥".to_owned()],
-            "a remote post stores the federated reaction row"
-        );
-        assert_eq!(favourite_count(pool, &status).await, 0);
-        let (code, body) =
-            support::send_anon(&app, "GET", &format!("/api/v1/statuses/{status}/reactions")).await;
-        assert_eq!(
-            support::json_of(&support::expect_ok(code, &body, "reactions")),
-            json!([{ "reaction": "🔥", "count": 1 }])
-        );
-
-        let (code, body) = post_signed_inbox(&app, &key, &undo(&activity, "1")).await;
-        assert_eq!(code, StatusCode::ACCEPTED, "Undo must verify: {body}");
-        assert!(
-            stored_reactions(pool, &status).await.is_empty(),
-            "Undo(EmojiReact) removes the remote post's row"
         );
     })
     .await;

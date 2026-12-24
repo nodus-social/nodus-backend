@@ -208,10 +208,59 @@ fn a_misskey_answer_keeps_a_sanitized_reaction_map() {
 }
 
 #[test]
+fn a_misskey_answer_rejects_shortcodes_outside_the_sdk_rules() {
+    let counts = shown_note(&json!({
+        "reactions": {
+            ":blob_uooo@.:": 2,
+            ":blob@remote.test:": 3,
+            ":two@hosts@.:": 4,
+            ":dot.name@.:": 5,
+            ":missing-host@:": 6
+        }
+    }));
+    let reactions = counts.reactions.expect("reaction map");
+    assert_eq!(reactions.get(":blob_uooo@.:"), Some(&2));
+    assert_eq!(reactions.get(":blob@remote.test:"), Some(&3));
+    assert!(!reactions.contains_key(":two@hosts@.:"));
+    assert!(!reactions.contains_key(":dot.name@.:"));
+    assert!(!reactions.contains_key(":missing-host@:"));
+}
+
+#[test]
 fn a_misskey_answer_without_a_reaction_map_leaves_it_unknown() {
     let counts = shown_note(&json!({ "reactionCount": 4, "reactions": [] }));
     assert_eq!(counts.reactions, None);
     assert_eq!(counts.favourites_count, Some(4));
+}
+
+#[test]
+fn a_misskey_answer_keeps_only_the_highest_128_reaction_entries() {
+    let mut map = serde_json::Map::new();
+    for index in 0_u64..130 {
+        map.insert(format!(":{index}:"), json!(index + 1));
+    }
+    let counts = shown_note(&json!({ "reactions": map }));
+    let reactions = counts.reactions.expect("reaction map");
+    assert_eq!(reactions.len(), 128);
+    assert!(!reactions.contains_key(":0:"));
+    assert!(!reactions.contains_key(":1:"));
+    assert_eq!(reactions.get(":129:"), Some(&130));
+}
+
+#[test]
+fn a_misskey_answer_caps_reaction_counts_and_key_length() {
+    let max_key = format!(":{}:", "a".repeat(62));
+    let too_long_key = format!(":{}:", "b".repeat(63));
+    let mut map = serde_json::Map::new();
+    map.insert("🔥".to_owned(), json!(2_000_000_000_i64));
+    map.insert(max_key.clone(), json!(4));
+    map.insert(too_long_key.clone(), json!(5));
+    let counts = shown_note(&json!({ "reactions": map }));
+    let reactions = counts.reactions.expect("reaction map");
+    assert_eq!(reactions.get("🔥"), Some(&1_000_000_000));
+    assert_eq!(reactions.get(&max_key), Some(&4));
+    assert!(!reactions.contains_key(&too_long_key));
+    assert_eq!(counts.favourites_count, Some(1_000_000_004));
 }
 
 #[test]

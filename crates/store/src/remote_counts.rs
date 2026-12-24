@@ -26,6 +26,11 @@ pub struct RemoteStatusCounts {
     /// The origin's reaction tally keyed by emoji or shortcode. `None` means the answer
     /// carried no map (a plain `ActivityPub` note or an inline count read), so a refresh
     /// leaves whatever was stored before.
+    ///
+    /// Keys must already be validated at the API edge: the store seam persists the map
+    /// verbatim, so an unvalidated key would surface in reaction chips. The map holds the
+    /// origin's counts only; local reaction rows are overlaid at read time, so the merged
+    /// chip total can exceed the Mastodon favourite count that stays origin-only.
     pub reactions: Option<BTreeMap<String, i64>>,
 }
 
