@@ -895,6 +895,11 @@ async fn update_remote_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let content_changed = statuses::by_uri(state.store().pool(), &note.id)
+        .await
+        .ok()
+        .flatten()
+        .is_none_or(|old| old.content_html != content_html);
     let Some(row) = statuses::update_remote_content(
         state.store().pool(),
         &note.id,
@@ -908,6 +913,10 @@ async fn update_remote_note(
     else {
         return Ok(());
     };
+    if content_changed {
+        let _ = nodus_server_store::link_previews::clear_for_status(state.store().pool(), &row.id)
+            .await;
+    }
     record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, note, value, &row).await?;
     store_note_poll(state, value, &row).await?;
@@ -922,7 +931,8 @@ async fn update_remote_note(
             budget: &budget,
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Applies a freshly fetched actor document to the stored row and says which fields moved.
@@ -1791,7 +1801,8 @@ async fn ingest_note_document(
     record_inline_counts(state, value, &row.id).await?;
     store_note_extras(state, remote, &note, value, &row).await?;
     store_note_poll(state, value, &row).await?;
-    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await
+    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
+    Ok(())
 }
 
 /// Records whatever counters a delivered note carried, without a network read.
@@ -1954,13 +1965,11 @@ pub(crate) async fn refresh_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
-    let row = if existing.content == content
-        && existing.content_html == content_html
-        && existing.spoiler_text == spoiler_text
-        && existing.sensitive == note.sensitive
-    {
-        existing
-    } else {
+    let content_changed = existing.content != content
+        || existing.content_html != content_html
+        || existing.spoiler_text != spoiler_text
+        || existing.sensitive != note.sensitive;
+    let row = if content_changed {
         statuses::update_remote_content(
             pool,
             &note.id,
@@ -1972,12 +1981,18 @@ pub(crate) async fn refresh_note(
         )
         .await?
         .unwrap_or(existing)
+    } else {
+        existing
     };
+    if content_changed {
+        let _ = nodus_server_store::link_previews::clear_for_status(pool, &row.id).await;
+    }
     record_inline_counts(state, value, &row.id).await?;
     replace_note_references(state, &note, &row).await?;
     refresh_note_media(state, &note, value, &row).await?;
     screen_note(state, remote, &row).await;
-    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await
+    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
+    Ok(())
 }
 
 fn hashtags_of(note: &Note) -> Vec<String> {

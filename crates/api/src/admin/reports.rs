@@ -119,6 +119,7 @@ pub(super) async fn report_dto(
         hydrated
             .push(crate::statuses::dto_with_pictures(state, status, None, Some(&pictures)).await?);
     }
+    crate::link_preview::attach_stored_for_dtos(state, &mut hydrated).await;
     // The instance files some reports itself (a content-set match), so a report may have
     // no reporter account; the console renders the field as optional either way.
     let reporter = row.account_id.as_deref().and_then(|id| accounts.get(id));

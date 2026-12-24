@@ -331,8 +331,8 @@ async fn timeline_response(
         }
     }
     let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(mut dto) = timeline_dto(&row, &hydrated, instance, now, &original_rows)? else {
+    for row in &rows {
+        let Some(mut dto) = timeline_dto(row, &hydrated, instance, now, &original_rows)? else {
             continue;
         };
         if row.reblog_of_id.is_none() {
@@ -342,6 +342,14 @@ async fn timeline_response(
         }
         items.push(dto);
     }
+    let preview_rows: Vec<nodus_server_store::statuses::StatusRow> = rows
+        .iter()
+        .chain(quotes.rows.iter())
+        .chain(originals.iter())
+        .cloned()
+        .collect();
+    let cards = crate::link_preview::stored_cards_for_rows(state, &preview_rows).await;
+    crate::link_preview::attach_cards(&mut items, &cards);
 
     let mut response = Json(items).into_response();
     if let Some(next) = next_max_id {

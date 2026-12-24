@@ -244,7 +244,7 @@ async fn batch(
                     .await?;
                 let authors = hydrated.accounts;
                 let reactions = hydrated.reactions.unwrap_or_default();
-                let mut items = Vec::with_capacity(page.items.len());
+                let mut documents = Vec::with_capacity(page.items.len());
                 for row in &page.items {
                     if let Some(account) = authors.get(&row.account_id) {
                         let original = row
@@ -266,11 +266,15 @@ async fn batch(
                         if let Some(counts) = reactions.get(&row.id) {
                             document.reactions.clone_from(counts);
                         }
-                        items.push(
-                            serde_json::to_value(document)
-                                .map_err(|error| serialise_error(&error))?,
-                        );
+                        documents.push(document);
                     }
+                }
+                crate::link_preview::attach_stored_for_dtos(&state, &mut documents).await;
+                let mut items = Vec::with_capacity(documents.len());
+                for document in documents {
+                    items.push(
+                        serde_json::to_value(document).map_err(|error| serialise_error(&error))?,
+                    );
                 }
                 (Some(serde_json::Value::Array(items)), None)
             }
@@ -325,6 +329,7 @@ async fn status_document(
     if let Some(reblog) = dto.reblog.as_mut() {
         reblog.reactions = statuses::reactions(pool, &reblog.id).await?;
     }
+    crate::link_preview::attach_stored_for_dtos(state, std::slice::from_mut(&mut dto)).await;
     Ok(dto)
 }
 

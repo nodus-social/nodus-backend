@@ -171,9 +171,7 @@ async fn resolve_named_account(
         // metadata refresh. Refresh when due before returning, so a search that resolves
         // an already-synced account carries the current counters rather than the cached
         // ones; a failed refresh falls back to what we already have.
-        let Some(row) = state.store().account(&id).await.ok().flatten() else {
-            return None;
-        };
+        let row = state.store().account(&id).await.ok().flatten()?;
         return Some(
             crate::backfill::refresh_metadata(state, row.clone())
                 .await
@@ -265,12 +263,20 @@ pub async fn trending_statuses(
     Ok(Json(items))
 }
 
-/// `GET /api/v1/trends/links` — preview cards.
+/// `GET /api/v1/trends/links` — recent generic link cards.
 ///
-/// Cards are built when a post is rendered, not stored, so there is nothing to rank here
-/// yet. An empty list is the honest answer and is what clients render as "no trends".
-pub async fn trending_links() -> Json<Vec<serde_json::Value>> {
-    Json(Vec::new())
+/// The endpoint ranks stored cards rather than fetching new pages, so an anonymous read
+/// cannot turn into a crawl. Only public/unlisted posts contribute and each URL appears
+/// once at its newest read.
+pub async fn trending_links(
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let cards = nodus_server_store::link_previews::recent_link_cards(
+        state.store().pool(),
+        i64::from(nodus_server_core::limits::PAGE_DEFAULT),
+    )
+    .await?;
+    Ok(Json(cards))
 }
 
 /// One emoji, in Mastodon's shape.

@@ -287,6 +287,7 @@ struct PageParts {
     reactions: RowMap<Vec<ReactionCount>>,
     pictures: RowMap<ProfilePictures>,
     flags: HashMap<String, ViewerFlags>,
+    cards: RowMap<serde_json::Value>,
 }
 
 /// Reads the senders, the statuses they point at and what those boost in one snapshot.
@@ -355,6 +356,8 @@ async fn page_parts(
         .run()
         .await?;
     let flags = nodus_server_store::social::viewer_flags(pool, viewer, &page_ids).await?;
+    let status_rows: Vec<StatusRow> = statuses.values().cloned().collect();
+    let cards = crate::link_preview::stored_cards_for_rows(state, &status_rows).await;
     Ok(PageParts {
         statuses,
         quote_links: quotes.links,
@@ -365,6 +368,7 @@ async fn page_parts(
         reactions: hydrated.reactions.unwrap_or_default(),
         pictures: hydrated.profile_pictures,
         flags,
+        cards,
     })
 }
 
@@ -436,6 +440,9 @@ fn base_status_from_page(
     }
     if let Some(flags) = parts.flags.get(&row.id) {
         statuses::apply_flags(&mut dto, *flags);
+    }
+    if let Some(card) = parts.cards.get(&row.id) {
+        dto.card = Some(card.clone());
     }
     if with_quote {
         if let Some(link) = parts.quote_links.get(&row.id) {

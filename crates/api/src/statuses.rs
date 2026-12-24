@@ -338,6 +338,7 @@ pub(crate) async fn publish(
     .await?;
     // The post exists and is visible here; telling the peers is somebody else's job, so a
     // peer that is down cannot fail the post itself.
+    crate::link_preview::schedule_for_row(state, &row);
     crate::outbox::deliver_create(state, account_id, &row).await;
     Ok(row)
 }
@@ -830,7 +831,9 @@ pub(crate) async fn dto(
     row: &StatusRow,
     viewer: Option<&Auth>,
 ) -> ApiResult<StatusDto> {
-    dto_with_pictures(state, row, viewer, None).await
+    let mut built = dto_with_pictures(state, row, viewer, None).await?;
+    crate::link_preview::attach_stored_for_dtos(state, std::slice::from_mut(&mut built)).await;
+    Ok(built)
 }
 
 /// Every picture shape the statuses in `rows` will paint, in one batch.
@@ -874,7 +877,8 @@ where
     Ok(pictures.profile_pictures)
 }
 
-/// The same document as [`dto`], painted from an already-read picture map.
+/// The same document as [`dto`], painted from an already-read picture map and without
+/// attaching preview cards; callers that build a list attach one batch of cards once.
 ///
 /// `None` is the single-status path and reads this author's picture here; `Some` trusts
 /// the caller's batch for both the author and any boosted author.

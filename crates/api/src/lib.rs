@@ -33,6 +33,7 @@ pub mod highlights;
 pub mod home;
 pub mod html;
 pub mod libraries;
+pub mod link_preview;
 pub mod lists;
 pub mod markers;
 pub mod mastodon;

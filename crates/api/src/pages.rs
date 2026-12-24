@@ -573,6 +573,14 @@ async fn hydrate_statuses_with(
         }
         statuses.push(dto);
     }
+    let preview_rows: Vec<StatusRow> = visible_rows
+        .iter()
+        .chain(visible_originals.iter())
+        .chain(quotes.rows.iter())
+        .cloned()
+        .collect();
+    let cards = crate::link_preview::stored_cards_for_rows(state, &preview_rows).await;
+    crate::link_preview::attach_cards(&mut statuses, &cards);
     Ok((statuses, outcome.relationships, outcome.profile_pictures))
 }
 

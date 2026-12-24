@@ -1,8 +1,9 @@
 //! Wire shapes.
 //!
-//! These mirror Mastodon's client API field by field, including the fields we do not
-//! fill yet (`card`, `poll`, `moved`), because a client that finds a key missing
-//! sometimes crashes and always fails differently than one that finds `null`.
+//! These mirror Mastodon's client API field by field, including optional fields
+//! (`card`, `poll`, `moved`) that stay present as `null` when they are empty, because a
+//! client that finds a key missing sometimes crashes and always fails differently than
+//! one that finds `null`.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -51,7 +52,7 @@ fn canonical_uri(uri: Option<&str>) -> Option<&str> {
 /// from it would name a post our instance never had. An old boost wrapper has no `uri` of
 /// its own, so it points at the canonical URL of the status it wraps rather than inventing
 /// a remote profile link from our local id.
-fn status_url(
+pub(crate) fn status_url(
     row: &StatusRow,
     account: &AccountRow,
     instance: &InstanceConfig,
