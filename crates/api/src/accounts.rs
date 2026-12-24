@@ -511,6 +511,9 @@ pub async fn lookup(
     let account = nodus_server_store::accounts::lookup(state.store().pool(), wanted)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    let account = crate::backfill::refresh_metadata(&state, account.clone())
+        .await
+        .unwrap_or(account);
     let pictures = state
         .store()
         .batch()

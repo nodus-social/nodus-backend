@@ -105,9 +105,16 @@ pub async fn search(
                     .await?;
                 let mut documents =
                     accounts_with_pictures(std::slice::from_ref(&row), &pictures, instance);
-                result
+                let document = documents.pop().expect("one account");
+                if let Some(index) = result
                     .accounts
-                    .insert(0, documents.pop().expect("one account"));
+                    .iter()
+                    .position(|account| account.id == row.id)
+                {
+                    result.accounts[index] = document;
+                } else {
+                    result.accounts.insert(0, document);
+                }
             }
         }
     }
@@ -148,18 +155,30 @@ async fn resolve_named_account(
     found: &[AccountDto],
 ) -> Option<nodus_server_store::accounts::AccountRow> {
     let target = crate::remote::parse_target(term)?;
-    let already_known = match &target {
-        crate::remote::Target::Handle { user, host } => found.iter().any(|account| {
-            account.username.eq_ignore_ascii_case(user)
+    let known_id = match &target {
+        crate::remote::Target::Handle { user, host } => found.iter().find_map(|account| {
+            (account.username.eq_ignore_ascii_case(user)
                 && account
                     .acct
                     .rsplit_once('@')
-                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(host))
+                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(host)))
+            .then(|| account.id.clone())
         }),
-        crate::remote::Target::Link { .. } => false,
+        crate::remote::Target::Link { .. } => None,
     };
-    if already_known {
-        return None;
+    if let Some(id) = known_id {
+        // A stored row is the answer, but its remote totals are only as fresh as the last
+        // metadata refresh. Refresh when due before returning, so a search that resolves
+        // an already-synced account carries the current counters rather than the cached
+        // ones; a failed refresh falls back to what we already have.
+        let Some(row) = state.store().account(&id).await.ok().flatten() else {
+            return None;
+        };
+        return Some(
+            crate::backfill::refresh_metadata(state, row.clone())
+                .await
+                .unwrap_or(row),
+        );
     }
     // Instances in authorised-fetch mode refuse unsigned reads, so we sign as one of our
     // own actors when we have a key to sign with.
