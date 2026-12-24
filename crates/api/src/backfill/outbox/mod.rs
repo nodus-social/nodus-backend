@@ -94,7 +94,7 @@ pub(super) async fn walk(
             break;
         }
         if let Some(document) =
-            read_page(&page_url, actor_uri, &host, signer.as_ref(), &budget).await
+            read_page(state, &page_url, actor_uri, &host, signer.as_ref(), &budget).await
         {
             walked += 1;
             cursor = next_page(&document, actor_uri);
@@ -109,7 +109,8 @@ pub(super) async fn walk(
             .await?;
         } else if !tried_actor_link {
             tried_actor_link = true;
-            if let Ok(link) = actor_outbox(&actor, actor_uri, &host, signer.as_ref(), &budget).await
+            if let Ok(link) =
+                actor_outbox(state, &actor, actor_uri, &host, signer.as_ref(), &budget).await
             {
                 cursor = link;
             } else {

@@ -88,6 +88,29 @@ window, and originals are retained only when the author marked them lossless. Fe
 (`/actor`), because some instances refuse unsigned fetches — Mastodon itself does
 not, but spending one signature is cheaper than discovering who does.
 
+### Remote content lifecycle and read gates
+
+An incoming note's visibility is derived from its addressing (`to`/`cc`): only
+`public`/`unlisted` rows are served by public timelines, actor outboxes, account status
+lists and public search; followers-only (`private`) rows need an accepted follower and
+`direct` rows need a mention or authorship. Remote Update activities re-read the
+addressing and replace the stored visibility, so a post narrowed to followers-only stops
+being public; Delete tombstones the named object (or every live status of a deleted
+actor). Counters are only read from public collections: a collection that answers `403`
+or `404` leaves the stored total unknown instead of rewriting it to zero or retrying a
+followers-only list.
+
+Cached rows are filtered on every read rather than trusted because they were once
+fetched. Deleted or suspended accounts, an active remote-moderation `suspend`, an
+instance block of `suspend` severity, the reader's personal domain block, a domain pause,
+quarantine, and silenced-account listing rules keep content out of the surfaces they
+governed; `silence` and a domain pause still leave a direct status/profile link readable,
+while public listings and search hide them. Unknown and moderated targets answer with the
+same `404` shape so a caller cannot tell a cached row from a missing one, and a resolved
+search result passes the same listing gate as the rows already in the result. If a
+cached row cannot be revalidated, the stored public body may remain served under these
+normal moderation gates until an Update/Delete or a moderator action arrives.
+
 ### Plain-http peers in a local lab
 
 The outbound client speaks `https` on port 443, because that is what a real peer does.

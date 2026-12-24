@@ -53,9 +53,11 @@ pub mod polls;
 pub mod preferences;
 pub mod profile_fields;
 pub mod push;
-mod quote;
+pub mod quote;
+pub mod ratelimit;
 pub mod reactions;
 pub mod remote;
+pub mod remote_budget;
 mod remote_counts;
 mod roles;
 pub mod rulewatch;
@@ -68,7 +70,9 @@ pub mod streaming;
 pub mod style_public;
 pub mod suggestions;
 pub mod tags;
+mod token_bucket;
 pub mod user_blocks;
+mod visibility;
 pub mod webpush;
 
 pub use run::run;
@@ -215,6 +219,10 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(follow_requests::router())
         .merge(user_blocks::router())
         .fallback(error::not_found_fallback)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ratelimit::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             abuse::record,

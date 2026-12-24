@@ -109,7 +109,7 @@ impl<'a> Crawl<'a> {
         }
         within(
             self.budget,
-            remote::get(url, &host, DOCUMENT_ACCEPT, self.signer),
+            remote::get(self.state, url, &host, DOCUMENT_ACCEPT, self.signer),
         )
         .await
     }
@@ -130,7 +130,7 @@ impl<'a> Crawl<'a> {
         }
         within(
             self.budget,
-            crate::activitypub::ensure_remote_actor(self.state, actor_uri),
+            crate::activitypub::ensure_remote_actor_guarded(self.state, actor_uri),
         )
         .await
     }

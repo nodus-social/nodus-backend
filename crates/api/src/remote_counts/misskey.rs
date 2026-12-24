@@ -15,6 +15,7 @@ use nodus_server_store::remote_counts::RemoteStatusCounts;
 
 use crate::backfill::Budget;
 use crate::remote::{self, Signer};
+use crate::state::AppState;
 
 /// The path Misskey answers a single-note lookup on.
 const SHOW_NOTE_PATH: &str = "/api/notes/show";
@@ -56,11 +57,13 @@ pub(super) fn note_target(uri: &str) -> Option<NoteTarget> {
 /// which is still a source of some counts. An answer without any counter is treated the
 /// same way, so an error-shaped JSON body does not mask the document.
 pub(super) async fn show_note(
+    state: &AppState,
     target: &NoteTarget,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Option<RemoteStatusCounts> {
     let url = url::Url::parse(&format!("{}{}", target.origin, SHOW_NOTE_PATH)).ok()?;
+    let _permit = state.remote_budget().acquire(&target.host).await?;
     let client = remote::client_for(&url).await.ok()?;
     let body = serde_json::json!({ "noteId": target.note_id }).to_string();
     let mut request = client

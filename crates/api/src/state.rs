@@ -16,6 +16,8 @@ use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
 
 use crate::admin::stats::StatsDto;
 use crate::home::HomeShards;
+use crate::ratelimit::{RateLimitConfig, RateLimiter};
+use crate::remote_budget::{RemoteBudget, RemoteBudgetConfig};
 
 pub use nodus_server_core::instance::InstanceConfig;
 
@@ -91,6 +93,12 @@ struct Inner {
     /// The VAPID identity push is signed with. `None` means the subscription verbs answer
     /// `501`: this process has nothing it could ever deliver.
     vapid: Option<Arc<Vapid>>,
+    /// Inbound rate limits for public remote-expansion surfaces. Process-local; see
+    /// [`crate::ratelimit`].
+    rate_limiter: Arc<RateLimiter>,
+    /// Outbound fetch budget for request-triggered remote expansion. Process-local; see
+    /// [`crate::remote_budget`].
+    remote_budget: Arc<RemoteBudget>,
 }
 
 /// Cloned into every handler; `Store` is a pool handle and `InstanceConfig` is small.
@@ -216,6 +224,8 @@ impl AppState {
                 home: None,
                 sink: sink.map(DebugSink),
                 vapid: None,
+                rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig::default())),
+                remote_budget: Arc::new(RemoteBudget::new(RemoteBudgetConfig::default())),
             }),
         }
     }
@@ -241,6 +251,8 @@ impl AppState {
                 home,
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
             }),
         }
     }
@@ -266,6 +278,8 @@ impl AppState {
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
             }),
         }
     }
@@ -291,6 +305,8 @@ impl AppState {
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
             }),
         }
     }
@@ -313,6 +329,8 @@ impl AppState {
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
             }),
         }
     }
@@ -349,8 +367,70 @@ impl AppState {
                 home: self.inner.home.clone(),
                 sink: self.inner.sink.clone(),
                 vapid,
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
             }),
         }
+    }
+
+    /// The same state with the inbound rate-limit configuration applied.
+    #[must_use]
+    pub fn with_rate_limits(self, config: RateLimitConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                store: self.inner.store.clone(),
+                instance: self.inner.instance.clone(),
+                federation: self.inner.federation.clone(),
+                authorized_fetch: self.inner.authorized_fetch,
+                require_email_confirmation: self.inner.require_email_confirmation,
+                stats_cache: Mutex::new(HashMap::new()),
+                actor_keys: Mutex::new(HashMap::new()),
+                key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
+                account_delete_grace_days: self.inner.account_delete_grace_days,
+                home: self.inner.home.clone(),
+                sink: self.inner.sink.clone(),
+                vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::new(RateLimiter::new(config)),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
+            }),
+        }
+    }
+
+    /// The same state with the outbound fetch budget configuration applied.
+    #[must_use]
+    pub fn with_remote_budget(self, config: RemoteBudgetConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                store: self.inner.store.clone(),
+                instance: self.inner.instance.clone(),
+                federation: self.inner.federation.clone(),
+                authorized_fetch: self.inner.authorized_fetch,
+                require_email_confirmation: self.inner.require_email_confirmation,
+                stats_cache: Mutex::new(HashMap::new()),
+                actor_keys: Mutex::new(HashMap::new()),
+                key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
+                account_delete_grace_days: self.inner.account_delete_grace_days,
+                home: self.inner.home.clone(),
+                sink: self.inner.sink.clone(),
+                vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::new(RemoteBudget::new(config)),
+            }),
+        }
+    }
+
+    /// The inbound rate limiter for the public remote-expansion surfaces.
+    #[must_use]
+    pub fn rate_limiter(&self) -> &RateLimiter {
+        &self.inner.rate_limiter
+    }
+
+    /// The request-triggered outbound fetch budget.
+    #[must_use]
+    pub fn remote_budget(&self) -> &RemoteBudget {
+        &self.inner.remote_budget
     }
 
     /// The VAPID identity push is signed with, when this process has one.

@@ -196,6 +196,93 @@ administrator can list and acknowledge them at
 bootstrap account is an administrator. Alert inserts are best-effort and never
 change the response.
 
+## Crawler and outbound abuse guards
+
+The API bounds anonymous remote expansion in two process-local guards. Both read their
+configuration once at startup and refuse a malformed or non-positive value by naming the
+variable in the startup error.
+
+### Inbound rate limiting
+
+`crates/api/src/ratelimit` limits the public surfaces that can trigger remote expansion:
+`/api/v2/search`, `/api/v1/search`, `/api/v1/accounts/lookup`, `/api/v1/accounts/{id}`
+(including `statuses`, `followers` and `following`), `/api/v1/statuses/{id}` (including
+`context`) and `/api/v1/pages/{profile,status}/{id}`. Other routes, including timelines,
+health checks and the authenticated write API, are not classified and carry no
+`RateLimit-*` headers.
+
+- **Identity.** A valid bearer token is keyed by account id; anonymous callers are keyed
+  by the observed peer address. The peer comes from the transport: a socket peer unless
+  it is inside `NODUS_TRUSTED_PROXIES`, in which case the rightmost `X-Forwarded-For` hop
+  appended by that trusted proxy is used. A token is verified with the same store lookup
+  the auth extractor uses, so the bucket key does not bypass authentication.
+- **Tiers.** Ordinary public reads use the public token bucket; `resolve=true` on either
+  search path uses the stricter resolution bucket and additionally requires an
+  authenticated caller (`401` without one, and `read:search` scope when authenticated).
+  Ordinary non-resolve search stays public and rate-limited.
+- **Internal SSR.** Peers listed in `NODUS_INTERNAL_SOURCES` use a separate internal
+  bucket with a separate key prefix, so server-rendered reads do not spend a visitor's
+  budget and a visitor cannot collide with the SSR lane. The default list is loopback
+  (`127.0.0.1/32,::1/128`). If SSR calls the API from another address (for example
+  CT 100 behind Caddy), add that address/CIDR to `NODUS_INTERNAL_SOURCES` on every API
+  replica. Keep the list to the SSR source only: anything listed gets the higher budget.
+  When the SSR frontend is mounted in the same process it makes no loopback HTTP call and
+  needs no entry.
+- **Response.** An allowed response carries `RateLimit-Limit`, `RateLimit-Remaining` and
+  `RateLimit-Reset`; a refused request answers `429` with the JSON error body,
+  `Retry-After` and the same `RateLimit-*` headers. Every hit is logged at `warn` through
+  the existing abuse-alert layer without token material.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NODUS_RATE_LIMIT_PUBLIC_RPM` | `120` | public token refill per minute |
+| `NODUS_RATE_LIMIT_PUBLIC_BURST` | `30` | public burst capacity |
+| `NODUS_RATE_LIMIT_RESOLVE_RPM` | `10` | `resolve=true` refill per minute |
+| `NODUS_RATE_LIMIT_RESOLVE_BURST` | `5` | `resolve=true` burst capacity |
+| `NODUS_RATE_LIMIT_INTERNAL_RPM` | `600` | internal SSR lane refill per minute |
+| `NODUS_RATE_LIMIT_INTERNAL_BURST` | `100` | internal SSR lane burst capacity |
+| `NODUS_INTERNAL_SOURCES` | `127.0.0.1/32,::1/128` | comma-separated observed peer IPs/CIDRs that receive the internal lane |
+
+### Outbound request-triggered fetch budget
+
+`crates/api/src/remote_budget` puts one guard in front of request-triggered outbound
+fetches: profile metadata refresh and outbox revisit, actor resolution, remote status
+counts, quote fetches, media hashing for content sets, thread backfill, Misskey API
+reads, and collection reads linked from actor documents. Inbox activity handling keeps
+its unguarded actor resolution and outbox delivery/background loops use their own client,
+so a crawler exhausting this budget cannot stop federation delivery or signature checks.
+
+The guard combines a bounded concurrency semaphore, a per-host token bucket, a
+whole-process token bucket, bounded host/gate maps, and single-flight gates keyed by the
+account id or resolution target so parallel views of one account collapse into one
+fetch. When a fetch is refused, callers treat it exactly like a peer that did not answer:
+stored rows and stored counts are still served, optional enrichment/thread/count refresh
+is skipped, and the request does not become a `500` or `503`. Refusals are counted and
+logged at `debug` (`request-triggered outbound fetch skipped: budget exhausted`).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NODUS_OUTBOUND_CONCURRENCY` | `8` | maximum concurrent request-triggered fetches |
+| `NODUS_OUTBOUND_PER_HOST_RPM` | `60` | per-host token refill per minute |
+| `NODUS_OUTBOUND_PER_HOST_BURST` | `10` | per-host burst capacity |
+| `NODUS_OUTBOUND_GLOBAL_RPM` | `240` | whole-process token refill per minute |
+| `NODUS_OUTBOUND_GLOBAL_BURST` | `40` | whole-process burst capacity |
+| `NODUS_OUTBOUND_ACQUIRE_TIMEOUT_MS` | `250` | how long a fetch waits for a concurrency slot before it is skipped |
+
+### Multi-replica and edge limits
+
+Both guards live in the API process's memory. They reset on restart and every API
+replica keeps its own buckets, so with `N` API replicas the fleet permits up to `N`
+times the configured inbound and outbound rates; a deployment that needs a strict fleet
+number must divide the per-process setting by `N` and/or put a global per-IP rate limit
+in front of the replicas at the reverse proxy/edge. The API's `/api/v2/search?resolve=true`
+and `/api/v1/search?resolve=true` paths are good candidates for a stricter edge rule.
+`NODUS_TRUSTED_PROXIES` must match the ingress on every replica so the rate-limit key and
+`ip_block` see the same caller, and `NODUS_INTERNAL_SOURCES` must name the SSR's observed
+source on every replica. The `RateLimiter` and `RemoteBudget` types are the seams a later
+shared Redis/Valkey bucket implementation would replace; today no Redis is needed for
+these limits, so a Redis outage does not disable them.
+
 ## Redis: which workers need it
 
 Postgres is the source of truth for jobs, timelines, sessions and sync logs. Redis

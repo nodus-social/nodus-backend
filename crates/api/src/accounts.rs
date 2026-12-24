@@ -13,7 +13,7 @@ use nodus_server_core::{PageParams, PageSize};
 use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::social::{FollowOutcome, Relationship};
 
-use crate::auth::{Auth, RecoveryAuth};
+use crate::auth::{Auth, MaybeAuth, RecoveryAuth};
 use crate::body::OptionalJsonOrForm;
 use crate::dto::{accounts_with_pictures, own_account_with_pictures, AccountDto};
 use crate::error::{ApiError, ApiResult};
@@ -445,6 +445,7 @@ pub struct LookupQuery {
 
 pub async fn show(
     State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<AccountDto>> {
     let account = state
@@ -453,6 +454,10 @@ pub async fn show(
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     if account.deleted_at.is_some() {
+        return Err(ApiError::not_found("Record not found"));
+    }
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    if !crate::visibility::account_viewable(&state, &account, viewer).await? {
         return Err(ApiError::not_found("Record not found"));
     }
     // A remote account's profile is filled in from its own actor document before it is
@@ -572,6 +577,7 @@ pub async fn undelete(
 
 pub async fn lookup(
     State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
     Query(query): Query<LookupQuery>,
 ) -> ApiResult<Json<AccountDto>> {
     // Mastodon treats `user@this-instance` as the local account, because that is how a
@@ -587,6 +593,10 @@ pub async fn lookup(
     let account = nodus_server_store::accounts::lookup(state.store().pool(), wanted)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    if !crate::visibility::account_viewable(&state, &account, viewer).await? {
+        return Err(ApiError::not_found("Record not found"));
+    }
     let account = crate::backfill::refresh_metadata(&state, account.clone())
         .await
         .unwrap_or(account);
@@ -602,18 +612,22 @@ pub async fn lookup(
 
 pub async fn followers(
     State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    follow_list(state, id, query, true).await
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    follow_list(state, id, query, true, viewer).await
 }
 
 pub async fn following(
     State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    follow_list(state, id, query, false).await
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    follow_list(state, id, query, false, viewer).await
 }
 
 async fn follow_list(
@@ -621,7 +635,16 @@ async fn follow_list(
     id: String,
     query: PageQuery,
     followers: bool,
+    viewer: Option<&str>,
 ) -> ApiResult<Response> {
+    let target = state
+        .store()
+        .account(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    if !crate::visibility::account_viewable(&state, &target, viewer).await? {
+        return Err(ApiError::not_found("Record not found"));
+    }
     let params = query.params()?;
     let size = PageSize::clamp(params.limit, nodus_server_core::limits::PAGE_MAX_ACCOUNTS);
     let page =

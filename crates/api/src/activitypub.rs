@@ -895,6 +895,8 @@ async fn update_remote_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let visibility = (value.get("to").is_some() || value.get("cc").is_some())
+        .then(|| addressed(&note.to, &note.cc));
     let Some(row) = statuses::update_remote_content(
         state.store().pool(),
         &note.id,
@@ -903,6 +905,7 @@ async fn update_remote_note(
         &content_html,
         &spoiler_text,
         note.sensitive,
+        visibility,
     )
     .await?
     else {
@@ -1247,6 +1250,26 @@ pub(crate) async fn ensure_remote_actor(
     state: &AppState,
     actor_url: &str,
 ) -> ApiResult<AccountRow> {
+    ensure_remote_actor_inner(state, actor_url, false).await
+}
+
+/// Request-triggered actor resolution: charged to the outbound fetch budget.
+///
+/// Inbound activity processing keeps the unguarded entry point so a crawler exhausting
+/// the request-triggered budget cannot stop inbox delivery or signature verification from
+/// resolving an actor it needs.
+pub(crate) async fn ensure_remote_actor_guarded(
+    state: &AppState,
+    actor_url: &str,
+) -> ApiResult<AccountRow> {
+    ensure_remote_actor_inner(state, actor_url, true).await
+}
+
+async fn ensure_remote_actor_inner(
+    state: &AppState,
+    actor_url: &str,
+    budgeted: bool,
+) -> ApiResult<AccountRow> {
     let parsed = validate_remote_url(actor_url)
         .map_err(|_| ApiError::unprocessable("actor URL must be a public HTTPS URL"))?;
     let domain = parsed
@@ -1256,7 +1279,19 @@ pub(crate) async fn ensure_remote_actor(
     if let Some(row) = accounts::by_uri(state.store().pool(), actor_url).await? {
         return Ok(row);
     }
-    let row = fetch_remote_actor(state, actor_url, domain).await?;
+    let row = if budgeted {
+        let host = domain.to_ascii_lowercase();
+        let Some(_permit) = state.remote_budget().acquire(&host).await else {
+            return Err(ApiError::unprocessable(
+                "That account's instance could not be reached right now.",
+            ));
+        };
+        // The permit covers the actor document fetch only; the profile refresh below
+        // takes its own slot and must not nest inside this one.
+        fetch_remote_actor(state, actor_url, domain).await?
+    } else {
+        fetch_remote_actor(state, actor_url, domain).await?
+    };
     // A new reply/boost author arrives with its actor document only, which has no
     // follower or post totals. Reading its profile backfill here means the thread it
     // lands in already carries accurate counts; a failed read is recorded by the
@@ -1956,10 +1991,13 @@ pub(crate) async fn refresh_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let visibility = (value.get("to").is_some() || value.get("cc").is_some())
+        .then(|| addressed(&note.to, &note.cc));
     let content_changed = existing.content != content
         || existing.content_html != content_html
         || existing.spoiler_text != spoiler_text
-        || existing.sensitive != note.sensitive;
+        || existing.sensitive != note.sensitive
+        || visibility.is_some_and(|visibility| existing.visibility != visibility);
     let row = if content_changed {
         statuses::update_remote_content(
             pool,
@@ -1969,6 +2007,7 @@ pub(crate) async fn refresh_note(
             &content_html,
             &spoiler_text,
             note.sensitive,
+            visibility,
         )
         .await?
         .unwrap_or(existing)

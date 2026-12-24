@@ -138,6 +138,7 @@ async fn an_edit_refreshes_a_remote_note_and_stamps_edited_at(pool: PgPool) {
         "<p>after</p>",
         "cw",
         true,
+        Some("private"),
     )
     .await
     .expect("update")
@@ -149,9 +150,41 @@ async fn an_edit_refreshes_a_remote_note_and_stamps_edited_at(pool: PgPool) {
     assert!(updated.sensitive);
     assert!(updated.edited_at.is_some());
     assert_eq!(
-        updated.visibility, "public",
-        "an edit must not re-address it"
+        updated.visibility, "private",
+        "an Update that narrows its addressing must stop the row being public"
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_re_delivery_can_narrow_a_remote_notes_visibility(pool: PgPool) {
+    let eve = seed_remote(&pool, "https://remote.test/users/eve").await;
+    let row = ingest(&pool, &eve, "https://remote.test/notes/1").await;
+    assert_eq!(row.visibility, "public");
+
+    let restricted = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &row.id,
+            account_id: &eve,
+            uri: "https://remote.test/notes/1",
+            content: "before",
+            content_html: "<p>before</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "private",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("re-deliver restricted note");
+    assert_eq!(restricted.visibility, "private");
+    let reloaded = statuses::by_uri(&pool, "https://remote.test/notes/1")
+        .await
+        .expect("read stored note")
+        .expect("row exists");
+    assert_eq!(reloaded.visibility, "private");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -169,12 +202,19 @@ async fn a_local_row_cannot_be_edited_or_deleted_through_the_remote_paths(pool: 
         .await
         .expect("give the local row a URI");
 
-    assert!(
-        statuses::update_remote_content(&pool, uri, &alice, "x", "x", "", false)
-            .await
-            .expect("update")
-            .is_none()
-    );
+    assert!(statuses::update_remote_content(
+        &pool,
+        uri,
+        &alice,
+        "x",
+        "x",
+        "",
+        false,
+        Some("public")
+    )
+    .await
+    .expect("update")
+    .is_none());
     assert!(!statuses::delete_remote(&pool, uri, &alice)
         .await
         .expect("delete"));

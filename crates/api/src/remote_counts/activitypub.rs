@@ -12,6 +12,7 @@ use nodus_server_store::remote_counts::RemoteStatusCounts;
 
 use crate::backfill::{self, Budget};
 use crate::remote::Signer;
+use crate::state::AppState;
 
 /// The counts a note document publishes, plus the collection URLs still worth reading
 /// for the counters it does not inline.
@@ -78,6 +79,7 @@ pub(super) fn inline_counts(value: &Value) -> RemoteStatusCounts {
 
 /// The full counts for a fetched note, reading the collection URLs it links when needed.
 pub(super) async fn counts_with_collections(
+    state: &AppState,
     document: &Value,
     note_uri: &str,
     host: &str,
@@ -87,12 +89,23 @@ pub(super) async fn counts_with_collections(
     let parsed = parse_note(document);
     let favourites_count = match parsed.favourites_count {
         Some(count) => Some(count),
-        None => fetch_collection(parsed.likes_url.as_deref(), note_uri, host, signer, budget).await,
+        None => {
+            fetch_collection(
+                state,
+                parsed.likes_url.as_deref(),
+                note_uri,
+                host,
+                signer,
+                budget,
+            )
+            .await
+        }
     };
     let reblogs_count = match parsed.reblogs_count {
         Some(count) => Some(count),
         None => {
             fetch_collection(
+                state,
                 parsed.reblogs_url.as_deref(),
                 note_uri,
                 host,
@@ -106,6 +119,7 @@ pub(super) async fn counts_with_collections(
         Some(count) => Some(count),
         None => {
             fetch_collection(
+                state,
                 parsed.replies_url.as_deref(),
                 note_uri,
                 host,
@@ -167,11 +181,12 @@ fn first_collection(object: &Value, keys: &[&str]) -> (Option<i64>, Option<Strin
 /// One collection's total, fetched only when it stays on the note's own origin and the
 /// shared budget still has time for it.
 async fn fetch_collection(
+    state: &AppState,
     url: Option<&str>,
     note_uri: &str,
     host: &str,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Option<i64> {
-    backfill::collection_total(url, note_uri, host, signer, budget).await
+    backfill::collection_total(state, url, note_uri, host, signer, budget).await
 }

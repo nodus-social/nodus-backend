@@ -98,6 +98,10 @@ where
         tracing::info!("migrations applied");
         return Ok(());
     }
+    let rate_limits =
+        crate::ratelimit::RateLimitConfig::from_env().map_err(|error| anyhow!("{error}"))?;
+    let remote_budget =
+        crate::remote_budget::RemoteBudgetConfig::from_env().map_err(|error| anyhow!("{error}"))?;
 
     // Queued posts publish and outbound activities leave from the process that also
     // serves requests: one pool, one set of signing keys, and no second deployable to
@@ -113,7 +117,9 @@ where
     .with_require_email_confirmation(config.require_email_confirmation)
     .with_account_delete_grace_days(config.account_delete_grace_days)
     .with_home(home.clone())
-    .with_vapid(config.vapid.clone().map(Arc::new));
+    .with_vapid(config.vapid.clone().map(Arc::new))
+    .with_rate_limits(rate_limits.clone())
+    .with_remote_budget(remote_budget);
     if let Some(home) = home.as_ref() {
         // Removals another replica published are applied here; a single-process deployment
         // hears its own echo and finds nothing left to remove.
@@ -144,7 +150,16 @@ where
     };
     nodus_server_transport::serve_http(
         &config.bind,
-        router(&store, &config, federation, sink, home, mail.as_ref()),
+        router(
+            &store,
+            &config,
+            federation,
+            sink,
+            home,
+            mail.as_ref(),
+            rate_limits,
+            remote_budget,
+        ),
         shutdown,
     )
     .await?;
@@ -191,6 +206,10 @@ fn invalidation_sink() -> Option<Arc<dyn InvalidationSink>> {
 }
 
 /// Everything this service answers, in the order the router sees it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one router wiring value per server concern; grouping would add a config type"
+)]
 fn router(
     store: &Store,
     config: &Config,
@@ -198,6 +217,8 @@ fn router(
     sink: Option<Arc<dyn InvalidationSink>>,
     home: Option<Arc<crate::home::HomeShards>>,
     mail: Option<&Arc<dyn nodus_mail::Transport>>,
+    rate_limits: crate::ratelimit::RateLimitConfig,
+    remote_budget: crate::remote_budget::RemoteBudgetConfig,
 ) -> Router {
     let api = root_router(
         AppState::with_federation_and_sink(
@@ -210,7 +231,9 @@ fn router(
         .with_require_email_confirmation(config.require_email_confirmation)
         .with_account_delete_grace_days(config.account_delete_grace_days)
         .with_home(home)
-        .with_vapid(config.vapid.clone().map(Arc::new)),
+        .with_vapid(config.vapid.clone().map(Arc::new))
+        .with_rate_limits(rate_limits)
+        .with_remote_budget(remote_budget),
     );
     let mut auth_state = nodus_auth::AppState::new(
         PgAuthStore::new(store.pool().clone()),

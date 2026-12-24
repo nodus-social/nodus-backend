@@ -405,6 +405,66 @@ pub async fn is_deleted_or_suspended(pool: &PgPool, id: &str) -> Result<bool, sq
     .await
 }
 
+/// Whether moderation hides a remote account row from public reads.
+///
+/// The row's own `suspended_at`/`deleted_at` are checked by the caller from the row it
+/// already holds; this covers the joins that are not columns on `account`: an active
+/// `remote_moderation` suspend, an instance block of suspend severity, and the viewer's
+/// personal domain block. Silence and a domain pause leave a direct profile readable, so
+/// they are deliberately not here.
+pub async fn remote_account_blocked(
+    pool: &PgPool,
+    account_id: &str,
+    viewer: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account a WHERE a.id = $1 AND ( \
+           EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                   AND m.action = 'suspend' \
+                   AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           OR EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
+                      AND b.severity = 'suspend') \
+           OR ($2::text IS NOT NULL AND EXISTS (SELECT 1 FROM account_domain_block d \
+                   WHERE d.account_id = $2 AND d.host = a.domain)) \
+        ))",
+    )
+    .bind(account_id)
+    .bind(viewer)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether moderation hides an account row from a public listing such as search.
+///
+/// Public listings apply the wider gate: deleted/suspended rows, silence, a paused or
+/// blocked domain, and the viewer's own domain block all keep an account out. Direct
+/// references such as a profile link use [`remote_account_blocked`] instead so a
+/// silenced actor remains reachable there.
+pub async fn public_listing_blocked(
+    pool: &PgPool,
+    account_id: &str,
+    viewer: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account a WHERE a.id = $1 AND ( \
+           a.deleted_at IS NOT NULL OR a.suspended_at IS NOT NULL OR a.silenced_at IS NOT NULL \
+           OR EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
+                      AND b.severity IN ('suspend', 'silence')) \
+           OR EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                      AND (p.expires_at IS NULL OR p.expires_at > now())) \
+           OR EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                      AND m.action IN ('silence', 'suspend') \
+                      AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           OR ($2::text IS NOT NULL AND EXISTS (SELECT 1 FROM account_domain_block d \
+                      WHERE d.account_id = $2 AND d.host = a.domain)) \
+        ))",
+    )
+    .bind(account_id)
+    .bind(viewer)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether the account's email address has been confirmed.
 ///
 /// `None` means the account has no credential row at all — a remote account every time,

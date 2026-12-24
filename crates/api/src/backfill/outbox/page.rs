@@ -9,12 +9,14 @@ use serde_json::Value;
 use crate::backfill::actor::{first_page_url, has_members};
 use crate::backfill::{fetchable_url, get_json, same_origin_url, Budget};
 use crate::remote::Signer;
+use crate::state::AppState;
 
 /// Reads an outbox page, following a collection header's inline or linked `first`.
 ///
 /// A collection that publishes its first page inline returns the same document shape as one
 /// that links it, which is what lets the walk treat both as one page.
 pub(super) async fn read_page(
+    state: &AppState,
     raw: &str,
     actor_uri: &str,
     host: &str,
@@ -22,7 +24,7 @@ pub(super) async fn read_page(
     budget: &Budget,
 ) -> Option<Value> {
     let url = same_origin_url(raw, actor_uri)?;
-    let document = get_json(&url, host, signer, budget).await?;
+    let document = get_json(state, &url, host, signer, budget).await?;
     if has_members(&document) {
         return Some(document);
     }
@@ -40,7 +42,7 @@ pub(super) async fn read_page(
     let Some(page) = same_origin_url(&first, actor_uri) else {
         return Some(document);
     };
-    get_json(&page, host, signer, budget).await
+    get_json(state, &page, host, signer, budget).await
 }
 
 /// The outbox link of the actor document, read when `{actor}/outbox` did not answer.
@@ -48,13 +50,16 @@ pub(super) async fn read_page(
 /// `Err(())` is a peer that did not answer at all; `Ok(None)` is a server that publishes no
 /// outbox, which is an account with nothing to walk rather than a failure.
 pub(super) async fn actor_outbox(
+    state: &AppState,
     actor: &url::Url,
     actor_uri: &str,
     host: &str,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Result<Option<String>, ()> {
-    let document = get_json(actor, host, signer, budget).await.ok_or(())?;
+    let document = get_json(state, actor, host, signer, budget)
+        .await
+        .ok_or(())?;
     let Some(outbox) = document.get("outbox") else {
         return Ok(None);
     };

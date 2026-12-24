@@ -94,10 +94,13 @@ async fn fetch_quoted(
     let url = crate::activitypub::validate_remote_url(uri).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     let left = budget.left()?;
-    let response = tokio::time::timeout(left, remote::get(&url, &host, DOCUMENT_ACCEPT, signer))
-        .await
-        .ok()?
-        .ok()?;
+    let response = tokio::time::timeout(
+        left,
+        remote::get(state, &url, &host, DOCUMENT_ACCEPT, signer),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let note = Note::from_json(&response).ok()?;
     if note.id != uri {
         tracing::debug!(quote = %uri, fetched = %note.id, "quoted note id does not match quote URI");
@@ -108,7 +111,7 @@ async fn fetch_quoted(
     let left = budget.left()?;
     let author = tokio::time::timeout(
         left,
-        crate::activitypub::ensure_remote_actor(state, actor_uri),
+        crate::activitypub::ensure_remote_actor_guarded(state, actor_uri),
     )
     .await
     .ok()?

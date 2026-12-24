@@ -340,7 +340,7 @@ async fn show_user(
     peer: Peer,
     Json(body): Json<UserBody>,
 ) -> ApiResult<Json<User>> {
-    let _auth = authenticate(&state, body.i.as_deref(), peer).await?;
+    let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     if let Some(host) = body.host.as_deref().filter(|host| !host.is_empty()) {
         if host != state.instance().domain {
             return Err(ApiError::not_found(
@@ -361,6 +361,9 @@ async fn show_user(
         (None, None) => return Err(ApiError::unprocessable("userId or username is required")),
     }
     .ok_or_else(|| ApiError::not_found("No such user"))?;
+    if !crate::visibility::account_viewable(&state, &account, Some(&auth.0.account.id)).await? {
+        return Err(ApiError::not_found("No such user"));
+    }
     Ok(Json(user_for(&state, &account).await?))
 }
 
@@ -396,6 +399,9 @@ async fn user_notes(
 ) -> ApiResult<Json<Vec<Note>>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     let account = resolve_account(&state, &body.user_id).await?;
+    if !crate::visibility::account_viewable(&state, &account, Some(&auth.0.account.id)).await? {
+        return Err(ApiError::not_found("No such user"));
+    }
     let mut params = PageParams::new();
     params.limit = body.limit;
     if let Some(until) = body.until_id.as_deref() {

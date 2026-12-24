@@ -137,12 +137,15 @@ async fn fetch_counts(
     let host = url.host_str()?.to_ascii_lowercase();
     let signer = backfill::signer(state).await;
     if let Some(target) = misskey::note_target(uri) {
-        if let Some(counts) = misskey::show_note(&target, signer.as_ref(), budget).await {
+        if let Some(counts) = misskey::show_note(state, &target, signer.as_ref(), budget).await {
             return Some(counts);
         }
     }
-    let document = backfill::get_json(&url, &host, signer.as_ref(), budget).await?;
-    Some(activitypub::counts_with_collections(&document, uri, &host, signer.as_ref(), budget).await)
+    let document = backfill::get_json(state, &url, &host, signer.as_ref(), budget).await?;
+    Some(
+        activitypub::counts_with_collections(state, &document, uri, &host, signer.as_ref(), budget)
+            .await,
+    )
 }
 
 /// Refreshes the due remote authors of `rows`, sharing `budget`.

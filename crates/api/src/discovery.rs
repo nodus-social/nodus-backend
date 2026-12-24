@@ -16,8 +16,15 @@ use nodus_server_core::pagination::PageSize;
 
 use crate::auth::MaybeAuth;
 use crate::dto::{accounts_with_pictures, AccountDto, StatusDto};
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+
+/// How long a parallel search waits for an in-flight remote resolution of the same target.
+///
+/// The leader itself is bounded by the outbound request timeouts; a waiter that does not
+/// get the gate in time simply answers from local rows, which is the same answer a failed
+/// resolution gives.
+const RESOLVE_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
@@ -71,6 +78,12 @@ pub async fn search(
     if let Some(auth) = viewer {
         auth.require_scope("read:search")?;
     }
+    if query.resolve == Some(true) && viewer.is_none() {
+        return Err(ApiError::unauthorized(
+            "This method requires an authenticated user",
+        ));
+    }
+    let viewer_id = viewer.map(|auth| auth.0.account.id.as_str());
     let term = query.q.trim().to_string();
     let size = PageSize::clamp(query.limit, PAGE_MAX);
     let limit = i64::from(size.get());
@@ -89,14 +102,21 @@ pub async fn search(
     let mut result = empty;
 
     if want == "all" || want == "accounts" {
-        let rows =
-            nodus_server_store::discovery::search_accounts(pool, &term, &instance.domain, limit)
-                .await?;
+        let rows = nodus_server_store::discovery::search_accounts(
+            pool,
+            &term,
+            &instance.domain,
+            viewer_id,
+            limit,
+        )
+        .await?;
         let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         let pictures = state.store().batch().profile_pictures(&ids).run().await?;
         result.accounts = accounts_with_pictures(&rows, &pictures, instance);
         if query.resolve == Some(true) {
-            if let Some(row) = resolve_named_account(&state, &term, &result.accounts).await {
+            if let Some(row) =
+                resolve_named_account(&state, &term, &result.accounts, viewer_id).await
+            {
                 let pictures = state
                     .store()
                     .batch()
@@ -119,19 +139,13 @@ pub async fn search(
         }
     }
     if want == "all" || want == "statuses" {
-        let rows = nodus_server_store::discovery::search_statuses(
-            pool,
-            &term,
-            viewer.map(|auth| auth.0.account.id.as_str()),
-            limit,
-        )
-        .await?;
+        let rows =
+            nodus_server_store::discovery::search_statuses(pool, &term, viewer_id, limit).await?;
         // Search returns a page of statuses, so it pays one page hydration rather than
         // one row read per hit. The store query already applied the audience predicate;
         // hydration applies the public-listing moderation gate so silence stays out.
-        let viewer = viewer.map(|auth| auth.0.account.id.as_str());
         let (statuses, _, _) =
-            crate::pages::hydrate_public_statuses(&state, rows, viewer, &[], None).await?;
+            crate::pages::hydrate_public_statuses(&state, rows, viewer_id, &[], None).await?;
         result.statuses = statuses;
     }
     if want == "all" || want == "hashtags" {
@@ -153,6 +167,7 @@ async fn resolve_named_account(
     state: &AppState,
     term: &str,
     found: &[AccountDto],
+    viewer: Option<&str>,
 ) -> Option<nodus_server_store::accounts::AccountRow> {
     let target = crate::remote::parse_target(term)?;
     let known_id = match &target {
@@ -178,6 +193,30 @@ async fn resolve_named_account(
                 .unwrap_or(row),
         );
     }
+    // Parallel anonymous resolutions of the same handle or link collapse into one
+    // outbound lookup: the leader stores the actor and a waiter re-reads the durable row
+    // after taking the gate.
+    let gate_key = match &target {
+        crate::remote::Target::Handle { user, host } => format!("resolve:{user}@{host}"),
+        crate::remote::Target::Link { url, .. } => format!("resolve:{url}"),
+    };
+    let gate = state.remote_budget().single_flight(&gate_key);
+    let Ok(_flight) = tokio::time::timeout(RESOLVE_FLIGHT_WAIT, gate.lock_owned()).await else {
+        return None;
+    };
+    if let Some(row) = stored_target(state, &target).await {
+        return listable_target(state, row, viewer).await;
+    }
+    // A blocked or paused domain is not a resolution source. Checked after the stored
+    // row so a hidden stored row fails the same way as an unknown one without a fetch.
+    let host = match &target {
+        crate::remote::Target::Handle { host, .. } | crate::remote::Target::Link { host, .. } => {
+            host.as_str()
+        }
+    };
+    if target_domain_unlisted(state, host).await {
+        return None;
+    }
     // Instances in authorised-fetch mode refuse unsigned reads, so we sign as one of our
     // own actors when we have a key to sign with.
     let signer = nodus_server_store::accounts::local_signer(state.store().pool())
@@ -187,14 +226,14 @@ async fn resolve_named_account(
         .map(|(username, uri, key)| {
             crate::remote::Signer::new(state.instance(), &username, uri.as_deref(), &key)
         });
-    let actor = match crate::remote::resolve(term, signer.as_ref()).await {
+    let actor = match crate::remote::resolve(state, term, signer.as_ref()).await {
         Ok(actor) => actor,
         Err(error) => {
             tracing::debug!(%term, status = %error.status(), "could not resolve a remote account");
             return None;
         }
     };
-    nodus_server_store::accounts::upsert_remote(
+    let row = nodus_server_store::accounts::upsert_remote(
         state.store().pool(),
         &nodus_server_store::accounts::RemoteAccount {
             uri: &actor.uri,
@@ -216,7 +255,73 @@ async fn resolve_named_account(
         tracing::warn!(%term, %error, "could not store a resolved account");
         error
     })
-    .ok()
+    .ok()?;
+    listable_target(state, row, viewer).await
+}
+
+/// Whether a resolution result may be shown by the search that asked for it.
+///
+/// A freshly resolved or stored row passes the same public-listing gate as the other rows
+/// in `result.accounts`, so a suspended, silenced, blocked or paused account cannot be
+/// brought back through `resolve=true`.
+async fn listable_target(
+    state: &AppState,
+    row: nodus_server_store::accounts::AccountRow,
+    viewer: Option<&str>,
+) -> Option<nodus_server_store::accounts::AccountRow> {
+    match crate::visibility::account_listable(state, &row, viewer).await {
+        Ok(true) => Some(row),
+        Ok(false) => None,
+        Err(error) => {
+            tracing::warn!(
+                account = %row.id,
+                message = %error.message(),
+                "could not check resolved account visibility"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a target host is blocked or paused and therefore not resolved.
+async fn target_domain_unlisted(state: &AppState, host: &str) -> bool {
+    let pool = state.store().pool();
+    match nodus_server_store::moderation::blocked_domain(pool, host).await {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%host, %error, "could not check a domain block during resolution");
+            return true;
+        }
+    }
+    match nodus_server_store::pauses::in_force(pool, host).await {
+        Ok(paused) => paused,
+        Err(error) => {
+            tracing::warn!(%host, %error, "could not check a domain pause during resolution");
+            true
+        }
+    }
+}
+
+/// The account a resolution target already names in durable state, when a parallel
+/// waiter's leader stored it.
+async fn stored_target(
+    state: &AppState,
+    target: &crate::remote::Target,
+) -> Option<nodus_server_store::accounts::AccountRow> {
+    let pool = state.store().pool();
+    match target {
+        crate::remote::Target::Handle { user, host } => {
+            nodus_server_store::accounts::by_handle(pool, user, Some(host))
+                .await
+                .ok()
+                .flatten()
+        }
+        crate::remote::Target::Link { url, .. } => nodus_server_store::accounts::by_uri(pool, url)
+            .await
+            .ok()
+            .flatten(),
+    }
 }
 
 /// `GET /api/v1/search` — the same answer under the older path.

@@ -76,6 +76,36 @@ pub(crate) async fn refresh_metadata_within(
     if account.domain.is_none() || !profile_due(&account) {
         return Ok(account);
     }
+    // Parallel anonymous profile views for one account collapse into one refresh: the
+    // first caller owns the gate, later callers wait for it and then re-read the durable
+    // row, which the leader's save_remote_backfill has already refreshed.
+    let gate = state
+        .remote_budget()
+        .single_flight(&format!("account:{}", account.id));
+    let Some(left) = budget.left() else {
+        return Ok(account);
+    };
+    let _flight = match tokio::time::timeout(left, gate.lock_owned()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            tracing::debug!(
+                account = %account.id,
+                "profile refresh already in flight; serving stored row"
+            );
+            return Ok(account);
+        }
+    };
+    let account = match state.store().account(&account.id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => return Ok(account),
+        Err(error) => {
+            tracing::warn!(account = %account.id, %error, "could not re-read account for refresh");
+            account
+        }
+    };
+    if account.domain.is_none() || !profile_due(&account) {
+        return Ok(account);
+    }
     let signer = signer(state).await;
     let failure = match actor::fetch_and_store(state, &account, signer.as_ref(), budget).await {
         Ok(Some(row)) => return Ok(row),
@@ -306,8 +336,15 @@ pub(crate) async fn misskey_roles(
     let origin = actor.origin().ascii_serialization();
     let signer = signer(state).await;
     let budget = Budget::start(REQUEST_BUDGET);
-    let shown =
-        misskey::show_user(&origin, &host, &account.username, signer.as_ref(), &budget).await?;
+    let shown = misskey::show_user(
+        state,
+        &origin,
+        &host,
+        &account.username,
+        signer.as_ref(),
+        &budget,
+    )
+    .await?;
     shown.roles.as_deref().map(crate::roles::stored)
 }
 
@@ -385,12 +422,17 @@ fn link_allowed(raw: &str) -> bool {
 /// `None` for every failure — an expired budget, a refused host, a peer that answered
 /// `403` — because a profile backfill treats all of them as "this peer did not tell us".
 pub(crate) async fn get_json(
+    state: &AppState,
     url: &url::Url,
     host: &str,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Option<serde_json::Value> {
-    within(budget, remote::get(url, host, DOCUMENT_ACCEPT, signer)).await
+    within(
+        budget,
+        remote::get(state, url, host, DOCUMENT_ACCEPT, signer),
+    )
+    .await
 }
 
 /// Runs one fetch inside what is left of the budget.

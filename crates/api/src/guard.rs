@@ -26,7 +26,7 @@ use nodus_server_store::moderation::{self, NewReport};
 use nodus_server_store::scanners;
 use nodus_server_store::statuses;
 
-use crate::remote::fetch_media_bytes;
+use crate::remote::{fetch_media_bytes, fetch_media_bytes_guarded};
 
 /// How far a dHash may drift and still be the same picture, in flipped bits out of 64.
 ///
@@ -174,7 +174,7 @@ pub async fn screen_status(
     status_id: &str,
     account_id: &str,
 ) -> Result<usize, sqlx::Error> {
-    Ok(screen(pool, status_id, account_id).await?.0)
+    Ok(screen(None, pool, status_id, account_id).await?.0)
 }
 
 /// The same check, with the one thing a pool alone cannot do: when a post is hidden, its
@@ -186,7 +186,7 @@ pub async fn screen_status_with(
     account_id: &str,
 ) -> Result<usize, sqlx::Error> {
     let pool = state.store().pool();
-    let (matched, hidden) = screen(pool, status_id, account_id).await?;
+    let (matched, hidden) = screen(Some(state), pool, status_id, account_id).await?;
     if hidden {
         crate::home::hide(state, account_id, status_id).await;
     }
@@ -195,6 +195,7 @@ pub async fn screen_status_with(
 
 /// The check itself: `(attachments matched, post newly hidden)`.
 async fn screen(
+    state: Option<&AppState>,
     pool: &PgPool,
     status_id: &str,
     account_id: &str,
@@ -221,7 +222,7 @@ async fn screen(
         let mut matched = 0;
         let mut hidden = false;
         for row in pending {
-            let hashes = match hash_row(pool, &row).await {
+            let hashes = match hash_row(state, pool, &row).await {
                 Ok(Some(hashes)) => hashes,
                 Ok(None) => continue,
                 Err(error) => {
@@ -248,7 +249,11 @@ async fn screen(
 }
 
 /// The hashes of one attachment, fetched and computed only if this row has none yet.
-async fn hash_row(pool: &PgPool, row: &MediaRow) -> Result<Option<Hashes>, sqlx::Error> {
+async fn hash_row(
+    state: Option<&AppState>,
+    pool: &PgPool,
+    row: &MediaRow,
+) -> Result<Option<Hashes>, sqlx::Error> {
     if let Some(content_hash) = row.content_hash.clone() {
         return Ok(Some(Hashes {
             content_hash,
@@ -258,7 +263,11 @@ async fn hash_row(pool: &PgPool, row: &MediaRow) -> Result<Option<Hashes>, sqlx:
     let Some(url) = row.remote_url.as_deref() else {
         return Ok(None);
     };
-    let Some(bytes) = fetch_media_bytes(url).await else {
+    let fetched = match state {
+        Some(state) => fetch_media_bytes_guarded(state, url).await,
+        None => fetch_media_bytes(url).await,
+    };
+    let Some(bytes) = fetched else {
         // A media host that does not answer is not a reason to refuse the post: the check
         // is best-effort, and the row keeps no hash so a later fetch can still catch it.
         return Ok(None);

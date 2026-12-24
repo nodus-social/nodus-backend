@@ -8,6 +8,7 @@ mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -18,10 +19,14 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::remote_counts::{self, RemoteStatusCounts};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
-use support::{create_account, create_status, create_token, json_of, run_db_test, send, send_anon};
+use support::{
+    create_account, create_status, create_token, json_of, run_db_test, run_db_test_with_budget,
+    send, send_anon,
+};
 
 /// The peer name the tests allow: the same `/etc/hosts` loopback alias the profile
 /// backfill tests use.
@@ -335,6 +340,57 @@ async fn a_thread_refreshes_status_counts_and_reply_author_profiles() {
         );
         assert_eq!(descendant["account"]["following_count"], 34);
         assert_eq!(descendant["account"]["statuses_count"], 56);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_status_read_serves_stored_data_when_the_outbound_budget_is_full() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    let budget = RemoteBudgetConfig {
+        concurrency: 1,
+        acquire_timeout: Duration::from_millis(20),
+        ..RemoteBudgetConfig::default()
+    };
+    run_db_test_with_budget(budget, move |store, state, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/9abc"), None).await;
+        remote_counts::save(
+            pool,
+            &status,
+            &RemoteStatusCounts {
+                favourites_count: Some(7),
+                reblogs_count: Some(3),
+                replies_count: Some(2),
+                reactions: None,
+            },
+        )
+        .await
+        .expect("seed stored counts");
+        let held = state
+            .remote_budget()
+            .acquire(PEER)
+            .await
+            .expect("hold the only outbound slot");
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let dto = json_of(&body);
+        assert_eq!(dto["content"], "<p>post</p>");
+        assert_eq!(
+            dto["favourites_count"], 7,
+            "stored counts are served: {dto}"
+        );
+        assert_eq!(dto["reblogs_count"], 3);
+        assert_eq!(dto["replies_count"], 2);
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            0,
+            "no outbound request is made while the budget is full"
+        );
+        drop(held);
     })
     .await;
 }

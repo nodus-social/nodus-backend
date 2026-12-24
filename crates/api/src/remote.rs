@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::activitypub::{is_disallowed_ipv4, is_disallowed_ipv6, validate_remote_url};
 use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
 
 const USER_AGENT: &str = concat!("nodus/", env!("CARGO_PKG_VERSION"));
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -382,8 +383,21 @@ const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// the target of a redirect was never checked. Every failure is `None`, because a media
 /// host that is down is not a reason to refuse a post; it only means we cannot look.
 pub(crate) async fn fetch_media_bytes(url: &str) -> Option<Vec<u8>> {
+    fetch_media_bytes_inner(None, url).await
+}
+
+/// The same media read, charged to the request-triggered outbound budget.
+pub(crate) async fn fetch_media_bytes_guarded(state: &AppState, url: &str) -> Option<Vec<u8>> {
+    fetch_media_bytes_inner(Some(state), url).await
+}
+
+async fn fetch_media_bytes_inner(state: Option<&AppState>, url: &str) -> Option<Vec<u8>> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
+    let _permit = match state {
+        Some(state) => Some(state.remote_budget().acquire(&host).await?),
+        None => None,
+    };
     let client = match client_for(&parsed).await {
         Ok(client) => client,
         Err(error) => {
@@ -437,7 +451,12 @@ pub(crate) async fn fetch_media_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 /// Finds the actor document for `@user@host` through WebFinger.
-async fn webfinger(user: &str, host: &str, signer: Option<&Signer>) -> ApiResult<String> {
+async fn webfinger(
+    state: &AppState,
+    user: &str,
+    host: &str,
+    signer: Option<&Signer>,
+) -> ApiResult<String> {
     let resource = url::form_urlencoded::byte_serialize(format!("acct:{user}@{host}").as_bytes())
         .collect::<String>();
     // A bare handle carries no port, so a named plain-http peer is asked on port 80. A
@@ -451,7 +470,14 @@ async fn webfinger(user: &str, host: &str, signer: Option<&Signer>) -> ApiResult
         "{scheme}://{host}/.well-known/webfinger?resource={resource}"
     ))
     .map_err(|_| ApiError::unprocessable("That account's host is not usable."))?;
-    let body = get(&url, host, "application/jrd+json, application/json", signer).await?;
+    let body = get(
+        state,
+        &url,
+        host,
+        "application/jrd+json, application/json",
+        signer,
+    )
+    .await?;
     let href = body
         .get("links")
         .and_then(Value::as_array)
@@ -477,7 +503,12 @@ async fn webfinger(user: &str, host: &str, signer: Option<&Signer>) -> ApiResult
 
 /// Fetches an actor document. `expected` is the host the reader named: a document that
 /// claims to live somewhere else is not the account they asked about.
-async fn actor_document(url: &str, expected: &str, signer: Option<&Signer>) -> ApiResult<Value> {
+async fn actor_document(
+    state: &AppState,
+    url: &str,
+    expected: &str,
+    signer: Option<&Signer>,
+) -> ApiResult<Value> {
     let parsed = url::Url::parse(url)
         .map_err(|_| ApiError::unprocessable("That is not a link to an account."))?;
     if !scheme_allowed(parsed.scheme(), expected) || parsed.host_str() != Some(expected) {
@@ -486,6 +517,7 @@ async fn actor_document(url: &str, expected: &str, signer: Option<&Signer>) -> A
         ));
     }
     get(
+        state,
         &parsed,
         expected,
         "application/activity+json, application/ld+json",
@@ -500,11 +532,15 @@ async fn actor_document(url: &str, expected: &str, signer: Option<&Signer>) -> A
 /// failure is logged against. Also read by the remote-profile backfill, which fetches an
 /// actor's collections and outbox through the same guard rather than a second client.
 pub(crate) async fn get(
+    state: &AppState,
     url: &url::Url,
     host: &str,
     accept: &str,
     signer: Option<&Signer>,
 ) -> ApiResult<Value> {
+    let Some(_permit) = state.remote_budget().acquire(host).await else {
+        return Err(unavailable());
+    };
     let client = client_for(url).await?;
     let mut request = client
         .get(url.as_str())
@@ -541,14 +577,20 @@ pub(crate) async fn get(
 }
 
 /// Resolves a handle or profile link into an account we can store.
-pub async fn resolve(term: &str, signer: Option<&Signer>) -> ApiResult<RemoteActor> {
+pub async fn resolve(
+    state: &AppState,
+    term: &str,
+    signer: Option<&Signer>,
+) -> ApiResult<RemoteActor> {
     let target = parse_target(term)
         .ok_or_else(|| ApiError::unprocessable("That is not a handle or a link to an account."))?;
     let (document_url, user, host) = match target {
-        Target::Handle { user, host } => (webfinger(&user, &host, signer).await?, user, host),
+        Target::Handle { user, host } => {
+            (webfinger(state, &user, &host, signer).await?, user, host)
+        }
         Target::Link { url, host } => (url, String::new(), host),
     };
-    let document = actor_document(&document_url, &host, signer).await?;
+    let document = actor_document(state, &document_url, &host, signer).await?;
     actor_from_document(&document, &user, &host)
 }
 

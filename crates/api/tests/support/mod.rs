@@ -21,6 +21,7 @@ use tower::ServiceExt;
 use std::sync::Arc;
 
 use nodus_server_api::home::{HomeCache, HomeShards};
+use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_api::{root_router, AppState, InstanceConfig};
 use nodus_server_core::Id;
 use nodus_server_runtime::Vapid;
@@ -95,6 +96,27 @@ where
     let app = api.merge(auth);
 
     let outcome = tokio::spawn(async move { body(store, app).await }).await;
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await;
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+/// Like [`run_db_test`], but with an explicit outbound fetch budget and the state handed
+/// to the test so it can hold a slot or inspect what the guard did.
+pub async fn run_db_test_with_budget<F, Fut>(budget: RemoteBudgetConfig, body: F)
+where
+    F: FnOnce(Store, AppState, Router) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some((admin, schema, store)) = isolated_store().await else {
+        return;
+    };
+    let state = AppState::new(store.clone(), instance_config()).with_remote_budget(budget);
+    let app = root_router(state.clone());
+    let outcome = tokio::spawn(async move { body(store, state, app).await }).await;
     let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())
         .await;

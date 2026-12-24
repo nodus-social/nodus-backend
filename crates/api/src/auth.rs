@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
-use axum::http::request::Parts;
+use axum::http::{request::Parts, HeaderMap};
 use sha2::{Digest, Sha256};
 
 use nodus_server_store::accounts::{verify_token, verify_token_any_state, Authenticated};
@@ -69,11 +69,20 @@ impl FromRequestParts<AppState> for Auth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = bearer(parts)?;
-        let digest = hex_lower(&Sha256::digest(token.as_bytes()));
-        let account = verify_token(state.store().pool(), &digest).await?;
-        let Some(account) = account else {
-            return Err(ApiError::unauthorized("The access token is invalid"));
+        let account = if let Some(account) = parts.extensions.get::<Authenticated>() {
+            // The rate-limit middleware resolved this token for the bucket key and planted
+            // the already-verified identity for this request. Reusing it keeps an
+            // authenticated read at one token lookup, not two; a cached bucket-key hint
+            // never reaches this path because the middleware only plants a fresh result.
+            account.clone()
+        } else {
+            let token = bearer(parts)?;
+            let digest = hex_lower(&Sha256::digest(token.as_bytes()));
+            let account = verify_token(state.store().pool(), &digest).await?;
+            let Some(account) = account else {
+                return Err(ApiError::unauthorized("The access token is invalid"));
+            };
+            account
         };
         // A `no_access` block follows the address, not the token: the address is what the
         // block was written for, and a token issued before the block must stop working the
@@ -278,19 +287,19 @@ impl FromRequestParts<AppState> for RecoveryAuth {
     }
 }
 
-/// The bearer value from the `Authorization` header, or the one `401` these routes share.
-fn bearer(parts: &Parts) -> Result<&str, ApiError> {
-    let raw = parts
-        .headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
+/// The bearer value from the `Authorization` header, or `None` when it is absent or
+/// malformed. The rate-limit middleware and the [`Auth`] extractor share this parser so
+/// they cannot disagree about which token a request carries.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let token = raw
         .strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-        .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
-    if token.is_empty() {
-        return Err(ApiError::unauthorized("The access token is invalid"));
-    }
-    Ok(token)
+        .or_else(|| raw.strip_prefix("bearer "))?;
+    (!token.is_empty()).then_some(token)
+}
+
+/// The bearer value from the `Authorization` header, or the one `401` these routes share.
+fn bearer(parts: &Parts) -> Result<&str, ApiError> {
+    bearer_token(&parts.headers)
+        .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))
 }

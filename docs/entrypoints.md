@@ -18,7 +18,7 @@ every `ExecStart=` still names `nodus-api` and friends.
 
 | Role | Calls | Listens on | Reads |
 | --- | --- | --- | --- |
-| `api` | `nodus_server_api::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | the API's environment: `NODUS_BIND`, `NODUS_TRUSTED_PROXIES`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_AUTH_SECURE_COOKIES`, `NODUS_REGISTRATIONS_OPEN`, `NODUS_AUTHORIZED_FETCH`, `NODUS_SMTP_HOST`, `NODUS_SMTP_PORT`, `NODUS_SMTP_USERNAME`, `NODUS_SMTP_PASSWORD`, `NODUS_SMTP_FROM`, `NODUS_SMTP_TLS`, `NODUS_REQUIRE_EMAIL_CONFIRMATION`, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`, bootstrap and instance settings |
+| `api` | `nodus_server_api::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | the API's environment: `NODUS_BIND`, `NODUS_TRUSTED_PROXIES`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_AUTH_SECURE_COOKIES`, `NODUS_REGISTRATIONS_OPEN`, `NODUS_AUTHORIZED_FETCH`, `NODUS_SMTP_HOST`, `NODUS_SMTP_PORT`, `NODUS_SMTP_USERNAME`, `NODUS_SMTP_PASSWORD`, `NODUS_SMTP_FROM`, `NODUS_SMTP_TLS`, `NODUS_REQUIRE_EMAIL_CONFIRMATION`, `NODUS_RATE_LIMIT_PUBLIC_RPM`, `NODUS_RATE_LIMIT_PUBLIC_BURST`, `NODUS_RATE_LIMIT_RESOLVE_RPM`, `NODUS_RATE_LIMIT_RESOLVE_BURST`, `NODUS_RATE_LIMIT_INTERNAL_RPM`, `NODUS_RATE_LIMIT_INTERNAL_BURST`, `NODUS_INTERNAL_SOURCES`, `NODUS_OUTBOUND_CONCURRENCY`, `NODUS_OUTBOUND_PER_HOST_RPM`, `NODUS_OUTBOUND_PER_HOST_BURST`, `NODUS_OUTBOUND_GLOBAL_RPM`, `NODUS_OUTBOUND_GLOBAL_BURST`, `NODUS_OUTBOUND_ACQUIRE_TIMEOUT_MS`, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`, bootstrap and instance settings |
 | `media-worker` | `nodus_server_media::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_MEDIA_DIR`, `NODUS_MEDIA_VARIANTS_DIR`, `NODUS_MEDIA_NODE`, `NODUS_MEDIA_ENDPOINT`, `NODUS_MEDIA_CLUSTER_TOKEN`, `NODUS_MEDIA_REPAIR`, `NODUS_MEDIA_REPAIR_SECS`, `NODUS_MEDIA_VIDEO_CODEC` (`vp8` default / `vp9`), `NODUS_TELEMETRY_SOCKET` |
 | `feed` | `nodus_server_feed::run()` | `NODUS_BIND`, default `0.0.0.0:3000` | `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `TOKEN_ENC_KEY`, the recommendation store and cache, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` |
 | `scan` | `nodus_server_scan::run()` | nothing, unless telemetry is configured: then `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` | `NODUS_DATABASE_URL`, the scanner endpoints, the sweep interval, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` |
@@ -52,7 +52,9 @@ ingress that fronts the service — the API units set `10.0.1.2/32`, CT 100's Ca
 inside the list can choose the address the service records and checks against `ip_block`,
 so never include a client network or an untrusted subnet; a Unix-socket listener already
 trusts its local ingress and needs no entry here. A malformed value stops the service at
-startup naming the value. The transport reads the variable once per HTTP listener.
+startup naming the value. The transport reads the variable once per HTTP listener. The
+observed caller it resolves is also the anonymous key for the API's inbound rate limiter;
+see `docs/09-deployment.md` for the internal SSR source list and multi-replica limits.
 
 `nodus` with no arguments, `nodus --help` and `nodus -h` print the seven roles
 and exit 0. Any other first argument exits 2 and names the accepted set.

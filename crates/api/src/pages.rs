@@ -155,6 +155,9 @@ pub async fn profile(
             if account.deleted_at.is_some() {
                 return Err(ApiError::not_found("Record not found"));
             }
+            if !crate::visibility::account_viewable(&state, &account, viewer).await? {
+                return Err(ApiError::not_found("Record not found"));
+            }
             // The remote account is filled in before its rows are read, so the page and the
             // counters beside it are the same account at the same moment.
             let account = crate::backfill::prepare_profile(&state, account, params).await?;
@@ -174,11 +177,19 @@ pub async fn profile(
             // the rows a walk stores land in the page. An unknown handle is not an error
             // here: the read below reports it, with the one message this endpoint has always
             // used for it.
+            let mut checked = false;
             if domain.is_some() {
                 if let Some(account) =
                     nodus_server_store::accounts::by_handle(state.store().pool(), username, domain)
                         .await?
                 {
+                    if !crate::visibility::account_viewable(&state, &account, viewer).await? {
+                        return Err(ApiError::not_found(format!(
+                            "the handle @{} is not known here",
+                            segment.trim_start_matches('@')
+                        )));
+                    }
+                    checked = true;
                     let _ = crate::backfill::prepare_profile(&state, account, params).await?;
                 }
             }
@@ -197,6 +208,12 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 ))
             })?;
+            if !checked && !crate::visibility::account_viewable(&state, &account, viewer).await? {
+                return Err(ApiError::not_found(format!(
+                    "the handle @{} is not known here",
+                    segment.trim_start_matches('@')
+                )));
+            }
             finish_profile_page(&state, account, page, params, filters, viewer).await?
         }
     };

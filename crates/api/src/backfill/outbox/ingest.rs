@@ -291,7 +291,7 @@ async fn fetch_boosted(
         return Ok(None);
     };
     fetches.boosts += 1;
-    let Some(document) = get_json(&url, &host, signer, budget).await else {
+    let Some(document) = get_json(state, &url, &host, signer, budget).await else {
         return Ok(None);
     };
     store_boosted_note(state, target, &document, signer, budget, fetches).await
@@ -312,7 +312,7 @@ async fn store_boosted_note(
     };
     let Some(author) = within(
         budget,
-        crate::activitypub::ensure_remote_actor(state, author_uri),
+        crate::activitypub::ensure_remote_actor_guarded(state, author_uri),
     )
     .await
     else {
@@ -364,7 +364,7 @@ async fn ensure_replies(
             break;
         }
         fetches.replies += 1;
-        let Some(document) = get_json(&url, &host, signer, budget).await else {
+        let Some(document) = get_json(state, &url, &host, signer, budget).await else {
             break;
         };
         let Some(author_uri) = attributed_to(&document) else {
@@ -372,7 +372,7 @@ async fn ensure_replies(
         };
         let Some(author) = within(
             budget,
-            crate::activitypub::ensure_remote_actor(state, author_uri),
+            crate::activitypub::ensure_remote_actor_guarded(state, author_uri),
         )
         .await
         else {

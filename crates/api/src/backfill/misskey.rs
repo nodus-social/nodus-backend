@@ -14,6 +14,7 @@ use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
 use crate::remote::{self, Signer};
 use crate::roles::AccountRole;
+use crate::state::AppState;
 
 /// The path Misskey answers a user lookup on.
 const SHOW_USER_PATH: &str = "/api/users/show";
@@ -74,6 +75,7 @@ fn names_misskey(text: &str) -> bool {
 /// own actor when this instance has a key. Every failure is `None`: a profile that cannot
 /// use the API is still a profile, and the caller keeps what the actor document said.
 pub(super) async fn show_user(
+    state: &AppState,
     origin: &str,
     host: &str,
     username: &str,
@@ -81,6 +83,7 @@ pub(super) async fn show_user(
     budget: &Budget,
 ) -> Option<ShownUser> {
     let url = url::Url::parse(&format!("{origin}{SHOW_USER_PATH}")).ok()?;
+    let _permit = state.remote_budget().acquire(host).await?;
     let client = remote::client_for(&url).await.ok()?;
     let body = serde_json::json!({ "username": username, "host": Value::Null }).to_string();
     let mut request = client

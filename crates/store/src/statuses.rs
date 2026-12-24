@@ -271,7 +271,8 @@ pub async fn upsert_remote(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, $11) \
          ON CONFLICT (uri) DO UPDATE SET content = EXCLUDED.content, \
              content_html = EXCLUDED.content_html, spoiler_text = EXCLUDED.spoiler_text, \
-             sensitive = EXCLUDED.sensitive, edited_at = now() \
+             sensitive = EXCLUDED.sensitive, visibility = EXCLUDED.visibility, \
+             edited_at = now() \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     let row = sqlx::query_as::<_, StatusRow>(&sql)
@@ -377,6 +378,10 @@ pub async fn link_remote_reply(
 }
 
 /// Refreshes a remote note from an edit by its author.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one statement replaces the editable content fields of a stored remote note"
+)]
 pub async fn update_remote_content(
     pool: &PgPool,
     uri: &str,
@@ -385,6 +390,7 @@ pub async fn update_remote_content(
     content_html: &str,
     spoiler_text: &str,
     sensitive: bool,
+    visibility: Option<&str>,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The row's own text decides whether this is a revision: an Update that says what we
@@ -399,7 +405,7 @@ pub async fn update_remote_content(
     .await?;
     let sql = format!(
         "UPDATE status SET content = $3, content_html = $4, spoiler_text = $5, \
-             sensitive = $6, edited_at = now() \
+             sensitive = $6, visibility = COALESCE($7, visibility), edited_at = now() \
           WHERE uri = $1 AND account_id = $2 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -410,6 +416,7 @@ pub async fn update_remote_content(
         .bind(content_html)
         .bind(spoiler_text)
         .bind(sensitive)
+        .bind(visibility)
         .fetch_optional(&mut *tx)
         .await?;
     if let (Some((old_content, old_spoiler, old_sensitive, old_html)), Some(row)) = (previous, &row)

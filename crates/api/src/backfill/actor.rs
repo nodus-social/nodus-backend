@@ -64,18 +64,18 @@ pub(super) async fn fetch_and_store(
     let Some(host) = actor_host(&actor, account.domain.as_deref()) else {
         return Ok(None);
     };
-    let Some(document) = super::get_json(&actor, &host, signer, budget).await else {
+    let Some(document) = super::get_json(state, &actor, &host, signer, budget).await else {
         return Ok(None);
     };
     let facts = actor_facts(&document, &host);
     let shown = if facts.misskey {
         let origin = actor.origin().ascii_serialization();
-        misskey::show_user(&origin, &host, &account.username, signer, budget).await
+        misskey::show_user(state, &origin, &host, &account.username, signer, budget).await
     } else {
         None
     };
     let (followers, following, statuses) =
-        counts(&facts, shown.as_ref(), uri, &host, signer, budget).await;
+        counts(state, &facts, shown.as_ref(), uri, &host, signer, budget).await;
     let field_rows = shown
         .as_ref()
         .filter(|shown| !shown.fields.is_empty())
@@ -143,6 +143,7 @@ fn actor_host(url: &url::Url, domain: Option<&str>) -> Option<String> {
 /// A number the peer did not publish stays `None`, which keeps whatever the profile had
 /// instead of claiming `0`.
 async fn counts(
+    state: &AppState,
     facts: &ActorFacts,
     shown: Option<&misskey::ShownUser>,
     actor_uri: &str,
@@ -154,15 +155,37 @@ async fn counts(
     let mut following = shown.and_then(|shown| shown.following_count);
     let mut statuses = shown.and_then(|shown| shown.statuses_count);
     if followers.is_none() {
-        followers =
-            collection_total(facts.followers.as_deref(), actor_uri, host, signer, budget).await;
+        followers = collection_total(
+            state,
+            facts.followers.as_deref(),
+            actor_uri,
+            host,
+            signer,
+            budget,
+        )
+        .await;
     }
     if following.is_none() {
-        following =
-            collection_total(facts.following.as_deref(), actor_uri, host, signer, budget).await;
+        following = collection_total(
+            state,
+            facts.following.as_deref(),
+            actor_uri,
+            host,
+            signer,
+            budget,
+        )
+        .await;
     }
     if statuses.is_none() {
-        statuses = collection_total(facts.outbox.as_deref(), actor_uri, host, signer, budget).await;
+        statuses = collection_total(
+            state,
+            facts.outbox.as_deref(),
+            actor_uri,
+            host,
+            signer,
+            budget,
+        )
+        .await;
     }
     (followers, following, statuses)
 }
@@ -346,6 +369,7 @@ pub(super) fn first_page_url(document: &Value) -> Option<String> {
 /// A collection that answers `403` or `404` is `None`, not `0`: a peer that keeps its
 /// follower list private still has a profile, and the count stays unknown.
 pub(crate) async fn collection_total(
+    state: &AppState,
     url: Option<&str>,
     actor_uri: &str,
     host: &str,
@@ -353,7 +377,7 @@ pub(crate) async fn collection_total(
     budget: &Budget,
 ) -> Option<i64> {
     let url = super::same_origin_url(url?, actor_uri)?;
-    let document = super::get_json(&url, host, signer, budget).await?;
+    let document = super::get_json(state, &url, host, signer, budget).await?;
     if let Some(total) = total_items(&document) {
         return Some(total);
     }
@@ -361,6 +385,6 @@ pub(crate) async fn collection_total(
     // page costs one more read.
     let first = first_page_url(&document)?;
     let page = super::same_origin_url(&first, actor_uri)?;
-    let page = super::get_json(&page, host, signer, budget).await?;
+    let page = super::get_json(state, &page, host, signer, budget).await?;
     total_items(&page)
 }

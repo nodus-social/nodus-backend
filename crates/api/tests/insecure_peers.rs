@@ -20,6 +20,8 @@ use tokio::net::TcpListener;
 use tracing_subscriber::layer::SubscriberExt;
 
 use nodus_server_api::remote::{parse_target, resolve, Target};
+use nodus_server_api::{AppState, InstanceConfig};
+use nodus_server_store::Store;
 
 /// The peer name the escaping tests allow.
 ///
@@ -127,6 +129,23 @@ async fn actor(State(peer): State<Peer>, headers: HeaderMap) -> impl IntoRespons
     }))
 }
 
+/// A lazy state: these tests drive `remote::resolve` against a local listener and never
+/// touch the database, so the outbound budget on `AppState` needs no pool to be real.
+fn test_state() -> AppState {
+    let store = Store::connect_lazy("postgres://nodus:nodus@127.0.0.1:1/nodus", 1);
+    let instance = InstanceConfig {
+        domain: "social.test".to_owned(),
+        base_url: "https://social.test".to_owned(),
+        title: "Nodus test".to_owned(),
+        description: "A test instance".to_owned(),
+        contact_email: None,
+        api_version: "4.3.0".to_owned(),
+        version: "0.1.0".to_owned(),
+        registrations_open: false,
+    };
+    AppState::new(store, instance)
+}
+
 async fn start_peer() -> (String, u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind((PEER, 0))
         .await
@@ -152,7 +171,8 @@ async fn a_named_http_peer_is_dialled_at_its_own_scheme_and_port() {
     let warnings = Arc::clone(capture_warnings());
     let (url, port, hosts) = start_peer().await;
 
-    let actor = resolve(&url, None)
+    let state = test_state();
+    let actor = resolve(&state, &url, None)
         .await
         .expect("the peer answers in clear");
     assert_eq!(actor.username, "alice");
@@ -170,7 +190,9 @@ async fn a_named_http_peer_is_dialled_at_its_own_scheme_and_port() {
         seen[0]
     );
 
-    resolve(&url, None).await.expect("the peer answers twice");
+    resolve(&state, &url, None)
+        .await
+        .expect("the peer answers twice");
     assert_eq!(
         warning_count(&warnings, "plain http"),
         1,
@@ -182,9 +204,10 @@ async fn a_named_http_peer_is_dialled_at_its_own_scheme_and_port() {
 #[tokio::test]
 async fn an_unlisted_host_over_http_is_still_refused() {
     allow_peer();
+    let state = test_state();
     assert!(parse_target("http://unlisted.test/users/alice").is_none());
     assert!(
-        resolve("http://unlisted.test/users/alice", None)
+        resolve(&state, "http://unlisted.test/users/alice", None)
             .await
             .is_err(),
         "an unlisted host must not reach the network"

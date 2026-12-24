@@ -16,6 +16,7 @@ pub async fn search_accounts(
     pool: &PgPool,
     term: &str,
     local_domain: &str,
+    viewer: Option<&str>,
     limit: i64,
 ) -> Result<Vec<AccountRow>, sqlx::Error> {
     // `@user@host`, `user@host` and plain `user` all mean the same thing to someone
@@ -37,7 +38,16 @@ pub async fn search_accounts(
     // against a remote username, so the comparison is on `username::text`.
     let sql = format!(
         "SELECT {} FROM account a \
-          WHERE a.suspended_at IS NULL AND a.silenced_at IS NULL \
+          WHERE a.suspended_at IS NULL AND a.silenced_at IS NULL AND a.deleted_at IS NULL \
+            AND NOT EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
+                            AND b.severity IN ('suspend', 'silence')) \
+            AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                            AND (p.expires_at IS NULL OR p.expires_at > now())) \
+            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                            AND m.action IN ('silence', 'suspend') \
+                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
+            AND ($7::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_block d \
+                            WHERE d.account_id = $7 AND d.host = a.domain)) \
             AND (a.username::text ILIKE $1 OR a.display_name ILIKE $1) \
             AND ($2::text IS NULL OR LOWER(COALESCE(a.domain::text, $3)) = $2) \
           ORDER BY (LOWER(a.username::text) = LOWER($5)) DESC, \
@@ -52,6 +62,7 @@ pub async fn search_accounts(
         .bind(limit)
         .bind(name.to_ascii_lowercase())
         .bind(format!("{name}%"))
+        .bind(viewer)
         .fetch_all(pool)
         .await
 }

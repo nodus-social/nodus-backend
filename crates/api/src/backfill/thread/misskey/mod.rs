@@ -268,6 +268,7 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
     if !crawl.begin_request() {
         return None;
     }
+    let _permit = crawl.state.remote_budget().acquire(&host).await?;
     let client = tokio::time::timeout(crawl.budget.left()?, crate::remote::client_for(&url))
         .await
         .ok()?

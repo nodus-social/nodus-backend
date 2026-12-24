@@ -782,6 +782,12 @@ pub async fn account_statuses(
         .account(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    if account.deleted_at.is_some()
+        || !crate::visibility::account_viewable(&state, &account, viewer).await?
+    {
+        return Err(ApiError::not_found("Record not found"));
+    }
     let params = query.params()?;
     // A remote account's profile and posts are fetched on the load that needs them: the
     // first page walks the outbox when that walk is due, and the stored rows are read back
@@ -800,7 +806,6 @@ pub async fn account_statuses(
     // One snapshot for the whole page. Looping `dto` here read the author, media,
     // decorations and viewer flags of every row separately: ~12 statements per status,
     // 245 for a 20-status page, all queueing for a pool connection.
-    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let (items, _, _) =
         crate::pages::hydrate_statuses(&state, page.items, viewer, &[], None).await?;
     let mut response = Json(items).into_response();
@@ -1198,6 +1203,11 @@ pub(crate) async fn can_view_for_viewer(
     )
     .await?;
     if action.as_deref() == Some(nodus_server_store::remote_moderation::SUSPEND) {
+        return Ok(false);
+    }
+    // A remote post in a suspended/blocked domain is hidden by the same moderation gates
+    // as a timeline row; a local row's author is checked by the store predicate above.
+    if crate::visibility::status_domain_blocked(state, row, viewer_id).await? {
         return Ok(false);
     }
     if row.visibility == "public" || row.visibility == "unlisted" {
