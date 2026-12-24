@@ -99,8 +99,9 @@ pub(super) async fn ingest_page(
 ///
 /// `None` when the note is already stored, or when the peer's object is not one this
 /// instance accepts: one bad item must not fail the page it came on. An already stored
-/// note still gets its attachment metadata refreshed when the peer now declares a
-/// usable media type, so a repaired outbox fixes old rows in place.
+/// note owned by the same account is refreshed in place by `activitypub::refresh_note`,
+/// so a repaired outbox fixes old rows without minting a second status or bumping the
+/// stored row's edit history when nothing changed.
 pub(super) async fn store_note(
     state: &AppState,
     account: &AccountRow,
@@ -113,13 +114,16 @@ pub(super) async fn store_note(
         return Ok(None);
     };
     let pool = state.store().pool();
-    if statuses::by_uri(pool, uri).await?.is_some() {
-        if has_attachments(note) {
-            if let Err(error) = crate::activitypub::refresh_note_media(state, account, note).await {
+    if let Some(existing) = statuses::by_uri(pool, uri).await? {
+        if existing.account_id == account.id {
+            let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
+            if let Err(error) =
+                crate::activitypub::refresh_note(state, account, note, quote_fetch).await
+            {
                 tracing::debug!(
                     note = %uri,
                     message = error.message(),
-                    "skipped an outbox attachment refresh"
+                    "skipped an outbox note refresh"
                 );
             }
         }
@@ -131,14 +135,6 @@ pub(super) async fn store_note(
         return Ok(None);
     }
     Ok(statuses::by_uri(pool, uri).await?)
-}
-
-fn has_attachments(note: &Value) -> bool {
-    match note.get("attachment") {
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(_)) => true,
-        _ => false,
-    }
 }
 
 /// Stores one note object under an id dated to when it was published.

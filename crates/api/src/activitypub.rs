@@ -1799,6 +1799,21 @@ async fn store_note_extras(
     value: &Value,
     row: &StatusRow,
 ) -> ApiResult<()> {
+    replace_note_references(state, note, row).await?;
+    media::replace_remote(
+        state.store().pool(),
+        &row.id,
+        &remote.id,
+        note.sensitive,
+        &remote_attachments(note, value),
+    )
+    .await?;
+    screen_note(state, remote, row).await;
+    Ok(())
+}
+
+/// Replaces the mentions, hashtags and custom emoji stored for one note.
+async fn replace_note_references(state: &AppState, note: &Note, row: &StatusRow) -> ApiResult<()> {
     let pool = state.store().pool();
     let mut mentions = Vec::new();
     for mention in &note.mentions {
@@ -1813,14 +1828,12 @@ async fn store_note_extras(
     statuses::replace_mentions(pool, &row.id, &mentions).await?;
     statuses::replace_tags(pool, &row.id, &hashtags_of(note)).await?;
     statuses::replace_emojis(pool, &row.id, &emojis_of(note)).await?;
-    media::replace_remote(
-        pool,
-        &row.id,
-        &remote.id,
-        note.sensitive,
-        &remote_attachments(note, value),
-    )
-    .await?;
+    Ok(())
+}
+
+/// Runs the instance's checks over a stored note and its media.
+async fn screen_note(state: &AppState, remote: &AccountRow, row: &StatusRow) {
+    let pool = state.store().pool();
     // The attachments are ours to judge now that they are stored. This is the check site:
     // `screen_status` looks only at `remote` rows, so an upload by one of our own accounts
     // is never quarantined — it was accepted under this instance's rules and its author can
@@ -1844,18 +1857,39 @@ async fn store_note_extras(
     // Now the instance's rules read the post. Inbound scope: the author is somebody
     // else's account, so a `local` rule is not about them.
     crate::rulewatch::screen(pool, "inbound", &row.id, &remote.id, &row.content).await;
+}
+
+/// Updates the stored attachments of `row` in place from a parsed note.
+///
+/// Backfill cannot re-run the full ingest without minting a new row, and deleting the
+/// old media rows would lose ids and moderation state. Each attachment is matched by URL
+/// so only the fields the peer re-published move.
+async fn refresh_note_media(
+    state: &AppState,
+    note: &Note,
+    value: &Value,
+    row: &StatusRow,
+) -> ApiResult<()> {
+    let attachments = remote_attachments(note, value);
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    media::update_remote_metadata(state.store().pool(), &row.id, note.sensitive, &attachments)
+        .await?;
     Ok(())
 }
 
-/// Refreshes the stored attachments of a note the backfill already has.
+/// Refreshes an already stored remote note in place from a fresh outbox document.
 ///
-/// Backfill cannot re-run the full ingest without minting a new row, and deleting the
-/// old media rows would lose ids and moderation state. The note is validated the same
-/// way an inbound note is, then only the mapped metadata is updated per URL.
-pub(crate) async fn refresh_note_media(
+/// Backfill revisits rows stored before newer ingest rules existed, so the row is
+/// re-derived from the peer's document while keeping its id and `created_at`: text and
+/// edit history only move when the content really changed, media rows are updated per
+/// URL, and the `quote` relation is re-applied or removed with the note's current field.
+pub(crate) async fn refresh_note(
     state: &AppState,
     remote: &AccountRow,
     value: &Value,
+    quote_fetch: crate::quote::QuoteFetch<'_>,
 ) -> ApiResult<()> {
     let note =
         Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
@@ -1864,16 +1898,37 @@ pub(crate) async fn refresh_note_media(
         .as_deref()
         .ok_or_else(|| ApiError::unprocessable("remote actor has no URI"))?;
     ensure_note_from_actor(state, remote, &note, actor_uri).await?;
-    let Some(row) = statuses::by_uri(state.store().pool(), &note.id).await? else {
+    let pool = state.store().pool();
+    let Some(existing) = statuses::by_uri(pool, &note.id).await? else {
         return Ok(());
     };
-    let attachments = remote_attachments(&note, value);
-    if attachments.is_empty() {
-        return Ok(());
-    }
-    media::update_remote_metadata(state.store().pool(), &row.id, note.sensitive, &attachments)
-        .await?;
-    Ok(())
+    let quote = crate::quote::quote_uri(value);
+    let (content, content_html) = note_content(&note, quote.as_deref());
+    let spoiler_text = crate::html::escape_text(&note.summary);
+    let row = if existing.content == content
+        && existing.content_html == content_html
+        && existing.spoiler_text == spoiler_text
+        && existing.sensitive == note.sensitive
+    {
+        existing
+    } else {
+        statuses::update_remote_content(
+            pool,
+            &note.id,
+            &remote.id,
+            &content,
+            &content_html,
+            &spoiler_text,
+            note.sensitive,
+        )
+        .await?
+        .unwrap_or(existing)
+    };
+    record_inline_counts(state, value, &row.id).await?;
+    replace_note_references(state, &note, &row).await?;
+    refresh_note_media(state, &note, value, &row).await?;
+    screen_note(state, remote, &row).await;
+    crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await
 }
 
 fn hashtags_of(note: &Note) -> Vec<String> {
