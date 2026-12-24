@@ -27,7 +27,7 @@ use crate::backfill::{self, Budget};
 use crate::state::AppState;
 
 /// How long a fetched remote status's counts are trusted before the next read asks again.
-const COUNTS_TTL: Duration = Duration::minutes(15);
+const COUNTS_TTL: Duration = Duration::seconds(60);
 /// How long a failed count read is left alone before the next attempt.
 const RETRY_AFTER_FAILURE: Duration = Duration::minutes(1);
 /// The most time one single-status read may add asking the origin.

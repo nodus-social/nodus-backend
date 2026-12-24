@@ -37,9 +37,9 @@ use crate::remote::{self, Signer};
 use crate::state::AppState;
 
 /// How long a fetched remote profile is trusted before the next load asks the peer again.
-const PROFILE_TTL: Duration = Duration::minutes(15);
+const PROFILE_TTL: Duration = Duration::minutes(5);
 /// The same window for the outbox walk: at most one walk per profile per quarter hour.
-const OUTBOX_TTL: Duration = Duration::minutes(15);
+const OUTBOX_TTL: Duration = Duration::minutes(5);
 /// How long a failed fetch is left alone before the next attempt.
 ///
 /// Long enough that a peer which is down does not cost every profile load its full budget,
