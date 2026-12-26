@@ -270,6 +270,9 @@ async fn store_boost(
     else {
         return Ok(None);
     };
+    if created {
+        crate::home::fan_out(state, &row).await;
+    }
     Ok(created.then_some(row))
 }
 

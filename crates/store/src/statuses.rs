@@ -359,6 +359,10 @@ pub async fn upsert_remote(
         .bind(new.created_at)
         .execute(&mut *tx)
         .await?;
+        // A remote note a local account follows belongs in its home timeline exactly like
+        // a local post: materialise it for accepted followers below the big-account
+        // threshold, which is the lane the read path unions with the big-account scan.
+        fan_out_home(&mut tx, new.account_id, &row.id, &row.visibility).await?;
     }
     tx.commit().await?;
     Ok(row)
@@ -1645,9 +1649,10 @@ async fn insert_reblog(
     // it is older than the moment the outbox was read, so fanning it out would insert a
     // historical post into every local follower's home timeline — and a profile load is no
     // place to write to a big account's whole follower set anyway.
-    if local {
-        fan_out_home(&mut tx, account_id, id, &visibility).await?;
-    }
+    // A boost by a followed remote account belongs in the follower's home timeline too;
+    // the id is dated to the announcement so it sorts by when the boost happened. The
+    // live stream event stays local-only: a remote boost was not created here.
+    fan_out_home(&mut tx, account_id, id, &visibility).await?;
     tx.commit().await?;
     if local {
         let home = home_recipients(pool, id).await;

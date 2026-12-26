@@ -1829,6 +1829,7 @@ async fn ingest_note_document(
     store_note_extras(state, remote, &note, value, &row).await?;
     store_note_poll(state, value, &row).await?;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
+    crate::home::fan_out(state, &row).await;
     Ok(())
 }
 
