@@ -31,7 +31,13 @@ pub async fn set(
 ) -> ApiResult<Json<Value>> {
     auth.require_scope("write")?;
     let status = visible_status(&state, Some(&auth), &id).await?;
-    let normalized = normalize_reaction(&body.reaction, &state.instance().domain);
+    let origin_host =
+        host_of(status.uri.as_deref()).unwrap_or_else(|| state.instance().domain.clone());
+    let normalized = normalize_reaction(
+        &body.reaction,
+        &state.instance().domain,
+        Some(origin_host.as_str()),
+    );
     let reaction =
         Reaction::parse(&normalized).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     statuses::set_reaction(
@@ -69,12 +75,13 @@ pub async fn list(
     ))
 }
 
-/// Translates the spellings a Misskey client uses into this instance's reaction key.
+/// Translates the spellings a Misskey client uses into this instance's canonical key.
 ///
-/// `:name@.:` means the note origin's own custom emoji; `:name@<our host>:` is the same
-/// emoji named by its origin. Both are our local `:name:` custom emoji. Other keys,
-/// including explicit remote hosts and Unicode emoji, pass through.
-pub(crate) fn normalize_reaction(raw: &str, own_domain: &str) -> String {
+/// Our canonical custom-emoji reaction always names the server that hosts the emoji:
+/// `:name@server:`. A bare `:name:` is this instance's own emoji, `:name@.:` means the
+/// note origin's own emoji, and an explicit remote host passes through unchanged. Unicode
+/// emoji pass through untouched.
+pub(crate) fn normalize_reaction(raw: &str, own_domain: &str, origin_host: Option<&str>) -> String {
     let trimmed = raw.trim();
     let Some(inner) = trimmed
         .strip_prefix(':')
@@ -82,13 +89,30 @@ pub(crate) fn normalize_reaction(raw: &str, own_domain: &str) -> String {
     else {
         return trimmed.to_owned();
     };
-    let Some((name, host)) = inner.split_once('@') else {
-        return trimmed.to_owned();
+    let (name, host) = match inner.split_once('@') {
+        Some((name, host)) => (name.trim(), Some(host.trim())),
+        None => (inner.trim(), None),
     };
-    let host = host.trim();
-    if !name.is_empty() && (host == "." || host.eq_ignore_ascii_case(own_domain)) {
-        format!(":{name}:")
-    } else {
-        trimmed.to_owned()
+    if name.is_empty() {
+        return trimmed.to_owned();
     }
+    let target = match host {
+        None => own_domain.trim(),
+        Some(".") => origin_host
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .unwrap_or(own_domain.trim()),
+        Some(host) => host,
+    };
+    format!(":{name}@{target}:")
+}
+
+/// The host part of an object URI, when it is an absolute http(s) URL.
+pub(crate) fn host_of(uri: Option<&str>) -> Option<String> {
+    let url = uri?.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    (!host.is_empty()).then(|| host.to_owned())
 }

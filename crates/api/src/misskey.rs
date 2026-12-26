@@ -111,17 +111,20 @@ fn note_counts(row: &StatusRow) -> (u64, u64, u64) {
 
 /// Translates one stored reaction key into Misskey's spelling: a local custom emoji
 /// `:name:` becomes `:name@.:`, while Unicode and explicit-host keys pass through.
-fn misskey_reaction_key(reaction: &str) -> String {
+fn misskey_reaction_key(reaction: &str, origin_domain: &str) -> String {
     let Some(inner) = reaction
         .strip_prefix(':')
         .and_then(|rest| rest.strip_suffix(':'))
     else {
         return reaction.to_owned();
     };
-    if inner.contains('@') {
-        return reaction.to_owned();
+    match inner.split_once('@') {
+        Some((name, host)) if !name.is_empty() && host.eq_ignore_ascii_case(origin_domain) => {
+            format!(":{name}@.:")
+        }
+        Some(_) => reaction.to_owned(),
+        None => format!(":{inner}@.:"),
     }
-    format!(":{inner}@.:")
 }
 
 /// A Misskey note's `reactionCount` follows the merged map; when a peer reported only a
@@ -165,12 +168,16 @@ async fn note_for(
     let decorations = note_decorations(state, row, reads).await?;
     let status_sensitive =
         crate::dto::effective_sensitive(row.sensitive, account, !attachments.is_empty());
-    // Misskey spells a local custom emoji reaction `:name@.:` while our representation is
-    // `:name:`; translate on the way out so a Misskey client sees its own dialect.
+    // Misskey spells the note origin's own custom emoji as `:name@.:`; translate our
+    // always-hosted canonical key into that dialect on the way out.
+    let origin_domain = account
+        .domain
+        .as_deref()
+        .unwrap_or(&state.instance().domain);
     let reaction_map: BTreeMap<String, u64> = reactions
         .iter()
         .map(|entry| {
-            let key = misskey_reaction_key(&entry.reaction);
+            let key = misskey_reaction_key(&entry.reaction, origin_domain);
             (key, u64::try_from(entry.count).unwrap_or_default())
         })
         .collect();
@@ -1046,10 +1053,16 @@ async fn create_reaction(
 ) -> ApiResult<Json<Value>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     auth.require_scope("write")?;
-    let normalized = crate::reactions::normalize_reaction(&body.reaction, &state.instance().domain);
+    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
+    let origin_host = crate::reactions::host_of(row.uri.as_deref())
+        .unwrap_or_else(|| state.instance().domain.clone());
+    let normalized = crate::reactions::normalize_reaction(
+        &body.reaction,
+        &state.instance().domain,
+        Some(origin_host.as_str()),
+    );
     let reaction =
         Reaction::parse(&normalized).map_err(|error| ApiError::unprocessable(error.to_string()))?;
-    let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     statuses::set_reaction(
         state.store().pool(),
         &row.id,
