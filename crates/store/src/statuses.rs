@@ -1355,7 +1355,8 @@ pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, co
 
 /// Reaction storage and the merged remote/local tally live in [`crate::reactions`].
 pub use crate::reactions::{
-    reactions, reactions_for_statuses, remove_reaction, set_reaction, ReactionCount,
+    reaction_of, reactions, reactions_for_statuses, remove_reaction, set_reaction,
+    viewer_reactions, ReactionCount,
 };
 
 /// Truncates to the page size and reports the cursor when more rows exist.

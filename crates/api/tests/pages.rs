@@ -577,12 +577,15 @@ async fn page_reads_do_not_grow_with_the_number_of_posts() {
             "a page of twenty must cost the same statements as a page of one \
              (N=1 {one}, N=20 {twenty})"
         );
-        assert_eq!(reaction_reads, 1, "reaction chips came from one read");
         assert_eq!(
-            one, 15,
+            reaction_reads, 2,
+            "the reaction chips and the viewer's own reaction each came from one read"
+        );
+        assert_eq!(
+            one, 16,
             "the profile page's statement count changed: the picture-shape op is one \
              page-level read and the quote-link op is one page-level read, not one per \
-             account"
+             account; the viewer's own reaction is one read too"
         );
         let id_commits = table_reads(&log, COMMIT);
 

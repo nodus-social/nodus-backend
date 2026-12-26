@@ -252,3 +252,51 @@ async fn inline_counts_do_not_erase_a_stored_remote_reaction_map(pool: PgPool) {
         "a note document without a map leaves the stored map alone"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn viewer_reaction_reads_are_keyed_by_status_and_account(pool: PgPool) {
+    let author = seed_local(&pool, "author").await;
+    let viewer = seed_local(&pool, "viewer").await;
+    let other = seed_local(&pool, "other").await;
+    let first = local_note(&pool, &author).await;
+    let second = local_note(&pool, &author).await;
+    let silent = local_note(&pool, &author).await;
+    statuses::set_reaction(&pool, &first, &viewer, ":blob@remote.example:")
+        .await
+        .expect("viewer reaction on first");
+    statuses::set_reaction(&pool, &second, &viewer, "🔥")
+        .await
+        .expect("viewer reaction on second");
+    statuses::set_reaction(&pool, &first, &other, "⭐")
+        .await
+        .expect("other reaction on first");
+
+    assert_eq!(
+        statuses::reaction_of(&pool, &first, &viewer)
+            .await
+            .expect("single reaction"),
+        Some(":blob@remote.example:".to_owned()),
+        "the stored canonical key comes back unchanged"
+    );
+    assert_eq!(
+        statuses::reaction_of(&pool, &silent, &viewer)
+            .await
+            .expect("missing reaction"),
+        None
+    );
+
+    let ids = vec![first.clone(), second.clone(), silent];
+    let reactions = statuses::viewer_reactions(&pool, &viewer, &ids)
+        .await
+        .expect("batch viewer reactions");
+    assert_eq!(
+        reactions.get(&first).map(String::as_str),
+        Some(":blob@remote.example:")
+    );
+    assert_eq!(reactions.get(&second).map(String::as_str), Some("🔥"));
+    assert_eq!(
+        reactions.len(),
+        2,
+        "unreacted statuses are absent, not padded"
+    );
+}

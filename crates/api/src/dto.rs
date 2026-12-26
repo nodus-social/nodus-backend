@@ -467,6 +467,10 @@ pub struct StatusDto {
     /// payloads stay exactly what they were before pages existed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionCount>,
+    /// The signed-in viewer's own reaction key, exactly as stored, omitted when the
+    /// viewer is anonymous or has not reacted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer_reaction: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -701,6 +705,7 @@ impl StatusDto {
             muted: false,
             bookmarked: false,
             reactions: Vec::new(),
+            viewer_reaction: None,
         }
     }
 }

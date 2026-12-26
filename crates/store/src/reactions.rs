@@ -6,7 +6,7 @@
 //! answered plus any local accounts' rows. The read functions here merge them in one
 //! place so a batched page and a single-status read cannot disagree about a chip.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 use sqlx::types::Json;
@@ -55,6 +55,42 @@ pub async fn remove_reaction(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// The reaction one account holds on one status, exactly as stored.
+pub async fn reaction_of(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT reaction FROM status_reaction WHERE status_id = $1 AND account_id = $2",
+    )
+    .bind(status_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One account's reactions across many statuses, keyed by status id and returned exactly as
+/// stored so a client sees the canonical key the reaction was written with.
+pub async fn viewer_reactions(
+    pool: &PgPool,
+    account_id: &str,
+    status_ids: &[String],
+) -> Result<HashMap<String, String>, sqlx::Error> {
+    if status_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT status_id, reaction FROM status_reaction \
+          WHERE account_id = $1 AND status_id = ANY($2)",
+    )
+    .bind(account_id)
+    .bind(status_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Reaction counts for one status, most common first.

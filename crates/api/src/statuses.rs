@@ -1103,6 +1103,9 @@ async fn decorate(
     let pool = state.store().pool();
     dto.poll = crate::polls::status_poll(state, status_id, viewer_id).await?;
     dto.reactions = statuses::reactions(pool, status_id).await?;
+    if let Some(viewer_id) = viewer_id {
+        dto.viewer_reaction = statuses::reaction_of(pool, status_id, viewer_id).await?;
+    }
     let tags = nodus_server_store::statuses::tags_of(pool, status_id).await?;
     let mut emojis = nodus_server_store::statuses::emojis_of(pool, status_id).await?;
     for emoji in nodus_server_store::statuses::reaction_emojis_of(pool, status_id).await? {

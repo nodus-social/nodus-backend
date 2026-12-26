@@ -529,6 +529,17 @@ async fn hydrate_statuses_with(
         }
         None => HashMap::new(),
     };
+    let viewer_reactions = match viewer {
+        Some(viewer) => {
+            nodus_server_store::statuses::viewer_reactions(
+                state.store().pool(),
+                viewer,
+                &status_ids,
+            )
+            .await?
+        }
+        None => HashMap::new(),
+    };
     let now = Utc::now();
     let originals: HashMap<&str, &StatusRow> = visible_originals
         .iter()
@@ -546,6 +557,7 @@ async fn hydrate_statuses_with(
             state.instance(),
             &originals,
         ) {
+            dto.viewer_reaction = viewer_reactions.get(&row.id).cloned();
             crate::quote::strip_if_linked(&mut dto, &row.id, &quotes.links);
             built_quotes.insert(row.id.clone(), dto);
         }
@@ -561,6 +573,7 @@ async fn hydrate_statuses_with(
             state.instance(),
             &originals,
         ) {
+            dto.viewer_reaction = viewer_reactions.get(&row.id).cloned();
             crate::quote::attach_built(&mut dto, &row.id, &quotes.links, &built_quotes);
             built_originals.insert(row.id.clone(), dto);
         }
@@ -578,6 +591,7 @@ async fn hydrate_statuses_with(
         ) else {
             continue;
         };
+        dto.viewer_reaction = viewer_reactions.get(&row.id).cloned();
         if let Some(original_id) = &row.reblog_of_id {
             let Some(original) = built_originals.get(original_id).cloned() else {
                 // The original was deleted, quarantined or otherwise hidden: a boost has

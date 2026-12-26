@@ -285,6 +285,7 @@ struct PageParts {
     decorations: RowMap<StatusDecorations>,
     polls: RowMap<PollFacts>,
     reactions: RowMap<Vec<ReactionCount>>,
+    viewer_reactions: HashMap<String, String>,
     pictures: RowMap<ProfilePictures>,
     flags: HashMap<String, ViewerFlags>,
     cards: RowMap<serde_json::Value>,
@@ -356,6 +357,8 @@ async fn page_parts(
         .run()
         .await?;
     let flags = nodus_server_store::social::viewer_flags(pool, viewer, &page_ids).await?;
+    let viewer_reactions =
+        nodus_server_store::statuses::viewer_reactions(pool, viewer, &page_ids).await?;
     let status_rows: Vec<StatusRow> = statuses.values().cloned().collect();
     let cards = crate::link_preview::stored_cards_for_rows(state, &status_rows).await;
     Ok(PageParts {
@@ -366,6 +369,7 @@ async fn page_parts(
         decorations: hydrated.decorations,
         polls: hydrated.polls,
         reactions: hydrated.reactions.unwrap_or_default(),
+        viewer_reactions,
         pictures: hydrated.profile_pictures,
         flags,
         cards,
@@ -443,6 +447,7 @@ fn base_status_from_page(
     if let Some(reactions) = parts.reactions.get(&row.id) {
         dto.reactions.clone_from(reactions);
     }
+    dto.viewer_reaction = parts.viewer_reactions.get(&row.id).cloned();
     if let Some(flags) = parts.flags.get(&row.id) {
         statuses::apply_flags(&mut dto, *flags);
     }
