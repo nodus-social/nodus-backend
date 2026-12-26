@@ -118,8 +118,10 @@ pub(crate) fn stored(emojis: &[CustomEmoji]) -> Value {
     )
 }
 
-/// The stored `account.emojis` array rendered in Mastodon's emoji shape.
-pub(crate) fn dto_list(stored: &Value) -> Vec<Value> {
+/// The stored `account.emojis` array rendered in Mastodon's emoji shape, with each
+/// shortcode qualified by the server that hosts it (`:name@host:` is the wire standard
+/// everywhere in Nodus; an emoji that already names a host keeps it).
+pub(crate) fn dto_list(stored: &Value, host: Option<&str>) -> Vec<Value> {
     stored
         .as_array()
         .map(|items| {
@@ -128,11 +130,23 @@ pub(crate) fn dto_list(stored: &Value) -> Vec<Value> {
                 .filter_map(|item| {
                     let shortcode = item.get("shortcode")?.as_str()?;
                     let url = item.get("url")?.as_str()?;
-                    Some(dto_entry(shortcode, url))
+                    Some(dto_entry(&qualified(shortcode, host), url))
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Qualifies a shortcode with the server that hosts it, unless it already carries one.
+pub(crate) fn qualified(shortcode: &str, host: Option<&str>) -> String {
+    let shortcode = shortcode.trim();
+    if shortcode.contains('@') {
+        return shortcode.to_owned();
+    }
+    match host.map(str::trim).filter(|host| !host.is_empty()) {
+        Some(host) => format!("{shortcode}@{host}"),
+        None => shortcode.to_owned(),
+    }
 }
 
 /// One emoji in the Mastodon wire shape shared by statuses and accounts.

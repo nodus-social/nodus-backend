@@ -654,7 +654,12 @@ fn build_dto(
         StatusDto::from_row_with_media_and_original(row, account, instance, attachments, original);
     dto.apply_account_pictures(&outcome.profile_pictures);
     if let Some(decorations) = outcome.decorations.get(&row.id) {
-        crate::statuses::apply_decorations(&mut dto, decorations, instance);
+        crate::statuses::apply_decorations(
+            &mut dto,
+            decorations,
+            instance,
+            account.domain.as_deref(),
+        );
     }
     if let Some(poll) = outcome.polls.get(&row.id) {
         let document = crate::polls::page_document(poll, now);

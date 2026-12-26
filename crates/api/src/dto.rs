@@ -346,7 +346,10 @@ impl AccountDto {
                 .last_status_at
                 .map(|at| at.format("%Y-%m-%d").to_string()),
             noindex: !row.indexable,
-            emojis: crate::emoji::dto_list(&row.emojis),
+            emojis: crate::emoji::dto_list(
+                &row.emojis,
+                Some(row.domain.as_deref().unwrap_or(&instance.domain)),
+            ),
             roles: crate::roles::dto_list(&row.roles),
             fields: row.fields.as_array().cloned().unwrap_or_default(),
             moved: row.moved_to.as_deref().map(moved_account),

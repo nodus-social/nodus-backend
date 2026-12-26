@@ -940,7 +940,14 @@ pub(crate) async fn dto_with_pictures(
         dto.apply_account_pictures(&author_pictures.profile_pictures);
     }
     let viewer_id = viewer.map(|auth| auth.0.account.id.as_str());
-    decorate(state, &mut dto, &row.id, viewer_id).await?;
+    decorate(
+        state,
+        &mut dto,
+        &row.id,
+        viewer_id,
+        account.domain.as_deref(),
+    )
+    .await?;
     if let Some((original, original_account)) = original {
         let original_media =
             nodus_server_store::media::by_status(state.store().pool(), &original.id).await?;
@@ -963,7 +970,14 @@ pub(crate) async fn dto_with_pictures(
                 .await?;
             boost.apply_account_pictures(&original_pictures.profile_pictures);
         }
-        decorate(state, &mut boost, &original.id, viewer_id).await?;
+        decorate(
+            state,
+            &mut boost,
+            &original.id,
+            viewer_id,
+            original_account.domain.as_deref(),
+        )
+        .await?;
         dto.reblog = Some(Box::new(boost));
     }
     if let Some(reblog) = dto.reblog.as_mut() {
@@ -1051,7 +1065,14 @@ async fn attach_quote(
             .account
             .apply_pictures(quote_pictures.profile_pictures.get(&account.id));
     }
-    decorate(state, &mut quote, &row.id, viewer_id).await?;
+    decorate(
+        state,
+        &mut quote,
+        &row.id,
+        viewer_id,
+        account.domain.as_deref(),
+    )
+    .await?;
     if let Some(viewer_id) = viewer_id {
         let flags = nodus_server_store::social::viewer_flags(
             pool,
@@ -1077,6 +1098,7 @@ async fn decorate(
     dto: &mut StatusDto,
     status_id: &str,
     viewer_id: Option<&str>,
+    origin_host: Option<&str>,
 ) -> ApiResult<()> {
     let pool = state.store().pool();
     dto.poll = crate::polls::status_poll(state, status_id, viewer_id).await?;
@@ -1107,6 +1129,7 @@ async fn decorate(
             mentions,
         },
         state.instance(),
+        origin_host,
     );
     Ok(())
 }
@@ -1120,6 +1143,7 @@ pub(crate) fn apply_decorations(
     dto: &mut StatusDto,
     decorations: &nodus_server_store::StatusDecorations,
     instance: &crate::state::InstanceConfig,
+    origin_host: Option<&str>,
 ) {
     dto.tags = decorations
         .tags
@@ -1131,10 +1155,16 @@ pub(crate) fn apply_decorations(
             })
         })
         .collect();
+    let emoji_host = origin_host.unwrap_or(&instance.domain);
     dto.emojis = decorations
         .emojis
         .iter()
-        .map(|emoji| crate::emoji::dto_entry(&emoji.shortcode, &emoji.url))
+        .map(|emoji| {
+            crate::emoji::dto_entry(
+                &crate::emoji::qualified(&emoji.shortcode, Some(emoji_host)),
+                &emoji.url,
+            )
+        })
         .collect();
     dto.mentions = decorations
         .mentions

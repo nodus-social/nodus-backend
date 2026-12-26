@@ -423,7 +423,12 @@ fn base_status_from_page(
     );
     dto.apply_account_pictures(&parts.pictures);
     if let Some(decorations) = parts.decorations.get(&row.id) {
-        statuses::apply_decorations(&mut dto, decorations, state.instance());
+        statuses::apply_decorations(
+            &mut dto,
+            decorations,
+            state.instance(),
+            account.domain.as_deref(),
+        );
     }
     if let Some(poll) = parts.polls.get(&row.id) {
         dto.poll = Some(
