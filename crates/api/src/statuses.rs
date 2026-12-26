@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -736,16 +736,26 @@ pub async fn context(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
-) -> ApiResult<Json<ContextDto>> {
+    Query(query): Query<PageQuery>,
+) -> ApiResult<Response> {
+    let params = query.params()?;
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let row = visible_status(&state, auth.as_ref(), &id).await?;
-    // A remote post's replies and ancestors are fetched before the local context is read,
-    // so the ordinary query below returns the whole conversation the peer published. A
-    // failed backfill is logged and the stored rows are still served.
-    if let Err(error) = crate::backfill::prepare_thread(&state, &row).await {
-        tracing::warn!(status = %row.id, message = error.message(), "remote thread backfill failed");
-    }
-    let (ancestors, descendants) =
-        nodus_server_store::statuses::context(state.store().pool(), &id).await?;
+    // A remote post's replies and ancestors crawl in the background when due; the stored
+    // conversation answers now and live `update` events deliver the rows the crawl adds.
+    let pending = match crate::backfill::prepare_thread(&state, &row, viewer).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(status = %row.id, message = error.message(), "remote thread backfill failed");
+            false
+        }
+    };
+    let ancestors =
+        nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, i64::MAX).await?;
+    let descendants =
+        nodus_server_store::statuses::descendants_page(state.store().pool(), &id, params).await?;
+    let next = descendants.next_max_id;
+    let descendants = descendants.items;
     let ancestor_ids: Vec<String> = ancestors.iter().map(|row| row.id.clone()).collect();
     let descendant_ids: Vec<String> = descendants.iter().map(|row| row.id.clone()).collect();
     let mut rows = Vec::with_capacity(ancestors.len() + descendants.len());
@@ -756,7 +766,6 @@ pub async fn context(
     // checked one at a time and never "approved as a set". What the thread does not pay
     // per row is the account, media, decoration and picture work. The reply order comes
     // from the id lists, not from the hydration map.
-    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let (statuses, _, _) = crate::pages::hydrate_statuses(&state, rows, viewer, &[], None).await?;
     let mut by_id: std::collections::HashMap<String, StatusDto> = statuses
         .into_iter()
@@ -772,7 +781,33 @@ pub async fn context(
             .filter_map(|id| by_id.remove(&id))
             .collect(),
     };
-    Ok(Json(context))
+    let mut response = Json(context).into_response();
+    if let Some(next) = next {
+        let size = PageSize::default_max(params.limit);
+        if let Some(link) = params.next_link(
+            &format!("/api/v1/statuses/{id}/context"),
+            next.parse().ok(),
+            size,
+        ) {
+            if let Ok(value) = HeaderValue::from_str(&link) {
+                response.headers_mut().insert(header::LINK, value);
+            }
+        }
+    }
+    insert_backfill_header(&mut response, pending);
+    Ok(response)
+}
+
+/// The explicit backfill-state header on Mastodon-shaped status list endpoints.
+///
+/// `pending` means a background crawl/outbox walk still has remote work queued for this
+/// read; `complete` means the stored result is the whole of what this instance knows now.
+/// The page endpoints carry the same signal as `backfill_pending` in their JSON body.
+fn insert_backfill_header(response: &mut Response, pending: bool) {
+    response.headers_mut().insert(
+        "x-nodus-backfill",
+        HeaderValue::from_static(if pending { "pending" } else { "complete" }),
+    );
 }
 
 pub async fn account_statuses(
@@ -793,20 +828,14 @@ pub async fn account_statuses(
         return Err(ApiError::not_found("Record not found"));
     }
     let params = query.params()?;
-    // A remote account's profile and posts are fetched on the load that needs them: the
-    // first page walks the outbox when that walk is due, and the stored rows are read back
-    // below, so the list and the counters above it answer from the same rows.
-    let mut account = crate::backfill::prepare_profile(&state, account, params).await?;
+    // Profile metadata may still be read inline on the first load; the outbox walk is
+    // always scheduled in the background, so the list answers from stored rows now and
+    // later pages keep the same `max_id`/`Link` cursor working as they arrive.
+    let account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
     let pool = state.store().pool();
-    let mut page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
-    if crate::backfill::remote_page_needed(&account, params, &page) {
-        // `max_id` reaches below the rows this instance holds: walk one more outbox page
-        // and read again. The rows it stores are dated to when they were published, so
-        // they sort below the cursor the client sent.
-        account = crate::backfill::walk_more(&state, account, params).await?;
-        page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
-    }
+    let page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
     let page = crate::backfill::finish_page(&state, &account, params, page).await?;
+    let backfill_pending = crate::backfill::profile_backfill_pending(&account);
     // One snapshot for the whole page. Looping `dto` here read the author, media,
     // decorations and viewer flags of every row separately: ~12 statements per status,
     // 245 for a 20-status page, all queueing for a pool connection.
@@ -827,6 +856,7 @@ pub async fn account_statuses(
             }
         }
     }
+    insert_backfill_header(&mut response, backfill_pending);
     Ok(response)
 }
 

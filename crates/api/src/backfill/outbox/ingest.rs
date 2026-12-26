@@ -52,10 +52,13 @@ struct BoostParts<'a> {
     published: Option<&'a str>,
 }
 
-/// Stores every item of one page, ignoring the items that fail, and counts what was new.
+/// Stores every item of one page, ignoring the items that fail, and returns the ids of
+/// the rows that were new.
 ///
 /// Every row keeps an id dated to when it was published, so the page can be stored in any
-/// order and still leave the local profile ordered by the account's own chronology.
+/// order and still leave the local profile ordered by the account's own chronology. The
+/// returned ids are what the background runner publishes as live `update` events; a row
+/// refreshed in place is not new and yields nothing.
 pub(super) async fn ingest_page(
     state: &AppState,
     account: &AccountRow,
@@ -63,11 +66,11 @@ pub(super) async fn ingest_page(
     signer: Option<&Signer>,
     budget: &Budget,
     fetches: &mut Fetches,
-) -> ApiResult<usize> {
+) -> ApiResult<Vec<String>> {
     // Inline notes are stored regardless; only boost targets and reply parents leave this
     // instance, and that optional work runs inside a small share of what the page left.
     let enrichment = budget.optional(ENRICHMENT_BUDGET, ENRICHMENT_RESERVE);
-    let mut stored = 0usize;
+    let mut new_status_ids = Vec::new();
     for item in page_items(document) {
         if budget.left().is_none() {
             break;
@@ -91,11 +94,11 @@ pub(super) async fn ingest_page(
                 store_boost(state, account, boost, signer, &enrichment, fetches).await?
             }
         };
-        if row.is_some() {
-            stored += 1;
+        if let Some(row) = row {
+            new_status_ids.push(row.id);
         }
     }
-    Ok(stored)
+    Ok(new_status_ids)
 }
 
 /// Stores one note from the outbox, after making sure the chain it replies into is here.

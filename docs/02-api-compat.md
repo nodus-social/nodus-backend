@@ -146,6 +146,32 @@ Each local tag is emitted as
    deployment. This is the only test that catches "works per spec, breaks in an app",
    so it gates the milestone rather than the pull request.
 
+## Remote backfill and pagination signal
+
+Remote history is filled in the background rather than holding a read open:
+
+- A profile/account-statuses read still reads profile metadata inline on the first-ever
+  load, then schedules one bounded outbox walk when the outbox is due or a next page
+  remains. The read returns stored rows immediately; later pages are stored
+  progressively and published as SSE `event: update` frames to the viewer whose read
+  scheduled the work (and to the author and home-timeline recipients).
+- A remote thread/context read returns stored ancestors/replies immediately and
+  schedules the bounded ancestors+replies crawl when due.
+- Page endpoints carry `"backfill_pending": true|false` in JSON:
+  `GET /api/v1/pages/profile/{acct}` (top level) and `GET /api/v1/pages/status/{id}`
+  (top level). It flips to `false` when the due work is complete (a failure during its
+  retry backoff is also `false`).
+- Mastodon-shaped endpoints carry the same state as a response header:
+  `X-Nodus-Backfill: pending` or `X-Nodus-Backfill: complete` on
+  `GET /api/v1/accounts/{id}/statuses` and `GET /api/v1/statuses/{id}/context`.
+- `GET /api/v1/statuses/{id}/context` accepts `max_id` and `limit` (plus the shared
+  cursor/size validation). Descendants are paginated in the newest window below
+  `max_id`, returned oldest-first within the page, with `Link: <…?max_id=…&limit=…>;
+  rel="next"` only when older replies remain; ancestors are not paginated.
+  `GET /api/v1/pages/status/{id}` applies the same descendant pagination and reports the
+  cursor in `context.next`. Profile/account statuses keep their `max_id`/`limit` and
+  `Link` cursor while background pages fill in.
+
 ## Known deviations, stated up front
 
 - **Trends are local.** `/api/v1/trends/tags` and `/statuses` rank stored engagement,

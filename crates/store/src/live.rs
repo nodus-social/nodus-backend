@@ -255,6 +255,32 @@ pub fn status_created(
     }
 }
 
+/// A remote status was stored by a background backfill for a profile or thread a reader
+/// is viewing.
+///
+/// The recipients are the same ones a status create fans out to ([`status_created`]'s
+/// author and home-timeline set) plus the viewer whose read scheduled the backfill, so a
+/// `/api/v1/streaming?stream=user` connection on the open profile or thread appends the
+/// row even when the viewer does not follow the author. A duplicate recipient is told once.
+pub fn status_backfilled(
+    account_id: &str,
+    status_id: &str,
+    home: &[String],
+    viewers: &[String],
+) {
+    let update = Arc::new(LiveEvent::Update {
+        status_id: status_id.to_owned(),
+    });
+    let mut told: HashSet<&str> = HashSet::with_capacity(home.len() + viewers.len() + 1);
+    told.insert(account_id);
+    hub().send_account(account_id, update.clone());
+    for recipient in home.iter().chain(viewers.iter()) {
+        if told.insert(recipient.as_str()) {
+            hub().send_account(recipient, update.clone());
+        }
+    }
+}
+
 /// A status was deleted. Same recipients as [`status_created`], minus mentions: the id is
 /// all a client needs to drop it, and a status it never showed costs one lookup.
 pub fn status_deleted(account_id: &str, status_id: &str, home: &[String]) {

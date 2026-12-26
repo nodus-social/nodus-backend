@@ -17,17 +17,19 @@ mod refresh_tests;
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration as StdDuration;
+
 use nodus_server_store::accounts::{self, AccountRow};
 
-use super::{Budget, REQUEST_BUDGET};
+use super::{publish_backfilled_statuses, try_background_permit, Budget};
 use crate::error::ApiResult;
 use crate::state::AppState;
 
 use ingest::{ingest_page, Fetches};
 use page::{actor_outbox, outbox_next as next_page, read_page};
 
-/// The most outbox pages one request walks, so one cold profile renders its first page
-/// quickly and leaves the rest of the history for "load older".
+/// The most outbox pages one step reads, so a page query between pages can see what the
+/// previous one stored and a slow peer cannot stretch a single step.
 const PAGES_PER_REQUEST: usize = 1;
 
 /// One extra page is walked when the page read stored nothing and the outbox names a next
@@ -35,9 +37,16 @@ const PAGES_PER_REQUEST: usize = 1;
 /// as an empty profile while there is content behind it.
 const EMPTY_PAGE_FALLBACK_MAX: usize = 1;
 
+/// The most pages one background run walks before yielding and rescheduling itself.
+const BACKGROUND_PAGES_PER_RUN: usize = 4;
+/// The most wall-clock time one background run may spend on the peer.
+const BACKGROUND_WALK_BUDGET: StdDuration = StdDuration::from_secs(20);
+/// How long a capped run waits before the next run on the same account.
+const BACKGROUND_RESCHEDULE_DELAY: StdDuration = StdDuration::from_millis(100);
+
 /// Whether the walk may read another page after `walked` pages stored `stored` rows.
 ///
-/// One page ends the request once it stored statuses: the caller's page query reads them
+/// One page ends the step once it stored statuses: the caller's page query reads them
 /// back and `remote_outbox_next` offers "load older". A page that stored nothing gets at
 /// most one fallback page, never a crawl through an unroutable history.
 pub(super) fn may_read_next(walked: usize, stored: usize) -> bool {
@@ -45,36 +54,55 @@ pub(super) fn may_read_next(walked: usize, stored: usize) -> bool {
         || (stored == 0 && walked < PAGES_PER_REQUEST + EMPTY_PAGE_FALLBACK_MAX)
 }
 
-/// Walks `account`'s outbox when the stored copy is missing or stale.
-pub(super) async fn refresh(
-    state: &AppState,
-    account: AccountRow,
-    want: u32,
-) -> ApiResult<AccountRow> {
-    walk(state, &account, want).await
+/// What one [`walk_within`] step did, for the background runner and its live updates.
+pub(super) struct WalkOutcome {
+    pub(super) account: AccountRow,
+    pub(super) pages: usize,
+    pub(super) new_status_ids: Vec<String>,
+    pub(super) failed: bool,
+    pub(super) truncated: bool,
 }
 
-/// Walks as much of `account`'s outbox as this request is allowed to.
+/// Walks `account`'s outbox one step inside a caller's shared budget.
 ///
-/// Returns the row with the walk's state stored: the page a later walk continues from, when
-/// it ran, and whether it failed. The rows it stores are read back by the caller's ordinary
-/// page query, which is the one ordering every profile page uses.
-pub(super) async fn walk(
+/// Returns the row with the walk's state stored: the page a later walk continues from,
+/// when it ran, and whether it failed. The rows it stores are read back by the caller's
+/// ordinary page query, which is the one ordering every profile page uses.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn walk_within(
     state: &AppState,
     account: &AccountRow,
     want: u32,
-) -> ApiResult<AccountRow> {
+    budget: &Budget,
+) -> ApiResult<WalkOutcome> {
     let Some(actor_uri) = account.uri.as_deref() else {
-        return Ok(account.clone());
+        return Ok(WalkOutcome {
+            account: account.clone(),
+            pages: 0,
+            new_status_ids: Vec::new(),
+            failed: false,
+            truncated: false,
+        });
     };
     let Some(actor) = super::same_origin_url(actor_uri, actor_uri) else {
-        return Ok(account.clone());
+        return Ok(WalkOutcome {
+            account: account.clone(),
+            pages: 0,
+            new_status_ids: Vec::new(),
+            failed: false,
+            truncated: false,
+        });
     };
     let Some(host) = actor.host_str().map(str::to_ascii_lowercase) else {
-        return Ok(account.clone());
+        return Ok(WalkOutcome {
+            account: account.clone(),
+            pages: 0,
+            new_status_ids: Vec::new(),
+            failed: false,
+            truncated: false,
+        });
     };
     let signer = super::signer(state).await;
-    let budget = Budget::start(REQUEST_BUDGET);
     let limit = usize::try_from(want).unwrap_or(usize::from(u16::MAX));
     // `{actor}/outbox` is where both Mastodon and Misskey publish the outbox, so it is the
     // first read; a stored page takes precedence, which is how a walk resumes.
@@ -90,6 +118,7 @@ pub(super) async fn walk(
     let mut truncated = false;
     let mut walked = 0usize;
     let mut stored = 0usize;
+    let mut new_status_ids = Vec::new();
     let mut fetches = Fetches::default();
     while let Some(page_url) = cursor.clone() {
         if !may_read_next(walked, stored) || stored >= limit {
@@ -101,20 +130,22 @@ pub(super) async fn walk(
         }
         let before = budget.refusals();
         if let Some(document) =
-            read_page(state, &page_url, actor_uri, &host, signer.as_ref(), &budget).await
+            read_page(state, &page_url, actor_uri, &host, signer.as_ref(), budget).await
         {
             walked += 1;
             cursor = next_page(&document, actor_uri);
             let before_ingest = budget.refusals();
-            stored += ingest_page(
+            let page_ids = ingest_page(
                 state,
                 account,
                 &document,
                 signer.as_ref(),
-                &budget,
+                budget,
                 &mut fetches,
             )
             .await?;
+            stored += page_ids.len();
+            new_status_ids.extend(page_ids);
             if budget.refused_since(before_ingest) {
                 truncated = true;
                 break;
@@ -128,7 +159,7 @@ pub(super) async fn walk(
             tried_actor_link = true;
             let before = budget.refusals();
             if let Ok(link) =
-                actor_outbox(state, &actor, actor_uri, &host, signer.as_ref(), &budget).await
+                actor_outbox(state, &actor, actor_uri, &host, signer.as_ref(), budget).await
             {
                 cursor = link;
             } else if budget.refused_since(before) {
@@ -162,5 +193,88 @@ pub(super) async fn walk(
     let saved = accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
         .await?
         .unwrap_or_else(|| account.clone());
-    Ok(saved)
+    Ok(WalkOutcome {
+        account: saved,
+        pages: walked,
+        new_status_ids,
+        failed,
+        truncated,
+    })
+}
+
+/// Runs the outbox walk in the background, one page per step, until exhausted or capped.
+///
+/// Single-flight per account and bounded by the shared background permit pool. Each step
+/// persists `remote_outbox_next` and publishes an `update` event for the rows it stored.
+/// A run that hits its page cap with pages left reschedules itself after a short pause;
+/// a local budget refusal or failure stops and leaves the durable cursor for the next read.
+pub(super) async fn run_background(
+    state: &AppState,
+    account_id: &str,
+    want: u32,
+    viewer: Option<&str>,
+) {
+    let gate = state
+        .remote_budget()
+        .single_flight(&format!("outbox:{account_id}"));
+    let Ok(_flight) = gate.try_lock_owned() else {
+        return;
+    };
+    loop {
+        let Some(permit) = try_background_permit() else {
+            tracing::debug!(account = %account_id, "outbox backfill deferred: background pool full");
+            return;
+        };
+        let more = run_once(state, account_id, want, viewer).await;
+        drop(permit);
+        if !more {
+            return;
+        }
+        tokio::time::sleep(BACKGROUND_RESCHEDULE_DELAY).await;
+    }
+}
+
+/// One bounded background run; `true` means it stopped at its page cap with work left.
+async fn run_once(
+    state: &AppState,
+    account_id: &str,
+    want: u32,
+    viewer: Option<&str>,
+) -> bool {
+    let budget = Budget::start(BACKGROUND_WALK_BUDGET);
+    let mut pages = 0usize;
+    loop {
+        if budget.left().is_none() {
+            return false;
+        }
+        if pages >= BACKGROUND_PAGES_PER_RUN {
+            return true;
+        }
+        let account = match state.store().account(account_id).await {
+            Ok(Some(account)) => account,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(account = %account_id, %error, "could not re-read account for outbox backfill");
+                return false;
+            }
+        };
+        if !super::outbox_pending(&account) {
+            return false;
+        }
+        let outcome = match walk_within(state, &account, want, &budget).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(account = %account_id, message = error.message(), "outbox background walk failed");
+                return false;
+            }
+        };
+        publish_backfilled_statuses(state, viewer, &outcome.new_status_ids).await;
+        pages += outcome.pages;
+        if outcome.pages == 0 || outcome.failed || outcome.truncated {
+            return false;
+        }
+        if outcome.account.remote_outbox_next.is_none() {
+            return false;
+        }
+    }
 }

@@ -51,6 +51,9 @@ pub struct ProfilePageDto {
     pub statuses: Vec<StatusDto>,
     pub relationship: Option<RelationshipDto>,
     pub page: PageCursors,
+    /// True while a remote profile/outbox backfill still has history to fetch; the page
+    /// carries stored rows now and live `update` events append the rest.
+    pub backfill_pending: bool,
 }
 
 /// `GET /api/v1/pages/status/{id}`
@@ -60,10 +63,13 @@ pub struct StatusPageDto {
     pub ancestors: Vec<StatusDto>,
     pub descendants: Vec<StatusDto>,
     pub context: ContextCursors,
+    /// True while a remote thread crawl is still pending for this focal status.
+    pub backfill_pending: bool,
 }
 
-/// The reply list is complete, so there is no next reply cursor yet. The key is present
-/// because clients switch on the page shape, not on whether a thread happened to fill.
+/// The descendants cursor: the oldest id on this page when more replies remain below it.
+/// The key is present even when `null` because clients switch on the page shape, not on
+/// whether a thread happened to fill.
 #[derive(Debug, Serialize)]
 pub struct ContextCursors {
     pub next: Option<String>,
@@ -160,7 +166,8 @@ pub async fn profile(
             }
             // The remote account is filled in before its rows are read, so the page and the
             // counters beside it are the same account at the same moment.
-            let account = crate::backfill::prepare_profile(&state, account, params).await?;
+            let account =
+                crate::backfill::prepare_profile(&state, account, params, viewer).await?;
             let page = nodus_server_store::statuses::profile_page(
                 state.store().pool(),
                 id,
@@ -169,7 +176,7 @@ pub async fn profile(
                 viewer,
             )
             .await?;
-            finish_profile_page(&state, account, page, params, filters, viewer).await?
+            finish_profile_page(&state, account, page, params).await?
         }
         ProfileTarget::Handle { username, domain } => {
             // A local handle needs no remote refresh: the snapshot below is the whole read.
@@ -190,7 +197,7 @@ pub async fn profile(
                         )));
                     }
                     checked = true;
-                    let _ = crate::backfill::prepare_profile(&state, account, params).await?;
+                    let _ = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
                 }
             }
             let (account, page) = nodus_server_store::statuses::profile_page_by_handle(
@@ -214,7 +221,7 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 )));
             }
-            finish_profile_page(&state, account, page, params, filters, viewer).await?
+            finish_profile_page(&state, account, page, params).await?
         }
     };
     let id = account.id.clone();
@@ -233,42 +240,27 @@ pub async fn profile(
             .get(&id)
             .map(|relationship| RelationshipDto::new(&id, relationship))
     });
+    let backfill_pending = crate::backfill::profile_backfill_pending(&account);
     Ok(Json(ProfilePageDto {
         account: AccountDto::from_row(&account, state.instance()).with_pictures(pictures.get(&id)),
         statuses,
         relationship,
         page: PageCursors { next, prev },
+        backfill_pending,
     }))
 }
 
-/// Finishes a profile page read: walks one more remote outbox page when a `max_id` cursor
-/// reaches below the rows this instance holds, then adds the remote's own cursor when the
-/// page has none.
+/// Finishes a profile page read: adds the remote's own cursor when the page has none.
 ///
-/// `page` is the read the caller already made, so the ordinary page keeps the handle path's
-/// single snapshot and only a cursor past the stored history costs another read. The rows
-/// the walk stores are dated to when they were published, so they sort below the cursor.
+/// The outbox walk itself never runs here; `prepare_profile` scheduled it in the background
+/// before this read, so the page is what is stored now and the next cursor keeps working
+/// while later pages fill in.
 async fn finish_profile_page(
     state: &AppState,
     account: AccountRow,
     page: StatusPage,
     params: PageParams,
-    filters: ProfileFilters,
-    viewer: Option<&str>,
 ) -> ApiResult<(AccountRow, StatusPage)> {
-    let mut account = account;
-    let mut page = page;
-    if crate::backfill::remote_page_needed(&account, params, &page) {
-        account = crate::backfill::walk_more(state, account, params).await?;
-        page = nodus_server_store::statuses::profile_page(
-            state.store().pool(),
-            &account.id,
-            params,
-            filters,
-            viewer,
-        )
-        .await?;
-    }
     let page = crate::backfill::finish_page(state, &account, params, page).await?;
     Ok((account, page))
 }
@@ -277,20 +269,28 @@ pub async fn status(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<StatusPageDto>> {
-    let mut focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
-    // A remote thread fetches its ancestors and replies before the local query below, so
-    // this page shows the conversation the peer published; a failure is logged and the
-    // stored rows are still served.
-    if let Err(error) = crate::backfill::prepare_thread(&state, &focused).await {
-        tracing::warn!(status = %focused.id, message = error.message(), "remote thread backfill failed");
-    }
-    crate::remote_counts::refresh_show(&state, &mut focused).await;
+    let params = query.params()?;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    let mut focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
+    // A remote thread crawl is scheduled in the background when due; the page answers
+    // from stored rows now and live events deliver what the crawl adds.
+    let backfill_pending = match crate::backfill::prepare_thread(&state, &focused, viewer).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(status = %focused.id, message = error.message(), "remote thread backfill failed");
+            false
+        }
+    };
+    crate::remote_counts::refresh_show(&state, &mut focused).await;
     let ancestors =
         nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, ANCESTOR_LIMIT)
             .await?;
-    let descendants = nodus_server_store::statuses::descendants(state.store().pool(), &id).await?;
+    let descendants =
+        nodus_server_store::statuses::descendants_page(state.store().pool(), &id, params).await?;
+    let next = descendants.next_max_id;
+    let descendants = descendants.items;
 
     let ancestor_ids: Vec<String> = ancestors.iter().map(|row| row.id.clone()).collect();
     let descendant_ids: Vec<String> = descendants.iter().map(|row| row.id.clone()).collect();
@@ -319,7 +319,8 @@ pub async fn status(
         status,
         ancestors,
         descendants,
-        context: ContextCursors { next: None },
+        context: ContextCursors { next },
+        backfill_pending,
     }))
 }
 

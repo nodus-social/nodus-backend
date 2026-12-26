@@ -1495,11 +1495,12 @@ pub async fn create_with_poll(
     Ok(row)
 }
 
-/// The accounts `fan_out_home` put this status in, for the live stream.
+/// The accounts `fan_out_home` put this status in, for the live stream and a backfill's
+/// dynamic delivery.
 ///
 /// A read failure yields an empty list: a missed live event is a stale timeline until the
 /// next fetch, which is smaller than failing a status create after it already committed.
-async fn home_recipients(pool: &PgPool, status_id: &str) -> Vec<String> {
+pub async fn home_recipients(pool: &PgPool, status_id: &str) -> Vec<String> {
     sqlx::query_scalar("SELECT account_id FROM timeline_entry WHERE status_id = $1")
         .bind(status_id)
         .fetch_all(pool)
@@ -1758,6 +1759,57 @@ pub async fn descendants(pool: &PgPool, id: &str) -> Result<Vec<StatusRow>, sqlx
         .bind(id)
         .fetch_all(pool)
         .await
+}
+
+/// One page of the reply tree below `status_id`.
+///
+/// The tree is read as a whole so nested replies stay attached, but a page holds at most
+/// `limit` rows: the newest window below `max_id` when one is sent, then the older rows
+/// behind it. The returned items are oldest-first within the page (the order a thread
+/// renders), and `next_max_id` is the oldest id on the page when more rows remain below
+/// it, so a client's next `max_id` continues without overlap. `since_id`/`min_id` narrow
+/// the same tree without reversing the cursor direction.
+pub async fn descendants_page(
+    pool: &PgPool,
+    status_id: &str,
+    params: PageParams,
+) -> Result<StatusPage, sqlx::Error> {
+    let size = PageSize::default_max(params.limit);
+    let max_id = params.max_id.map(|id| id.to_string());
+    let lower_id = params.lower_bound().map(|id| id.to_string());
+    let sql = format!(
+        "WITH RECURSIVE tree AS ( \
+             SELECT {STATUS_COLUMNS} FROM status s \
+              WHERE s.in_reply_to_id = $1 AND s.deleted_at IS NULL \
+             UNION ALL \
+             SELECT {STATUS_COLUMNS} FROM status s \
+               JOIN tree t ON s.in_reply_to_id = t.id \
+              WHERE s.deleted_at IS NULL \
+         ) SELECT * FROM tree \
+          WHERE ($2::text IS NULL OR id < $2) \
+            AND ($3::text IS NULL OR id > $3) \
+         ORDER BY id DESC LIMIT $4"
+    );
+    let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
+        .bind(status_id)
+        .bind(max_id)
+        .bind(lower_id)
+        .bind(size.as_i64() + 1)
+        .fetch_all(pool)
+        .await?;
+    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    rows.reverse();
+    let next_max_id = has_more
+        .then(|| rows.first().map(|row| row.id.clone()))
+        .flatten();
+    Ok(StatusPage {
+        items: rows,
+        next_max_id,
+    })
 }
 
 /// Ancestors and descendants of a status, oldest first.

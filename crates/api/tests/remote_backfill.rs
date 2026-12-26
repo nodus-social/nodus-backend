@@ -20,19 +20,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::State;
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
+use tower::ServiceExt;
 
 use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
-use outbox_peer::{announce, announce_embedded, start_outbox_peer};
-use support::{create_account, json_of, run_db_test, run_db_test_with_budget, send_anon};
+use outbox_peer::{announce, announce_embedded, start_gated_outbox_peer, start_outbox_peer};
+use support::{
+    create_account, create_token, json_of, run_db_test, run_db_test_with_budget, send_anon,
+};
 
 /// The peer name the tests allow: a dot, a name, and an `/etc/hosts` alias for loopback.
 const PEER: &str = "localhost.localdomain";
@@ -235,6 +241,96 @@ async fn seed_remote(pool: &PgPool, uri: &str, domain: &str, username: &str) -> 
     .id
 }
 
+async fn send_with_headers(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::empty()).expect("request");
+    let response = app.clone().oneshot(request).await.expect("router response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn link_target(headers: &HeaderMap) -> Option<String> {
+    let link = header_value(headers, "link")?;
+    let start = link.find('<')? + 1;
+    let end = link.find('>')?;
+    Some(link[start..end].to_owned())
+}
+
+/// Polls the account row until `ready` holds; fails with the last row when it does not.
+async fn wait_for_account(
+    store: &nodus_server_store::Store,
+    id: &str,
+    what: &str,
+    ready: impl Fn(&accounts::AccountRow) -> bool,
+) -> accounts::AccountRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let row = store
+            .account(id)
+            .await
+            .expect("read account")
+            .expect("account row");
+        if ready(&row) {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; account is {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_stored_statuses(pool: &PgPool, account_id: &str, expected: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM status WHERE account_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+        .expect("count stored statuses");
+        if count >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} stored statuses, have {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn next_chunk(body: &mut Body, within: Duration, what: &str) -> String {
+    let frame = tokio::time::timeout(within, body.frame())
+        .await
+        .unwrap_or_else(|_| panic!("no {what} within {within:?}"))
+        .expect("stream ended unexpectedly")
+        .expect("body frame");
+    let data = frame.into_data().expect("data frame");
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 #[tokio::test]
 async fn a_remote_profile_is_filled_in_from_its_own_instance() {
     allow_peer();
@@ -261,7 +357,11 @@ async fn a_remote_profile_is_filled_in_from_its_own_instance() {
             "a Mastodon actor keeps no roles"
         );
         assert_eq!(account["display_name"], "Alice :nsfw:");
-        assert_eq!(account["emojis"][0]["shortcode"], "nsfw");
+        assert_eq!(
+            account["emojis"][0]["shortcode"],
+            format!("nsfw@{PEER}"),
+            "the DTO qualifies a custom emoji with the host that serves it"
+        );
         assert_eq!(
             account["emojis"][0]["url"],
             "https://cdn.remote.test/emoji/nsfw.png"
@@ -395,8 +495,22 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
         assert_eq!(status.as_u16(), 200, "account read: {body}");
         assert_eq!(json_of(&body)["statuses_count"], 42);
 
-        // The posts are a different matter: an empty page would read as "this account
-        // posted nothing" while the account itself says it has 42.
+        // The first statuses read answers from storage and schedules the outbox walk in
+        // the background, whose failure is then reported by the next empty read: an empty
+        // page would read as "this account posted nothing" while it says it has 42.
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        assert_eq!(status.as_u16(), 200, "first statuses read: {body}");
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("pending"),
+            "the read reports that history is still coming"
+        );
+        wait_for_account(&store, &id, "a recorded outbox failure", |row| {
+            row.remote_outbox_failed && row.remote_outbox_next.is_some()
+        })
+        .await;
+
         let (status, body) =
             send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
         assert_eq!(status.as_u16(), 502, "statuses page: {body}");
@@ -409,7 +523,7 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
 }
 
 #[tokio::test]
-async fn a_first_profile_load_walks_one_outbox_page_and_leaves_the_next_cursor() {
+async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_background() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
@@ -424,15 +538,48 @@ async fn a_first_profile_load_walks_one_outbox_page_and_leaves_the_next_cursor()
         seed_original(pool, first).await;
         seed_original(pool, older).await;
 
-        let (status, body) =
-            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
-        let page = json_of(&body);
         assert_eq!(
-            page.as_array().map(Vec::len),
-            Some(1),
-            "the first outbox page's status: {body}"
+            json_of(&body),
+            json!([]),
+            "the request returns stored rows without waiting for the outbox"
         );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("pending"),
+            "the read reports that history is still coming"
+        );
+
+        // The background walk stores both pages and ends the outbox.
+        wait_for_stored_statuses(pool, &id, 2).await;
+        wait_for_account(&store, &id, "the outbox to be exhausted", |row| {
+            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        })
+        .await;
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            1,
+            "the background walk continued past the first page to the end"
+        );
+
+        // The stored rows are now served with a working `max_id` cursor and Link header.
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "statuses page with rows: {body}");
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "the walk ended, so the page is complete"
+        );
+        let page = json_of(&body);
+        assert_eq!(page.as_array().map(Vec::len), Some(1), "{body}");
         assert_eq!(
             page[0]["uri"], "https://origin.test/notes/1/activity",
             "the wrapper records the Announce activity id: {page}"
@@ -445,30 +592,29 @@ async fn a_first_profile_load_walks_one_outbox_page_and_leaves_the_next_cursor()
             page[0]["reblog"]["url"], first,
             "the wrapped note keeps its own URL: {page}"
         );
-        assert_eq!(
-            page_two_reads.load(Ordering::SeqCst),
-            0,
-            "one page that stored statuses ends the request"
+        let next_url = link_target(&headers).expect("a Link cursor for the older page");
+        assert!(
+            next_url.contains(&format!("/api/v1/accounts/{id}/statuses?max_id=")),
+            "the Link points at the account statuses page: {next_url}"
         );
-        let stored = store
-            .account(&id)
-            .await
-            .expect("read account")
-            .expect("row");
+        let (status, _, body) = send_with_headers(&app, "GET", &next_url, None).await;
+        assert_eq!(status.as_u16(), 200, "older page: {body}");
+        let older_page = json_of(&body);
+        assert_eq!(older_page.as_array().map(Vec::len), Some(1), "{body}");
         assert_eq!(
-            stored.remote_outbox_next,
-            Some(format!("{base}/users/alice/outbox/page2"))
+            older_page[0]["reblog"]["url"], older,
+            "following the Link returns the next stored page: {older_page}"
         );
     })
     .await;
 }
 
 #[tokio::test]
-async fn load_older_with_a_cursor_walks_the_next_outbox_page() {
+async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
-    let (base, page_two_reads) = start_outbox_peer(
+    let (base, page_two_reads, release_page_two) = start_gated_outbox_peer(
         vec![announce(first, "2026-01-02T00:00:00Z")],
         vec![announce(older, "2026-01-01T00:00:00Z")],
     )
@@ -479,38 +625,94 @@ async fn load_older_with_a_cursor_walks_the_next_outbox_page() {
         seed_original(pool, first).await;
         seed_original(pool, older).await;
 
-        let (status, body) =
-            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses?limit=1"), None)
+                .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        assert_eq!(json_of(&body), json!([]));
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
+
+        // Wait for the first page to be stored while page two is still blocked.
+        wait_for_account(&store, &id, "the first page to be stored", |row| {
+            row.remote_outbox_next
+                .as_deref()
+                .is_some_and(|next| next.ends_with("/outbox/page2"))
+        })
+        .await;
+        wait_for_stored_statuses(pool, &id, 1).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "first stored page: {body}");
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("pending"),
+            "a cursor remains while page two is still being fetched"
+        );
         let first_page = json_of(&body);
+        assert_eq!(first_page.as_array().map(Vec::len), Some(1), "{body}");
         let cursor = first_page[0]["id"]
             .as_str()
             .expect("first status id")
             .to_owned();
+        let next_url = link_target(&headers).expect("a Link cursor while pending");
+        assert!(
+            next_url.contains(&format!("max_id={cursor}")),
+            "the Link stays on the stored cursor: {next_url}"
+        );
 
-        let (status, body) = send_anon(
+        // `max_id` past the stored rows answers immediately (empty, still pending) instead
+        // of waiting on the blocked peer.
+        let (status, headers, body) = send_with_headers(
             &app,
             "GET",
             &format!("/api/v1/accounts/{id}/statuses?max_id={cursor}"),
+            None,
         )
         .await;
-        assert_eq!(status.as_u16(), 200, "older page: {body}");
+        assert_eq!(status.as_u16(), 200, "load older while blocked: {body}");
         assert_eq!(
-            json_of(&body).as_array().map(Vec::len),
-            Some(1),
-            "the next outbox page's status: {body}"
+            json_of(&body),
+            json!([]),
+            "the request did not wait for the remote page"
         );
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
+
+        release_page_two.notify_one();
+        wait_for_stored_statuses(pool, &id, 2).await;
+        wait_for_account(&store, &id, "the outbox to end", |row| {
+            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        })
+        .await;
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
             1,
-            "load older walks one next outbox page"
+            "the blocked page is fetched once and only by the single-flight walker"
         );
-        let stored = store
-            .account(&id)
-            .await
-            .expect("read account")
-            .expect("row");
-        assert_eq!(stored.remote_outbox_next, None, "the outbox ended");
+
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?max_id={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "older page after fill: {body}");
+        let older_page = json_of(&body);
+        assert_eq!(older_page.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(
+            older_page[0]["reblog"]["url"], older,
+            "the older page is now served from storage: {older_page}"
+        );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "the outbox ended, so the cursor page is complete"
+        );
     })
     .await;
 }
@@ -530,9 +732,27 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
         seed_remote(pool, bob, "origin.test", "bob").await;
 
-        let (status, body) =
-            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
+        assert_eq!(json_of(&body), json!([]));
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
+
+        wait_for_stored_statuses(pool, &id, 1).await;
+        wait_for_account(&store, &id, "the fallback walk to end", |row| {
+            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        })
+        .await;
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            1,
+            "a first page that stored nothing walks one fallback page"
+        );
+
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
         assert_eq!(status.as_u16(), 200, "fallback statuses page: {body}");
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("complete"));
         let page = json_of(&body);
         assert_eq!(
             page.as_array().map(Vec::len),
@@ -542,21 +762,6 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         assert_eq!(
             page[0]["url"], "https://origin.test/notes/1/activity",
             "the embedded Announce stores its activity URL: {page}"
-        );
-        assert_eq!(
-            page_two_reads.load(Ordering::SeqCst),
-            1,
-            "a first page that stored nothing walks one fallback page"
-        );
-        assert_eq!(
-            store
-                .account(&id)
-                .await
-                .expect("read account")
-                .expect("row")
-                .remote_outbox_next,
-            None,
-            "the embedded boost was stored without fetching its target"
         );
     })
     .await;
@@ -622,10 +827,15 @@ async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_pe
             "a budget refusal must not mark the peer failed"
         );
 
-        let (status, body) =
-            send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(json_of(&body), json!([]));
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
+        wait_for_account(&store, &id, "the denied outbox walk to record", |row| {
+            row.remote_outbox_at.is_some()
+        })
+        .await;
         let stored = store
             .account(&id)
             .await
@@ -637,12 +847,152 @@ async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_pe
         );
         assert_eq!(stored.remote_outbox_next, None);
 
-        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/pages/profile/{id}")).await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{id}"), None).await;
         assert_eq!(status.as_u16(), 200, "profile page: {body}");
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), None);
         let page = json_of(&body);
         assert_eq!(page["account"]["display_name"], "Stored Carol");
         assert_eq!(page["statuses"], json!([]));
+        assert_eq!(page["backfill_pending"], false);
         drop(held);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_profile_page_reports_pending_until_the_background_outbox_completes() {
+    allow_peer();
+    let first = "https://origin.test/notes/1";
+    let older = "https://origin.test/notes/2";
+    let (base, _page_two_reads, release_page_two) = start_gated_outbox_peer(
+        vec![announce(first, "2026-01-02T00:00:00Z")],
+        vec![announce(older, "2026-01-01T00:00:00Z")],
+    )
+    .await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
+        seed_original(pool, first).await;
+        seed_original(pool, older).await;
+
+        let (status, _, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{id}?limit=1"), None)
+                .await;
+        assert_eq!(status.as_u16(), 200, "profile page: {body}");
+        let page = json_of(&body);
+        assert_eq!(page["statuses"], json!([]));
+        assert_eq!(
+            page["backfill_pending"], true,
+            "the profile page reports the outbox work still pending: {page}"
+        );
+        assert_eq!(
+            page["account"]["statuses_count"], 1_006,
+            "profile metadata was still read inline on the first load"
+        );
+
+        wait_for_stored_statuses(pool, &id, 1).await;
+        release_page_two.notify_one();
+        wait_for_stored_statuses(pool, &id, 2).await;
+        wait_for_account(&store, &id, "the profile outbox to end", |row| {
+            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        })
+        .await;
+
+        let (status, _, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{id}?limit=1"), None)
+                .await;
+        assert_eq!(status.as_u16(), 200, "profile page complete: {body}");
+        let page = json_of(&body);
+        assert_eq!(page["backfill_pending"], false, "{page}");
+        assert_eq!(page["statuses"].as_array().map(Vec::len), Some(1), "{page}");
+        assert_eq!(page["statuses"][0]["reblog"]["url"], first, "{page}");
+        let cursor = page["page"]["next"]
+            .as_str()
+            .expect("a next cursor for the older post")
+            .to_owned();
+
+        let (status, _, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/pages/profile/{id}?limit=1&max_id={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "profile older page: {body}");
+        let older_page = json_of(&body);
+        assert_eq!(
+            older_page["statuses"].as_array().map(Vec::len),
+            Some(1),
+            "{older_page}"
+        );
+        assert_eq!(
+            older_page["statuses"][0]["reblog"]["url"], older,
+            "{older_page}"
+        );
+        assert!(older_page["page"]["next"].is_null(), "{older_page}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_background_outbox_fill_sends_an_update_to_the_viewers_stream() {
+    allow_peer();
+    let first = "https://origin.test/notes/1";
+    let (base, _page_two_reads) = start_outbox_peer(
+        vec![announce(first, "2026-01-02T00:00:00Z")],
+        Vec::new(),
+    )
+    .await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
+        seed_original(pool, first).await;
+        let viewer = create_account(pool, "streamviewer").await;
+        let token = create_token(pool, &viewer, &["read"]).await;
+
+        let request = Request::builder()
+            .uri(format!(
+                "/api/v1/streaming?stream=user&access_token={token}"
+            ))
+            .body(Body::empty())
+            .expect("stream request");
+        let response = app.clone().oneshot(request).await.expect("stream response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let opening = next_chunk(&mut body, Duration::from_secs(2), "opening comment").await;
+        assert!(opening.starts_with(':'), "got {opening:?}");
+
+        // The viewer opens the profile; the read returns [] and schedules the walk.
+        let (status, _, response_body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "statuses read: {response_body}");
+        assert_eq!(json_of(&response_body), json!([]));
+
+        // The background walk stores the boost and publishes its update to the viewer
+        // even though the viewer does not follow the remote author.
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !seen.contains("event: update") {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let chunk = next_chunk(&mut body, left, "update event").await;
+            seen.push_str(&chunk);
+        }
+        let data = seen
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("update data line");
+        let event: Value = serde_json::from_str(data).expect("update status JSON");
+        assert_eq!(
+            event["reblog"]["url"], first,
+            "the update carries the row the background walk stored: {event}"
+        );
+        wait_for_stored_statuses(pool, &id, 1).await;
     })
     .await;
 }

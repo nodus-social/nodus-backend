@@ -205,5 +205,8 @@ pub(super) async fn ingest_reply(
         );
         return false;
     }
+    if let Ok(Some(row)) = statuses::by_uri(pool, uri).await {
+        crawl.record_new_status(row.id);
+    }
     true
 }

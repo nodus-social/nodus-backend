@@ -492,13 +492,34 @@ async fn a_full_outbound_budget_truncates_the_thread_without_peer_failure() {
             context["descendants"][0]["id"], reply,
             "stored replies are still served: {body}"
         );
-        let thread = remote_thread_backfill::state(pool, &root)
-            .await
-            .expect("read thread state")
-            .expect("thread state written");
+        // The crawl is background work now: wait for its recorded attempt rather than
+        // assuming it finished before the response returned.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let thread = loop {
+            if let Some(state) = remote_thread_backfill::state(pool, &root)
+                .await
+                .expect("read thread state")
+            {
+                break state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the background thread crawl state"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(
             !thread.failed,
             "a budget refusal is truncation, not a peer failure: {thread:?}"
+        );
+        assert!(
+            !store
+                .account(&alice)
+                .await
+                .expect("read author")
+                .expect("author exists")
+                .remote_backfill_failed,
+            "a denied author refresh must not mark the profile failed"
         );
         assert_eq!(thread.last_error, None);
         let stored_reply = statuses::by_id(pool, &reply)
@@ -508,15 +529,6 @@ async fn a_full_outbound_budget_truncates_the_thread_without_peer_failure() {
         assert!(
             !stored_reply.remote_counts_failed,
             "a denied count refresh must not mark the reply failed"
-        );
-        let author = store
-            .account(&alice)
-            .await
-            .expect("read author")
-            .expect("author exists");
-        assert!(
-            !author.remote_backfill_failed,
-            "a denied author refresh must not mark the profile failed"
         );
         drop(held);
     })
