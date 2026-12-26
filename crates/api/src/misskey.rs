@@ -109,6 +109,21 @@ fn note_counts(row: &StatusRow) -> (u64, u64, u64) {
     )
 }
 
+/// Translates one stored reaction key into Misskey's spelling: a local custom emoji
+/// `:name:` becomes `:name@.:`, while Unicode and explicit-host keys pass through.
+fn misskey_reaction_key(reaction: &str) -> String {
+    let Some(inner) = reaction
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':'))
+    else {
+        return reaction.to_owned();
+    };
+    if inner.contains('@') {
+        return reaction.to_owned();
+    }
+    format!(":{inner}@.:")
+}
+
 /// A Misskey note's `reactionCount` follows the merged map; when a peer reported only a
 /// total without a map, that stored total is the fallback.
 fn merged_reaction_count(reaction_map: &BTreeMap<String, u64>, row: &StatusRow) -> u64 {
@@ -150,13 +165,13 @@ async fn note_for(
     let decorations = note_decorations(state, row, reads).await?;
     let status_sensitive =
         crate::dto::effective_sensitive(row.sensitive, account, !attachments.is_empty());
+    // Misskey spells a local custom emoji reaction `:name@.:` while our representation is
+    // `:name:`; translate on the way out so a Misskey client sees its own dialect.
     let reaction_map: BTreeMap<String, u64> = reactions
         .iter()
         .map(|entry| {
-            (
-                entry.reaction.clone(),
-                u64::try_from(entry.count).unwrap_or_default(),
-            )
+            let key = misskey_reaction_key(&entry.reaction);
+            (key, u64::try_from(entry.count).unwrap_or_default())
         })
         .collect();
     let reaction_count = merged_reaction_count(&reaction_map, row);
@@ -1031,8 +1046,9 @@ async fn create_reaction(
 ) -> ApiResult<Json<Value>> {
     let auth = authenticate(&state, body.i.as_deref(), peer).await?;
     auth.require_scope("write")?;
-    let reaction = Reaction::parse(&body.reaction)
-        .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let normalized = crate::reactions::normalize_reaction(&body.reaction, &state.instance().domain);
+    let reaction =
+        Reaction::parse(&normalized).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     statuses::set_reaction(
         state.store().pool(),

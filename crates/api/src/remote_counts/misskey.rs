@@ -100,7 +100,15 @@ pub(super) async fn show_note(
     if !answer.is_object() {
         return None;
     }
-    let counts = shown_note(&answer);
+    let mut counts = shown_note(&answer);
+    if let Some(reactions) = counts.reactions.take() {
+        counts.reactions = Some(
+            reactions
+                .into_iter()
+                .map(|(key, count)| (translate_reaction_key(&key, Some(&target.host)), count))
+                .collect(),
+        );
+    }
     (!counts.is_empty()).then_some(counts)
 }
 
@@ -212,4 +220,23 @@ fn count(answer: &Value, key: &str) -> Option<i64> {
 
 fn non_negative(value: &Value) -> Option<i64> {
     value.as_i64().filter(|count| *count >= 0)
+}
+
+/// Rewrites Misskey's local custom-emoji key `:name@.:` into this instance's representation
+/// `:name@host:`, where the host is the note's own instance. Unicode and explicit-host keys
+/// stay as they are.
+pub(crate) fn translate_reaction_key(reaction: &str, origin_host: Option<&str>) -> String {
+    let Some(host) = origin_host.map(str::trim).filter(|host| !host.is_empty()) else {
+        return reaction.to_owned();
+    };
+    let Some(inner) = reaction
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':'))
+    else {
+        return reaction.to_owned();
+    };
+    match inner.split_once('@') {
+        Some((name, ".")) if !name.is_empty() => format!(":{name}@{host}:"),
+        _ => reaction.to_owned(),
+    }
 }

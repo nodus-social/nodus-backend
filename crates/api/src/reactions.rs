@@ -31,8 +31,9 @@ pub async fn set(
 ) -> ApiResult<Json<Value>> {
     auth.require_scope("write")?;
     let status = visible_status(&state, Some(&auth), &id).await?;
-    let reaction = Reaction::parse(&body.reaction)
-        .map_err(|error| ApiError::unprocessable(error.to_string()))?;
+    let normalized = normalize_reaction(&body.reaction, &state.instance().domain);
+    let reaction =
+        Reaction::parse(&normalized).map_err(|error| ApiError::unprocessable(error.to_string()))?;
     statuses::set_reaction(
         state.store().pool(),
         &status.id,
@@ -66,4 +67,28 @@ pub async fn list(
     Ok(Json(
         statuses::reactions(state.store().pool(), &status.id).await?,
     ))
+}
+
+/// Translates the spellings a Misskey client uses into this instance's reaction key.
+///
+/// `:name@.:` means the note origin's own custom emoji; `:name@<our host>:` is the same
+/// emoji named by its origin. Both are our local `:name:` custom emoji. Other keys,
+/// including explicit remote hosts and Unicode emoji, pass through.
+pub(crate) fn normalize_reaction(raw: &str, own_domain: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':'))
+    else {
+        return trimmed.to_owned();
+    };
+    let Some((name, host)) = inner.split_once('@') else {
+        return trimmed.to_owned();
+    };
+    let host = host.trim();
+    if !name.is_empty() && (host == "." || host.eq_ignore_ascii_case(own_domain)) {
+        format!(":{name}:")
+    } else {
+        trimmed.to_owned()
+    }
 }
