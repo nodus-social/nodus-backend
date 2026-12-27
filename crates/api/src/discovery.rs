@@ -139,8 +139,17 @@ pub async fn search(
         }
     }
     if want == "all" || want == "statuses" {
-        let rows =
+        let mut rows =
             nodus_server_store::discovery::search_statuses(pool, &term, viewer_id, limit).await?;
+        if query.resolve == Some(true)
+            && (term.starts_with("https://") || term.starts_with("http://"))
+        {
+            if let Ok(Some(by_uri)) = nodus_server_store::statuses::by_uri(pool, &term).await {
+                if !rows.iter().any(|row| row.id == by_uri.id) {
+                    rows.insert(0, by_uri);
+                }
+            }
+        }
         // Search returns a page of statuses, so it pays one page hydration rather than
         // one row read per hit. The store query already applied the audience predicate;
         // hydration applies the public-listing moderation gate so silence stays out.
