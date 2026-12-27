@@ -545,6 +545,49 @@ pub async fn deliver_reaction(
     }
 }
 
+/// Federates an ActivityPub `EmojiReact` (or `Undo(EmojiReact)`) to a remote status author's
+/// inbox so Misskey, Pleroma, Akkoma, and Nodus peers receive local emoji reactions.
+pub async fn deliver_emoji_react(
+    state: &AppState,
+    account_id: &str,
+    status: &StatusRow,
+    content: &str,
+    active: bool,
+) {
+    let (Ok(Some(actor_row)), Ok(Some(author))) = (
+        state.store().account(account_id).await,
+        state.store().account(&status.account_id).await,
+    ) else {
+        return;
+    };
+    if author.domain.is_none() {
+        return;
+    }
+    let actor = crate::activitypub::actor_url(state, &actor_row);
+    let target = crate::activitypub::status_url(state, status);
+    let react = serde_json::json!({
+        "@context": [
+            "https://www.w3.org/ns/activitystreams",
+            { "EmojiReact": "http://litepub.social/ns#EmojiReact" }
+        ],
+        "id": format!("{actor}#reactions/{}", status.id),
+        "type": "EmojiReact",
+        "actor": actor,
+        "object": target,
+        "content": content,
+    });
+    let value = if active {
+        react
+    } else {
+        undoing(&actor, react)
+    };
+    if let Ok(Some(inbox)) =
+        nodus_server_store::delivery::inbox_of(state.store().pool(), &author.id).await
+    {
+        enqueue(state, account_id, value, vec![inbox]).await;
+    }
+}
+
 /// Why one delivery attempt failed.
 ///
 /// The status is kept apart from the message because retrying is a decision about the

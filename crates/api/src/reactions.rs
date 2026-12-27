@@ -47,6 +47,14 @@ pub async fn set(
         reaction.as_str(),
     )
     .await?;
+    crate::outbox::deliver_emoji_react(
+        &state,
+        &auth.0.account.id,
+        &status,
+        reaction.as_str(),
+        true,
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -58,7 +66,18 @@ pub async fn remove(
 ) -> ApiResult<Json<Value>> {
     auth.require_scope("write")?;
     let status = visible_status(&state, Some(&auth), &id).await?;
+    let previous = statuses::viewer_reactions(
+        state.store().pool(),
+        &auth.0.account.id,
+        &[status.id.clone()],
+    )
+    .await
+    .ok()
+    .and_then(|mut map| map.remove(&status.id));
     statuses::remove_reaction(state.store().pool(), &status.id, &auth.0.account.id).await?;
+    if let Some(prev) = previous {
+        crate::outbox::deliver_emoji_react(&state, &auth.0.account.id, &status, &prev, false).await;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
