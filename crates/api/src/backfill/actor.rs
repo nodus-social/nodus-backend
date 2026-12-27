@@ -151,42 +151,59 @@ async fn counts(
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> (Option<i64>, Option<i64>, Option<i64>) {
-    let mut followers = shown.and_then(|shown| shown.followers_count);
-    let mut following = shown.and_then(|shown| shown.following_count);
-    let mut statuses = shown.and_then(|shown| shown.statuses_count);
-    if followers.is_none() {
-        followers = collection_total(
-            state,
-            facts.followers.as_deref(),
-            actor_uri,
-            host,
-            signer,
-            budget,
-        )
-        .await;
-    }
-    if following.is_none() {
-        following = collection_total(
-            state,
-            facts.following.as_deref(),
-            actor_uri,
-            host,
-            signer,
-            budget,
-        )
-        .await;
-    }
-    if statuses.is_none() {
-        statuses = collection_total(
-            state,
-            facts.outbox.as_deref(),
-            actor_uri,
-            host,
-            signer,
-            budget,
-        )
-        .await;
-    }
+    let followers = shown.and_then(|shown| shown.followers_count);
+    let following = shown.and_then(|shown| shown.following_count);
+    let statuses = shown.and_then(|shown| shown.statuses_count);
+    let (followers, following, statuses) = tokio::join!(
+        async {
+            match followers {
+                Some(n) => Some(n),
+                None => {
+                    collection_total(
+                        state,
+                        facts.followers.as_deref(),
+                        actor_uri,
+                        host,
+                        signer,
+                        budget,
+                    )
+                    .await
+                }
+            }
+        },
+        async {
+            match following {
+                Some(n) => Some(n),
+                None => {
+                    collection_total(
+                        state,
+                        facts.following.as_deref(),
+                        actor_uri,
+                        host,
+                        signer,
+                        budget,
+                    )
+                    .await
+                }
+            }
+        },
+        async {
+            match statuses {
+                Some(n) => Some(n),
+                None => {
+                    collection_total(
+                        state,
+                        facts.outbox.as_deref(),
+                        actor_uri,
+                        host,
+                        signer,
+                        budget,
+                    )
+                    .await
+                }
+            }
+        },
+    );
     (followers, following, statuses)
 }
 

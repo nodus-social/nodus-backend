@@ -84,58 +84,88 @@ pub(crate) async fn refresh_follow_list(
     mark_fresh(&account.id, followers);
 
     let instance_signer = signer(state).await;
-    let Some(actor_doc) = fetch_json(state, actor_uri, instance_signer.as_ref(), &budget).await
-    else {
-        return;
-    };
-    let Some(collection_url) = collection_field(&actor_doc, kind) else {
-        return;
-    };
-    if same_origin_url(&collection_url, actor_uri).is_none() {
-        return;
-    }
-
-    let uris = collect_actor_uris(
+    let direct_url = format!("{}/{kind}", actor_uri.trim_end_matches('/'));
+    let mut uris = collect_actor_uris(
         state,
-        &collection_url,
+        &direct_url,
         actor_uri,
         instance_signer.as_ref(),
         &budget,
     )
     .await;
     if uris.is_empty() {
+        if let Some(actor_doc) =
+            fetch_json(state, actor_uri, instance_signer.as_ref(), &budget).await
+        {
+            if let Some(collection_url) = collection_field(&actor_doc, kind) {
+                if collection_url != direct_url
+                    && same_origin_url(&collection_url, actor_uri).is_some()
+                {
+                    uris = collect_actor_uris(
+                        state,
+                        &collection_url,
+                        actor_uri,
+                        instance_signer.as_ref(),
+                        &budget,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    if uris.is_empty() {
         return;
     }
 
+    // Resolve actor URIs with bounded concurrency (max 6 in flight) and skip network
+    // fetches for actors already present in Postgres.
+    const MAX_CONCURRENCY: usize = 6;
+    let mut join_set = tokio::task::JoinSet::new();
     for uri in uris.into_iter().take(MAX_ITEMS) {
-        let Some(left) = budget.left() else {
+        if budget.left().is_none() {
             break;
-        };
-        let resolved = tokio::time::timeout(
-            left,
-            crate::activitypub::ensure_remote_actor_guarded(state, &uri),
-        )
-        .await;
-        let Ok(Ok(peer)) = resolved else {
-            continue;
-        };
-        if peer.id == account.id {
-            continue;
         }
-        let (follower_id, target_id) = if followers {
-            (&peer.id, &account.id)
-        } else {
-            (&account.id, &peer.id)
-        };
-        let _ = nodus_server_store::social::follow(
-            state.store().pool(),
-            follower_id,
-            target_id,
-            true,
-            false,
-        )
-        .await;
+        while join_set.len() >= MAX_CONCURRENCY {
+            let _ = join_set.join_next().await;
+        }
+        let state = state.clone();
+        let target_account_id = account.id.clone();
+        let remaining = budget.left().unwrap_or(Duration::from_millis(500));
+        join_set.spawn(async move {
+            let peer = match nodus_server_store::accounts::by_uri(state.store().pool(), &uri).await
+            {
+                Ok(Some(existing)) => existing,
+                _ => {
+                    let resolved = tokio::time::timeout(
+                        remaining,
+                        crate::activitypub::ensure_remote_actor_guarded(&state, &uri),
+                    )
+                    .await;
+                    match resolved {
+                        Ok(Ok(row)) => row,
+                        _ => return,
+                    }
+                }
+            };
+            if peer.id == target_account_id {
+                return;
+            }
+            let (follower_id, target_id) = if followers {
+                (&peer.id, &target_account_id)
+            } else {
+                (&target_account_id, &peer.id)
+            };
+            let _ = nodus_server_store::social::follow(
+                state.store().pool(),
+                follower_id,
+                target_id,
+                true,
+                false,
+            )
+            .await;
+        });
     }
+    while join_set.join_next().await.is_some() {}
 }
 
 async fn fetch_json(
