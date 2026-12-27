@@ -12,12 +12,14 @@
 //! account read twice is never stored twice.
 
 mod actor;
+mod graph;
 mod misskey;
 mod outbox;
 #[cfg(test)]
 mod tests;
 mod thread;
 
+pub(crate) use graph::refresh_follow_list;
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
 pub(crate) use thread::prepare_thread;
 

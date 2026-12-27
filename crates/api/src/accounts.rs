@@ -646,6 +646,9 @@ async fn follow_list(
         return Err(ApiError::not_found("Record not found"));
     }
     let params = query.params()?;
+    if target.domain.is_some() && params.max_id.is_none() {
+        crate::backfill::refresh_follow_list(&state, &target, followers).await;
+    }
     let size = PageSize::clamp(params.limit, nodus_server_core::limits::PAGE_MAX_ACCOUNTS);
     let page =
         nodus_server_store::accounts::follow_page(state.store().pool(), &id, followers, params)
