@@ -84,6 +84,12 @@ pub async fn prune_media_in(store: &Store, media_root: &Path, variants_root: &Pa
     if let Err(error) = auth.delete_expired_sessions().await {
         tracing::warn!(%error, "could not prune expired auth sessions");
     }
+    if let Err(error) = auth
+        .prune_known_networks(nodus_auth::security::KNOWN_NETWORK_RETENTION_DAYS)
+        .await
+    {
+        tracing::warn!(%error, "could not prune stale known login networks");
+    }
     if let Err(error) = auth.delete_expired_codes().await {
         tracing::warn!(%error, "could not prune expired oauth codes");
     }

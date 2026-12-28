@@ -107,6 +107,10 @@ pub struct SessionAccount {
     pub username: String,
     pub display_name: String,
     pub admin: bool,
+    pub suspicious: bool,
+    pub suspicious_reason: Option<String>,
+    pub verified_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +132,8 @@ pub struct AuthorizationCode {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     pub code_challenge: String,
+    pub suspicious: bool,
+    pub suspicious_reason: Option<String>,
 }
 
 pub trait AuthStore: Clone + Send + Sync + 'static {
@@ -166,6 +172,55 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         ip: Option<&str>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_session_with_security(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+        expires_at: DateTime<Utc>,
+        user_agent: &str,
+        ip: Option<&str>,
+        device_family: &str,
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
+        verified_at: Option<DateTime<Utc>>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn known_networks(
+        &self,
+        account_id: &str,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, Error>> + Send;
+
+    fn recent_active_prefixes(
+        &self,
+        account_id: &str,
+        within_minutes: i64,
+    ) -> impl Future<Output = Result<Vec<String>, Error>> + Send;
+
+    fn record_known_network(
+        &self,
+        account_id: &str,
+        ip_prefix: &str,
+        device_family: &str,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn verify_session(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn has_other_suspicious_session(
+        &self,
+        account_id: &str,
+        current_token_hash: &str,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    fn enqueue_security_alert(
+        &self,
+        message: &nodus_mail::Message,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     fn session_account(
         &self,
         token_hash: &str,
@@ -185,6 +240,20 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         expires_at: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_code_with_security(
+        &self,
+        code_hash: &str,
+        app_id: &str,
+        account_id: &str,
+        redirect_uri: &str,
+        scopes: &[String],
+        code_challenge: &str,
+        expires_at: DateTime<Utc>,
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     fn consume_code(
         &self,
         code_hash: &str,
@@ -196,6 +265,16 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         app_id: &str,
         account_id: &str,
         scopes: &[String],
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn issue_token_with_security(
+        &self,
+        token_hash: &str,
+        app_id: &str,
+        account_id: &str,
+        scopes: &[String],
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn revoke_token(&self, token_hash: &str) -> impl Future<Output = Result<(), Error>> + Send;
@@ -556,7 +635,23 @@ impl PgAuthStore {
             username: username.to_owned(),
             display_name: username.to_owned(),
             admin: false,
+            suspicious: false,
+            suspicious_reason: None,
+            verified_at: Some(Utc::now()),
+            created_at: Utc::now(),
         })
+    }
+
+    /// Deletes stale entries from `account_known_network`.
+    pub async fn prune_known_networks(&self, retention_days: i64) -> Result<u64, Error> {
+        let result = sqlx::query(
+            "DELETE FROM account_known_network \
+             WHERE last_seen_at < now() - ($1::bigint * interval '1 day')",
+        )
+        .bind(retention_days)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Deletes expired `OAuth` authorization codes and returns the number of rows removed.
@@ -744,10 +839,29 @@ impl AuthStore for PgAuthStore {
         user_agent: &str,
         ip: Option<&str>,
     ) -> Result<(), Error> {
+        self.create_session_with_security(
+            token_hash, account_id, expires_at, user_agent, ip, "", false, None, None,
+        )
+        .await
+    }
+
+    async fn create_session_with_security(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+        expires_at: DateTime<Utc>,
+        user_agent: &str,
+        ip: Option<&str>,
+        device_family: &str,
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
+        verified_at: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
         sqlx::query(
             "INSERT INTO auth_session \
-                 (id, account_id, token_hash, expires_at, user_agent, ip, last_used_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, now())",
+                 (id, account_id, token_hash, expires_at, user_agent, ip, last_used_at, \
+                  device_family, suspicious, suspicious_reason, verified_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, now(), $7, $8, $9, $10)",
         )
         .bind(new_id())
         .bind(account_id)
@@ -755,8 +869,123 @@ impl AuthStore for PgAuthStore {
         .bind(expires_at)
         .bind(user_agent)
         .bind(ip)
+        .bind(device_family)
+        .bind(suspicious)
+        .bind(suspicious_reason)
+        .bind(verified_at)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn known_networks(&self, account_id: &str) -> Result<Vec<(String, String)>, Error> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT ip_prefix, device_family FROM account_known_network WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn recent_active_prefixes(
+        &self,
+        account_id: &str,
+        within_minutes: i64,
+    ) -> Result<Vec<String>, Error> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT ip FROM auth_session \
+             WHERE account_id = $1 AND ip IS NOT NULL AND expires_at > now() \
+               AND COALESCE(last_used_at, created_at) > now() - ($2::bigint * interval '1 minute')",
+        )
+        .bind(account_id)
+        .bind(within_minutes)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn record_known_network(
+        &self,
+        account_id: &str,
+        ip_prefix: &str,
+        device_family: &str,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO account_known_network (account_id, ip_prefix, device_family, first_seen_at, last_seen_at) \
+             VALUES ($1, $2, $3, now(), now()) \
+             ON CONFLICT (account_id, ip_prefix, device_family) \
+             DO UPDATE SET last_seen_at = now()",
+        )
+        .bind(account_id)
+        .bind(ip_prefix)
+        .bind(device_family)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn verify_session(&self, token_hash: &str, account_id: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, (Option<String>, String, DateTime<Utc>)>(
+            "UPDATE auth_session \
+             SET suspicious = false, suspicious_reason = NULL, verified_at = now() \
+             WHERE token_hash = $1 AND account_id = $2 \
+             RETURNING ip, device_family, created_at",
+        )
+        .bind(token_hash)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((ip_prefix, device_family, created_at)) = row {
+            if let Some(prefix) = ip_prefix.as_deref() {
+                sqlx::query(
+                    "INSERT INTO account_known_network (account_id, ip_prefix, device_family, first_seen_at, last_seen_at) \
+                     VALUES ($1, $2, $3, now(), now()) \
+                     ON CONFLICT (account_id, ip_prefix, device_family) \
+                     DO UPDATE SET last_seen_at = now()",
+                )
+                .bind(account_id)
+                .bind(prefix)
+                .bind(&device_family)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE oauth_token SET suspicious = false, suspicious_reason = NULL \
+                 WHERE account_id = $1 AND suspicious = true AND created_at >= $2",
+            )
+            .bind(account_id)
+            .bind(created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn has_other_suspicious_session(
+        &self,
+        account_id: &str,
+        current_token_hash: &str,
+    ) -> Result<bool, Error> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 FROM auth_session \
+                WHERE account_id = $1 AND token_hash <> $2 AND expires_at > now() \
+                  AND suspicious = true AND verified_at IS NULL \
+                  AND created_at > now() - interval '24 hours' \
+            )",
+        )
+        .bind(account_id)
+        .bind(current_token_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    async fn enqueue_security_alert(&self, message: &nodus_mail::Message) -> Result<(), Error> {
+        outbox::enqueue(&self.pool, message).await?;
         Ok(())
     }
 
@@ -776,8 +1005,21 @@ impl AuthStore for PgAuthStore {
         .execute(&self.pool)
         .await;
 
-        let row = sqlx::query_as::<_, (String, String, String, bool)>(
-            "SELECT a.id, a.username::text, a.display_name, a.admin \
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                bool,
+                bool,
+                Option<String>,
+                Option<DateTime<Utc>>,
+                DateTime<Utc>,
+            ),
+        >(
+            "SELECT a.id, a.username::text, a.display_name, a.admin, \
+                    s.suspicious, s.suspicious_reason, s.verified_at, s.created_at \
              FROM auth_session s JOIN account a ON a.id = s.account_id \
              WHERE s.token_hash = $1 AND s.expires_at > now() AND a.suspended_at IS NULL \
                AND a.deleted_at IS NULL AND a.approved",
@@ -786,11 +1028,24 @@ impl AuthStore for PgAuthStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
-            |(account_id, username, display_name, admin)| SessionAccount {
+            |(
                 account_id,
                 username,
                 display_name,
                 admin,
+                suspicious,
+                suspicious_reason,
+                verified_at,
+                created_at,
+            )| SessionAccount {
+                account_id,
+                username,
+                display_name,
+                admin,
+                suspicious,
+                suspicious_reason,
+                verified_at,
+                created_at,
             },
         ))
     }
@@ -813,9 +1068,36 @@ impl AuthStore for PgAuthStore {
         code_challenge: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<(), Error> {
+        self.create_code_with_security(
+            code_hash,
+            app_id,
+            account_id,
+            redirect_uri,
+            scopes,
+            code_challenge,
+            expires_at,
+            false,
+            None,
+        )
+        .await
+    }
+
+    async fn create_code_with_security(
+        &self,
+        code_hash: &str,
+        app_id: &str,
+        account_id: &str,
+        redirect_uri: &str,
+        scopes: &[String],
+        code_challenge: &str,
+        expires_at: DateTime<Utc>,
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
+    ) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO oauth_code (id, app_id, account_id, code_hash, redirect_uri, scopes, code_challenge, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO oauth_code \
+                 (id, app_id, account_id, code_hash, redirect_uri, scopes, code_challenge, expires_at, suspicious, suspicious_reason) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(new_id())
         .bind(app_id)
@@ -825,25 +1107,51 @@ impl AuthStore for PgAuthStore {
         .bind(scopes)
         .bind(code_challenge)
         .bind(expires_at)
+        .bind(suspicious)
+        .bind(suspicious_reason)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn consume_code(&self, code_hash: &str) -> Result<Option<AuthorizationCode>, Error> {
-        let row = sqlx::query_as::<_, (String, String, String, bool, String, Vec<String>, String)>(
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                bool,
+                String,
+                Vec<String>,
+                String,
+                bool,
+                Option<String>,
+            ),
+        >(
             "UPDATE oauth_code c SET consumed_at = now() \
              FROM account a \
              WHERE c.code_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > now() \
                AND a.id = c.account_id AND a.suspended_at IS NULL AND a.deleted_at IS NULL \
                AND a.approved \
-             RETURNING c.id, c.app_id, c.account_id, a.admin, c.redirect_uri, c.scopes, c.code_challenge",
+             RETURNING c.id, c.app_id, c.account_id, a.admin, c.redirect_uri, c.scopes, \
+                       c.code_challenge, c.suspicious, c.suspicious_reason",
         )
         .bind(code_hash)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
-            |(id, app_id, account_id, account_admin, redirect_uri, scopes, code_challenge)| {
+            |(
+                id,
+                app_id,
+                account_id,
+                account_admin,
+                redirect_uri,
+                scopes,
+                code_challenge,
+                suspicious,
+                suspicious_reason,
+            )| {
                 AuthorizationCode {
                     id,
                     app_id,
@@ -852,6 +1160,8 @@ impl AuthStore for PgAuthStore {
                     redirect_uri,
                     scopes,
                     code_challenge,
+                    suspicious,
+                    suspicious_reason,
                 }
             },
         ))
@@ -864,14 +1174,31 @@ impl AuthStore for PgAuthStore {
         account_id: &str,
         scopes: &[String],
     ) -> Result<(), Error> {
+        self.issue_token_with_security(token_hash, app_id, account_id, scopes, false, None)
+            .await
+    }
+
+    async fn issue_token_with_security(
+        &self,
+        token_hash: &str,
+        app_id: &str,
+        account_id: &str,
+        scopes: &[String],
+        suspicious: bool,
+        suspicious_reason: Option<&str>,
+    ) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO oauth_token (id, app_id, account_id, token_hash, scopes) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO oauth_token \
+                 (id, app_id, account_id, token_hash, scopes, suspicious, suspicious_reason) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(new_id())
         .bind(app_id)
         .bind(account_id)
         .bind(token_hash)
         .bind(scopes)
+        .bind(suspicious)
+        .bind(suspicious_reason)
         .execute(&self.pool)
         .await?;
         Ok(())

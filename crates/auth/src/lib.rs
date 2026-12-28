@@ -41,6 +41,7 @@ pub mod outbox;
 mod password_reset;
 mod password_reset_mail;
 mod password_reset_pages;
+pub mod security;
 pub mod store;
 pub mod totp;
 
@@ -299,6 +300,10 @@ pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
         .route("/auth/account", get(account_page::<S>))
         .route("/auth/account/password", post(change_password_submit::<S>))
         .route(
+            "/auth/account/verify-session",
+            post(verify_session_submit::<S>),
+        )
+        .route(
             "/auth/2fa",
             get(two_factor_entry::<S>).post(two_factor_submit::<S>),
         )
@@ -475,7 +480,7 @@ async fn login_submit<S: AuthStore>(
             .into_response();
     }
 
-    let Ok(cookie) = issue_session(&state, &credential.account_id, &headers, peer).await else {
+    let Ok(cookie) = issue_session(&state, &credential.account_id, &headers, peer, false).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "session could not be stored",
@@ -494,22 +499,123 @@ async fn issue_session<S: AuthStore>(
     account_id: &str,
     headers: &HeaderMap,
     peer: Peer,
+    used_2fa: bool,
 ) -> Result<Cookie<'static>, ()> {
     let session = opaque_token();
     let expiry = Utc::now() + Duration::days(SESSION_DAYS);
     let (user_agent, ip) = session_device(headers, peer.0);
+    let device = security::device_family(&user_agent);
+    let known = state
+        .store
+        .known_networks(account_id)
+        .await
+        .unwrap_or_default();
+    let recent_prefixes = state
+        .store
+        .recent_active_prefixes(account_id, security::RAPID_JUMP_MINUTES)
+        .await
+        .unwrap_or_default();
+    let analysis =
+        security::analyze_login(&known, &recent_prefixes, ip.as_deref(), &device, used_2fa);
+    let verified_at = (!analysis.suspicious).then(Utc::now);
     state
         .store
-        .create_session(
+        .create_session_with_security(
             &token_hash(&session),
             account_id,
             expiry,
             &user_agent,
             ip.as_deref(),
+            &device,
+            analysis.suspicious,
+            analysis.reason,
+            verified_at,
         )
         .await
         .map_err(|_| ())?;
+    if !analysis.suspicious {
+        if let Some(prefix) = ip.as_deref() {
+            let _ = state
+                .store
+                .record_known_network(account_id, prefix, &device)
+                .await;
+        }
+    }
+    if analysis.notify_user {
+        let reason_code = analysis.reason.unwrap_or("unrecognized_sign_in");
+        tracing::warn!(
+            account_id = %account_id,
+            suspicious = analysis.suspicious,
+            reason = reason_code,
+            device = %device,
+            ip_prefix = ?ip,
+            "new login network or device detected"
+        );
+        if let Some(mail) = state.email_confirmation.as_ref() {
+            if let Ok(Some(overview)) = state.store.account_overview(account_id).await {
+                if let Some(to) = overview.email {
+                    let message = security_alert_message(
+                        &mail.base_url,
+                        &overview.username,
+                        &to,
+                        &device,
+                        ip.as_deref(),
+                        reason_code,
+                        analysis.suspicious,
+                    );
+                    if let Err(error) = state.store.enqueue_security_alert(&message).await {
+                        tracing::warn!(%error, "could not queue login security alert");
+                    }
+                }
+            }
+        }
+    }
     Ok(session_cookie(session, expiry, state.config.secure_cookies))
+}
+
+fn security_alert_message(
+    base_url: &str,
+    username: &str,
+    email: &str,
+    device: &str,
+    ip_prefix: Option<&str>,
+    reason: &str,
+    quarantined: bool,
+) -> nodus_mail::Message {
+    let sessions_link = format!("{}/settings/sessions", base_url.trim_end_matches('/'));
+    let reason_text = security::reason_label(reason);
+    let network_text = ip_prefix.unwrap_or("unknown network");
+    let quarantine_line = if quarantined {
+        "For your protection, revoking other sessions or apps is temporarily blocked from this sign-in for 24 hours until you confirm it."
+    } else {
+        "If this was you, no action is needed."
+    };
+    let subject = "New sign-in to your Nodus account".to_owned();
+    let text = format!(
+        "Hello @{username},\n\nWe noticed a sign-in to your account:\n\n\
+         Reason: {reason_text}\nDevice: {device}\nNetwork: {network_text}\n\n\
+         {quarantine_line}\n\nReview active sessions:\n{sessions_link}\n"
+    );
+    let username_html = escape_html(username);
+    let reason_html = escape_html(reason_text);
+    let device_html = escape_html(device);
+    let network_html = escape_html(network_text);
+    let quarantine_html = escape_html(quarantine_line);
+    let html = format!(
+        "<!doctype html><html><body>\
+         <p>Hello @{username_html},</p>\
+         <p>We noticed a sign-in to your account:</p>\
+         <ul><li>Reason: {reason_html}</li><li>Device: {device_html}</li><li>Network: {network_html}</li></ul>\
+         <p>{quarantine_html}</p>\
+         <p><a href=\"{sessions_link}\">Review active sessions</a></p>\
+         </body></html>"
+    );
+    nodus_mail::Message {
+        to: email.to_owned(),
+        subject,
+        text,
+        html: Some(html),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -754,14 +860,19 @@ async fn register_submit<S: AuthStore>(
     let session = opaque_token();
     let expiry = Utc::now() + Duration::days(SESSION_DAYS);
     let (user_agent, ip) = session_device(&headers, peer.0);
+    let device = security::device_family(&user_agent);
     if state
         .store
-        .create_session(
+        .create_session_with_security(
             &token_hash(&session),
             &account.account_id,
             expiry,
             &user_agent,
             ip.as_deref(),
+            &device,
+            false,
+            None,
+            Some(Utc::now()),
         )
         .await
         .is_err()
@@ -771,6 +882,12 @@ async fn register_submit<S: AuthStore>(
             "session could not be stored",
         )
             .into_response();
+    }
+    if let Some(prefix) = ip.as_deref() {
+        let _ = state
+            .store
+            .record_known_network(&account.account_id, prefix, &device)
+            .await;
     }
     tracing::info!(username = %account.username, "account registered");
 
@@ -1211,7 +1328,7 @@ async fn two_factor_submit_form<S: AuthStore>(
         )
             .into_response();
     }
-    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer).await else {
+    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer, true).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "session could not be stored",
@@ -1305,7 +1422,7 @@ async fn two_factor_submit_json<S: AuthStore>(
         )
             .into_response();
     }
-    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer).await else {
+    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer, true).await else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "session_could_not_be_stored",
@@ -2046,6 +2163,16 @@ async fn load_account_view_data<S: AuthStore>(
     (overview, two_factor_enabled, recovery_codes_remaining)
 }
 
+#[derive(Debug, Deserialize)]
+struct VerifySessionForm {
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    csrf_token: String,
+}
+
 async fn account_page<S: AuthStore>(
     State(state): State<AppState<S>>,
     Query(query): Query<AccountQuery>,
@@ -2060,6 +2187,7 @@ async fn account_page<S: AuthStore>(
     let notice = match query.notice.as_deref() {
         Some("password_changed") => Some("Password updated."),
         Some("two_factor_disabled") => Some("Two-factor authentication turned off."),
+        Some("session_verified") => Some("This session is now confirmed."),
         _ => None,
     };
     let account_mismatch = query.account.as_deref().and_then(|hint| {
@@ -2067,6 +2195,23 @@ async fn account_page<S: AuthStore>(
         (!expected.is_empty() && !overview.username.eq_ignore_ascii_case(expected))
             .then_some(expected)
     });
+    let current_quarantined = security::is_quarantined(
+        account.suspicious,
+        account.verified_at,
+        account.created_at,
+        Utc::now(),
+    );
+    let suspicious_reason = current_quarantined
+        .then_some(account.suspicious_reason.as_deref())
+        .flatten();
+    let other_suspicious = match jar.get(SESSION_COOKIE).map(Cookie::value) {
+        Some(cookie) => state
+            .store
+            .has_other_suspicious_session(&account.account_id, &token_hash(cookie))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     (
         jar,
         Html(render_account(AccountView {
@@ -2077,8 +2222,157 @@ async fn account_page<S: AuthStore>(
             notice,
             error: None,
             account_mismatch,
+            current_quarantined,
+            suspicious_reason,
+            other_suspicious,
             csrf_token: &csrf_token,
         })),
+    )
+        .into_response()
+}
+
+async fn verify_session_submit<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    jar: CookieJar,
+    Form(form): Form<VerifySessionForm>,
+) -> Response {
+    let Some(account) = current_account(&state, &jar).await else {
+        return Redirect::to(&with_return("/auth/login", Some("/auth/account"))).into_response();
+    };
+    if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
+        return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
+    }
+    let Some(cookie_value) = jar.get(SESSION_COOKIE).map(Cookie::value).map(str::to_owned) else {
+        return Redirect::to(&with_return("/auth/login", Some("/auth/account"))).into_response();
+    };
+    let credential = state
+        .store
+        .credential_by_account(&account.account_id)
+        .await
+        .ok()
+        .flatten();
+    let totp = state
+        .store
+        .totp_state(&account.account_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|totp| totp.confirmed);
+
+    if credential.is_none() && totp.is_none() {
+        return render_account_error(
+            &state,
+            jar,
+            &account,
+            "No password or authenticator is configured to confirm this session.",
+        )
+        .await;
+    }
+    if credential.is_some() && !verify_login_password(credential.as_ref(), &form.current_password) {
+        return render_account_error(
+            &state,
+            jar,
+            &account,
+            "Your current password is incorrect.",
+        )
+        .await;
+    }
+    if let Some(totp_state) = totp.as_ref() {
+        let code = form.code.trim();
+        if code.is_empty() {
+            return render_account_error(
+                &state,
+                jar,
+                &account,
+                "Enter a code from your authenticator app or a recovery code.",
+            )
+            .await;
+        }
+        match spend_factor_attempt(&state, &account.account_id, totp_state, code, true).await {
+            FactorCodeAttempt::Accepted => {}
+            FactorCodeAttempt::Wrong => {
+                return render_account_error(
+                    &state,
+                    jar,
+                    &account,
+                    "That authenticator or recovery code did not match.",
+                )
+                .await;
+            }
+            FactorCodeAttempt::Locked(locked_until) => return too_many_codes(locked_until),
+            FactorCodeAttempt::Unavailable => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "attempt budget unavailable",
+                )
+                    .into_response();
+            }
+        }
+    }
+    if state
+        .store
+        .verify_session(&token_hash(&cookie_value), &account.account_id)
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session could not be verified",
+        )
+            .into_response();
+    }
+    let rotated_csrf = csrf_cookie(opaque_token(), state.config.secure_cookies);
+    (
+        jar.add(rotated_csrf),
+        Redirect::to("/auth/account?notice=session_verified"),
+    )
+        .into_response()
+}
+
+async fn render_account_error<S: AuthStore>(
+    state: &AppState<S>,
+    jar: CookieJar,
+    account: &SessionAccount,
+    message: &str,
+) -> Response {
+    let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+    let (overview, two_factor_enabled, recovery_codes_remaining) =
+        load_account_view_data(state, account).await;
+    let current_quarantined = security::is_quarantined(
+        account.suspicious,
+        account.verified_at,
+        account.created_at,
+        Utc::now(),
+    );
+    let suspicious_reason = current_quarantined
+        .then_some(account.suspicious_reason.as_deref())
+        .flatten();
+    let other_suspicious = match jar.get(SESSION_COOKIE).map(Cookie::value) {
+        Some(cookie) => state
+            .store
+            .has_other_suspicious_session(&account.account_id, &token_hash(cookie))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    (
+        jar,
+        (
+            StatusCode::BAD_REQUEST,
+            Html(render_account(AccountView {
+                domain: &state.config.domain,
+                overview: &overview,
+                two_factor_enabled,
+                recovery_codes_remaining,
+                notice: None,
+                error: Some(message),
+                account_mismatch: None,
+                current_quarantined,
+                suspicious_reason,
+                other_suspicious,
+                csrf_token: &csrf_token,
+            })),
+        ),
     )
         .into_response()
 }
@@ -2101,48 +2395,11 @@ async fn change_password_submit<S: AuthStore>(
         .ok()
         .flatten();
     if !verify_login_password(credential.as_ref(), &form.current_password) {
-        let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
-        let (overview, two_factor_enabled, recovery_codes_remaining) =
-            load_account_view_data(&state, &account).await;
-        return (
-            jar,
-            (
-                StatusCode::BAD_REQUEST,
-                Html(render_account(AccountView {
-                    domain: &state.config.domain,
-                    overview: &overview,
-                    two_factor_enabled,
-                    recovery_codes_remaining,
-                    notice: None,
-                    error: Some("Your current password is incorrect."),
-                    account_mismatch: None,
-                    csrf_token: &csrf_token,
-                })),
-            ),
-        )
-            .into_response();
+        return render_account_error(&state, jar, &account, "Your current password is incorrect.")
+            .await;
     }
     if let Err(message) = validated_password(&form.password, &form.password_confirmation) {
-        let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
-        let (overview, two_factor_enabled, recovery_codes_remaining) =
-            load_account_view_data(&state, &account).await;
-        return (
-            jar,
-            (
-                StatusCode::BAD_REQUEST,
-                Html(render_account(AccountView {
-                    domain: &state.config.domain,
-                    overview: &overview,
-                    two_factor_enabled,
-                    recovery_codes_remaining,
-                    notice: None,
-                    error: Some(message),
-                    account_mismatch: None,
-                    csrf_token: &csrf_token,
-                })),
-            ),
-        )
-            .into_response();
+        return render_account_error(&state, jar, &account, message).await;
     }
     let Ok(password_hash) = hash_password(&form.password) else {
         return (
@@ -2179,6 +2436,9 @@ struct AccountView<'a> {
     notice: Option<&'a str>,
     error: Option<&'a str>,
     account_mismatch: Option<&'a str>,
+    current_quarantined: bool,
+    suspicious_reason: Option<&'a str>,
+    other_suspicious: bool,
     csrf_token: &'a str,
 }
 
@@ -2212,6 +2472,15 @@ fn render_account(view: AccountView<'_>) -> String {
         "Set up two-factor"
     };
     let csrf_token = view.csrf_token.to_owned();
+    let verify_csrf_token = csrf_token.clone();
+    let current_quarantined = view.current_quarantined;
+    let suspicious_detail = view
+        .suspicious_reason
+        .map(security::reason_label)
+        .unwrap_or("Unrecognized sign-in")
+        .to_owned();
+    let other_suspicious = view.other_suspicious;
+    let needs_totp = view.two_factor_enabled;
     shell(
         "Account · Nodus",
         Some(("/home".to_owned(), "Back to Nodus".to_owned())),
@@ -2222,6 +2491,56 @@ fn render_account(view: AccountView<'_>) -> String {
                 {admin.then(|| view! { <span>" · Administrator"</span> })}
             </p>
             <p class="muted">{email_line}</p>
+            {current_quarantined.then(|| {
+                view! {
+                    <section class="alert" role="alert">
+                        <p>
+                            <strong>"Confirm this session: "</strong>
+                            {suspicious_detail}
+                            ". Revoking other sessions or apps is temporarily paused from this sign-in for 24 hours."
+                        </p>
+                        <form method="post" action="/auth/account/verify-session">
+                            <input type="hidden" name="csrf_token" value=verify_csrf_token/>
+                            {has_password.then(|| {
+                                view! {
+                                    <div class="field">
+                                        <label for="verify_password">"Current password"</label>
+                                        <input
+                                            id="verify_password"
+                                            name="current_password"
+                                            type="password"
+                                            autocomplete="current-password"
+                                            required
+                                        />
+                                    </div>
+                                }
+                            })}
+                            {needs_totp.then(|| {
+                                view! {
+                                    <div class="field">
+                                        <label for="verify_code">"Authenticator or recovery code"</label>
+                                        <input
+                                            id="verify_code"
+                                            name="code"
+                                            autocomplete="one-time-code"
+                                            required
+                                        />
+                                    </div>
+                                }
+                            })}
+                            <button type="submit">"Confirm this session"</button>
+                        </form>
+                    </section>
+                }
+            })}
+            {other_suspicious.then(|| {
+                view! {
+                    <div class="alert" role="status">
+                        "Another active session came from an unrecognized network or device. "
+                        <a href="/settings/sessions">"Review active sessions"</a>
+                    </div>
+                }
+            })}
             {mismatch.map(|message| {
                 view! {
                     <div class="alert" role="status">
@@ -2496,9 +2815,18 @@ async fn authorize<S: AuthStore>(
     {
         let code = opaque_token();
         let expires = Utc::now() + Duration::minutes(CODE_MINUTES);
+        let quarantined = security::is_quarantined(
+            account.suspicious,
+            account.verified_at,
+            account.created_at,
+            Utc::now(),
+        );
+        let suspicious_reason = quarantined
+            .then_some(account.suspicious_reason.as_deref())
+            .flatten();
         if state
             .store
-            .create_code(
+            .create_code_with_security(
                 &token_hash(&code),
                 &app.id,
                 &account.account_id,
@@ -2506,6 +2834,8 @@ async fn authorize<S: AuthStore>(
                 &request.scopes,
                 &request.code_challenge,
                 expires,
+                quarantined,
+                suspicious_reason,
             )
             .await
             .is_err()
@@ -2601,9 +2931,18 @@ async fn consent<S: AuthStore>(
 
     let code = opaque_token();
     let expires = Utc::now() + Duration::minutes(CODE_MINUTES);
+    let quarantined = security::is_quarantined(
+        account.suspicious,
+        account.verified_at,
+        account.created_at,
+        Utc::now(),
+    );
+    let suspicious_reason = quarantined
+        .then_some(account.suspicious_reason.as_deref())
+        .flatten();
     if state
         .store
-        .create_code(
+        .create_code_with_security(
             &token_hash(&code),
             &app.id,
             &account.account_id,
@@ -2611,6 +2950,8 @@ async fn consent<S: AuthStore>(
             &scopes,
             &form.code_challenge,
             expires,
+            quarantined,
+            suspicious_reason,
         )
         .await
         .is_err()
@@ -2698,11 +3039,13 @@ async fn token<S: AuthStore>(
     let access_token = opaque_token();
     if state
         .store
-        .issue_token(
+        .issue_token_with_security(
             &token_hash(&access_token),
             &stored.app_id,
             &stored.account_id,
             &stored.scopes,
+            stored.suspicious,
+            stored.suspicious_reason.as_deref(),
         )
         .await
         .is_err()
@@ -3318,11 +3661,16 @@ mod tests {
             notice: Some("Password updated."),
             error: None,
             account_mismatch: Some("bob"),
+            current_quarantined: true,
+            suspicious_reason: Some("new_network_and_device"),
+            other_suspicious: true,
             csrf_token: "csrf-1",
         });
         assert!(html.contains("@alice@social.test"));
         assert!(html.contains("alice@social.test (confirmed)"));
         assert!(html.contains("action=\"/auth/account/password\""));
+        assert!(html.contains("action=\"/auth/account/verify-session\""));
+        assert!(html.contains("Review active sessions"));
         assert!(html.contains("href=\"/auth/2fa/enroll\""));
         assert!(html.contains("href=\"/settings/sessions\""));
         assert!(html.contains("href=\"/auth/login?return_to=%2Fauth%2Faccount\""));
@@ -3363,6 +3711,10 @@ mod tests {
             username: "alice".to_owned(),
             display_name: "Alice".to_owned(),
             admin: false,
+            suspicious: false,
+            suspicious_reason: None,
+            verified_at: Some(Utc::now()),
+            created_at: Utc::now(),
         };
         let html = render_consent("App", &request, &account, "csrf-3", "client_id=cid&state=st");
         assert!(html.contains("Switch account"));

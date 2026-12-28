@@ -44,6 +44,9 @@ struct SessionDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     ip: Option<String>,
     current: bool,
+    suspicious: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspicious_reason: Option<String>,
 }
 
 /// The digest of the login cookie on this request, if it carries one.
@@ -51,6 +54,42 @@ fn cookie_digest(headers: &HeaderMap) -> Option<String> {
     CookieJar::from_headers(headers)
         .get(nodus_auth::SESSION_COOKIE)
         .map(|cookie| token_digest(cookie.value()))
+}
+
+fn bearer_digest(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(token_digest)
+}
+
+async fn ensure_revocation_allowed(
+    state: &AppState,
+    account_id: &str,
+    headers: &HeaderMap,
+    peer: &crate::auth::Peer,
+) -> ApiResult<()> {
+    let caller_ip_prefix = peer
+        .0
+        .map(|address| nodus_auth::network_prefix(address.ip()));
+    let reason = sessions::revocation_block_reason(
+        state.store().pool(),
+        account_id,
+        bearer_digest(headers).as_deref(),
+        cookie_digest(headers).as_deref(),
+        caller_ip_prefix.as_deref(),
+    )
+    .await?;
+    if let Some(reason) = reason {
+        tracing::warn!(
+            account_id = %account_id,
+            caller_ip_prefix = ?caller_ip_prefix,
+            "blocked suspicious session or authorization revocation"
+        );
+        return Err(ApiError::forbidden(reason));
+    }
+    Ok(())
 }
 
 /// The row the presented login cookie names, when it matches one of `rows`.
@@ -74,10 +113,17 @@ async fn list_sessions(
     let rows = sessions::list(state.store().pool(), &auth.0.account.id).await?;
     let current_id =
         current_session(&rows, cookie_digest(&headers).as_deref()).map(|row| row.id.clone());
+    let now = Utc::now();
     Ok(Json(
         rows.into_iter()
             .map(|row| {
                 let marked = current_id.as_deref() == Some(row.id.as_str());
+                let quarantined = nodus_auth::security::is_quarantined(
+                    row.suspicious,
+                    row.verified_at,
+                    row.created_at,
+                    now,
+                );
                 SessionDto {
                     current: marked,
                     id: row.id,
@@ -85,6 +131,8 @@ async fn list_sessions(
                     last_used_at: row.last_used_at,
                     user_agent: row.user_agent,
                     ip: row.ip,
+                    suspicious: quarantined,
+                    suspicious_reason: quarantined.then_some(row.suspicious_reason).flatten(),
                 }
             })
             .collect(),
@@ -94,9 +142,21 @@ async fn list_sessions(
 async fn revoke_session(
     State(state): State<AppState>,
     auth: Auth,
+    headers: HeaderMap,
+    peer: crate::auth::Peer,
     Path(id): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
     auth.require_scope("write:accounts")?;
+    let cookie = cookie_digest(&headers);
+    let is_self = if let Some(digest) = cookie.as_deref() {
+        let rows = sessions::list(state.store().pool(), &auth.0.account.id).await?;
+        current_session(&rows, Some(digest)).is_some_and(|row| row.id == id)
+    } else {
+        false
+    };
+    if !is_self {
+        ensure_revocation_allowed(&state, &auth.0.account.id, &headers, &peer).await?;
+    }
     if sessions::revoke(state.store().pool(), &auth.0.account.id, &id).await? {
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {
@@ -119,9 +179,11 @@ async fn revoke_sessions(
     State(state): State<AppState>,
     auth: Auth,
     headers: HeaderMap,
+    peer: crate::auth::Peer,
     Query(query): Query<RevokeSessionsQuery>,
 ) -> ApiResult<axum::http::StatusCode> {
     auth.require_scope("write:accounts")?;
+    ensure_revocation_allowed(&state, &auth.0.account.id, &headers, &peer).await?;
     match query.scope.as_deref() {
         None | Some("others") => {
             let rows = sessions::list(state.store().pool(), &auth.0.account.id).await?;
@@ -164,11 +226,7 @@ async fn list_authorizations(
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<AuthorizationDto>>> {
     auth.require_scope("read:accounts")?;
-    let digest = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(token_digest);
+    let digest = bearer_digest(&headers);
     let rows = apps::list_authorizations(state.store().pool(), &auth.0.account.id).await?;
     Ok(Json(
         rows.into_iter()
@@ -190,9 +248,22 @@ async fn list_authorizations(
 async fn revoke_authorization(
     State(state): State<AppState>,
     auth: Auth,
+    headers: HeaderMap,
+    peer: crate::auth::Peer,
     Path(id): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
     auth.require_scope("write:accounts")?;
+    let digest = bearer_digest(&headers);
+    let is_self = if let Some(digest) = digest.as_deref() {
+        let rows = apps::list_authorizations(state.store().pool(), &auth.0.account.id).await?;
+        rows.iter()
+            .any(|row| row.id == id && row.token_hash == digest)
+    } else {
+        false
+    };
+    if !is_self {
+        ensure_revocation_allowed(&state, &auth.0.account.id, &headers, &peer).await?;
+    }
     if apps::revoke_authorization(state.store().pool(), &auth.0.account.id, &id).await? {
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {

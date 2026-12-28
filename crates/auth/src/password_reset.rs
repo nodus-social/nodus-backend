@@ -210,7 +210,7 @@ pub async fn form_submit<S: AuthStore>(
     // The one session minted here is therefore the only surviving session for the
     // account; if minting fails, the account is left signed out everywhere, which is the
     // safe side of that failure.
-    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer).await else {
+    let Ok(cookie) = issue_session(&state, &account_id, &headers, peer, false).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "password changed, but a new session could not be stored",
