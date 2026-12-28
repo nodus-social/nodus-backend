@@ -67,6 +67,7 @@ pub mod sessions;
 pub mod state;
 pub mod statuses;
 pub mod streaming;
+pub mod openapi;
 pub mod style_public;
 pub mod suggestions;
 pub mod tags;
@@ -222,6 +223,7 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(discovery::router())
         .merge(preferences::router())
         .merge(push::router())
+        .merge(openapi::router())
         .merge(style_public::router())
         .merge(markers::router())
         .merge(polls::router())
