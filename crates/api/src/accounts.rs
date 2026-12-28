@@ -612,10 +612,24 @@ pub async fn lookup(
 
 #[derive(Debug, Deserialize)]
 pub struct FollowListQuery {
-    #[serde(flatten)]
-    pub page: PageQuery,
+    pub max_id: Option<String>,
+    pub since_id: Option<String>,
+    pub min_id: Option<String>,
+    pub limit: Option<u32>,
     /// Optional case-insensitive filter on `acct` or `display_name`.
     pub q: Option<String>,
+}
+
+impl FollowListQuery {
+    fn page_query(&self) -> PageQuery {
+        PageQuery {
+            max_id: self.max_id.clone(),
+            since_id: self.since_id.clone(),
+            min_id: self.min_id.clone(),
+            limit: self.limit,
+            local: None,
+        }
+    }
 }
 
 pub async fn followers(
@@ -653,7 +667,7 @@ async fn follow_list(
     if !crate::visibility::account_viewable(&state, &target, viewer).await? {
         return Err(ApiError::not_found("Record not found"));
     }
-    let params = query.page.params()?;
+    let params = query.page_query().params()?;
     if target.domain.is_some() && params.max_id.is_none() {
         crate::backfill::refresh_follow_list(&state, &target, followers).await;
     }
