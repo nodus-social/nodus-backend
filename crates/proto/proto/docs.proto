@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package nodus.docs;
+
+// Internal push-based OpenAPI registry.
+//
+// Service containers (nodus-api, nodus-auth, nodus-media, ...) push their
+// compile-time OpenAPI 3.1 spec to nodus-docs on startup, eliminating polling.
+service DocsRegistry {
+  // Push or renew a running container's OpenAPI spec lease.
+  rpc RegisterSpec(RegisterSpecRequest) returns (RegisterSpecResponse);
+
+  // Remove a container from the live fleet on graceful shutdown.
+  // Its spec remains in the historical archive.
+  rpc DeregisterInstance(DeregisterInstanceRequest) returns (DeregisterInstanceResponse);
+}
+
+message RegisterSpecRequest {
+  // Unique identifier for this container/replica (e.g. hostname or pod/container ID).
+  string instance_id = 1;
+  // Logical service name (e.g. "nodus-api", "nodus-auth", "nodus-media").
+  string service = 2;
+  // Build version (e.g. "0.1.0+b9d6b29").
+  string version = 3;
+  // Short git SHA of the binary.
+  string git_sha = 4;
+  // Full OpenAPI 3.1 JSON document.
+  string openapi_json = 5;
+  // Lease TTL in seconds; if not renewed before expiry, the instance is pruned from live fleet.
+  uint64 ttl_secs = 6;
+}
+
+message RegisterSpecResponse {
+  bool accepted = 1;
+  // True if another live replica of the same service is currently running a different version.
+  bool drift_detected = 2;
+}
+
+message DeregisterInstanceRequest {
+  string instance_id = 1;
+}
+
+message DeregisterInstanceResponse {
+  bool removed = 1;
+}

@@ -17,3 +17,9 @@ pub mod control {
 
     tonic::include_proto!("nodus.control");
 }
+
+pub mod docs {
+    #![allow(clippy::pedantic, clippy::result_large_err)]
+
+    tonic::include_proto!("nodus.docs");
+}

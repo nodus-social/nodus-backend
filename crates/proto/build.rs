@@ -7,10 +7,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .compile_protos(
-            &["proto/telemetry.proto", "proto/control.proto"],
+            &[
+                "proto/telemetry.proto",
+                "proto/control.proto",
+                "proto/docs.proto",
+            ],
             &["proto"],
         )?;
     println!("cargo:rerun-if-changed=proto/telemetry.proto");
     println!("cargo:rerun-if-changed=proto/control.proto");
+    println!("cargo:rerun-if-changed=proto/docs.proto");
     Ok(())
 }

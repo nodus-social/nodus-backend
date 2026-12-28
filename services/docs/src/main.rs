@@ -1,41 +1,49 @@
-//! `nodus-docs` — opt-in OpenAPI aggregator, fleet version-drift detector,
-//! automatic historical archive, and interactive Swagger UI.
+//! `nodus-docs` — opt-in, push-based internal gRPC OpenAPI aggregator,
+//! fleet version-drift detector, automatic historical archive, and Swagger UI.
 //!
-//! Operators who do not want to expose API documentation simply omit this
-//! container; backend services (`nodus-api`, `nodus-auth`, `nodus-media`) only
-//! serve lightweight compile-time JSON specs on `/openapi.json`.
+//! Zero polling: backend containers (`nodus-api`, `nodus-auth`, `nodus-media`, ...)
+//! push their compile-time OpenAPI 3.1 spec over internal gRPC (`DocsRegistry`)
+//! on startup and renew their lease periodically. Operators who do not want public
+//! API docs simply omit this container.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use nodus_server_proto::docs::docs_registry_server::{DocsRegistry, DocsRegistryServer};
+use nodus_server_proto::docs::{
+    DeregisterInstanceRequest, DeregisterInstanceResponse, RegisterSpecRequest,
+    RegisterSpecResponse,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tonic::{Request, Response as TonicResponse, Status};
+use tracing::info;
 
 #[derive(Debug, Clone)]
-struct UpstreamTarget {
-    name: String,
-    url: String,
+struct LiveInstance {
+    instance_id: String,
+    service: String,
+    version: String,
+    git_sha: String,
+    spec: Value,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct UpstreamStatus {
-    name: String,
-    url: String,
-    ok: bool,
-    service: Option<String>,
-    version: Option<String>,
-    git_sha: Option<String>,
-    error: Option<String>,
+struct InstanceSummary {
+    instance_id: String,
+    service: String,
+    version: String,
+    git_sha: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,18 +56,132 @@ struct ServiceVersionSummary {
 
 #[derive(Debug, Default)]
 struct Registry {
-    /// Latest poll status per configured upstream instance.
-    upstreams: Vec<UpstreamStatus>,
-    /// Live specs keyed by `(service, version)`.
-    live_specs: BTreeMap<(String, String), (Vec<String>, Value)>,
+    /// Active pushed instances keyed by `instance_id`.
+    instances: BTreeMap<String, LiveInstance>,
     /// Archived historical specs loaded from `archive_dir` keyed by `(service, version)`.
     archived_specs: BTreeMap<(String, String), String>,
+}
+
+impl Registry {
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        self.instances.retain(|_, inst| inst.expires_at > now);
+    }
+
+    fn live_grouped(&self) -> BTreeMap<(String, String), (Vec<String>, Value)> {
+        let now = Instant::now();
+        let mut grouped: BTreeMap<(String, String), (Vec<String>, Value)> = BTreeMap::new();
+        for inst in self.instances.values() {
+            if inst.expires_at <= now {
+                continue;
+            }
+            let key = (inst.service.clone(), inst.version.clone());
+            let entry = grouped
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), inst.spec.clone()));
+            entry.0.push(inst.instance_id.clone());
+        }
+        grouped
+    }
+
+    fn drifted_services(&self) -> BTreeSet<String> {
+        let now = Instant::now();
+        let mut by_service: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for inst in self.instances.values() {
+            if inst.expires_at <= now {
+                continue;
+            }
+            by_service
+                .entry(inst.service.as_str())
+                .or_default()
+                .insert(inst.version.as_str());
+        }
+        by_service
+            .into_iter()
+            .filter(|(_, vers)| vers.len() > 1)
+            .map(|(svc, _)| svc.to_owned())
+            .collect()
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
     registry: Arc<RwLock<Registry>>,
     archive_dir: PathBuf,
+}
+
+#[tonic::async_trait]
+impl DocsRegistry for AppState {
+    async fn register_spec(
+        &self,
+        request: Request<RegisterSpecRequest>,
+    ) -> Result<TonicResponse<RegisterSpecResponse>, Status> {
+        let req = request.into_inner();
+        if req.instance_id.trim().is_empty() || req.service.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "instance_id and service are required",
+            ));
+        }
+        let spec: Value = serde_json::from_str(&req.openapi_json)
+            .map_err(|e| Status::invalid_argument(format!("invalid openapi_json: {e}")))?;
+
+        let service = sanitize_key(&req.service);
+        let version = sanitize_key(if req.version.trim().is_empty() {
+            "unknown"
+        } else {
+            &req.version
+        });
+        let ttl = Duration::from_secs(req.ttl_secs.clamp(15, 3600));
+
+        let mut reg = self.registry.write().await;
+        reg.prune_expired();
+        reg.instances.insert(
+            req.instance_id.clone(),
+            LiveInstance {
+                instance_id: req.instance_id.clone(),
+                service: service.clone(),
+                version: version.clone(),
+                git_sha: req.git_sha,
+                spec: spec.clone(),
+                expires_at: Instant::now() + ttl,
+            },
+        );
+
+        let key = (service.clone(), version.clone());
+        if !reg.archived_specs.contains_key(&key) {
+            if let Ok(pretty) = serde_json::to_string_pretty(&spec) {
+                if std::fs::create_dir_all(&self.archive_dir).is_ok() {
+                    let file = self.archive_dir.join(format!("{service}__{version}.json"));
+                    let _ = std::fs::write(&file, &pretty);
+                }
+                reg.archived_specs.insert(key, pretty);
+            }
+        }
+
+        let drift_detected = reg.drifted_services().contains(&service);
+        info!(
+            instance_id = %req.instance_id,
+            %service,
+            %version,
+            drift_detected,
+            "registered OpenAPI spec via gRPC"
+        );
+        Ok(TonicResponse::new(RegisterSpecResponse {
+            accepted: true,
+            drift_detected,
+        }))
+    }
+
+    async fn deregister_instance(
+        &self,
+        request: Request<DeregisterInstanceRequest>,
+    ) -> Result<TonicResponse<DeregisterInstanceResponse>, Status> {
+        let id = request.into_inner().instance_id;
+        let mut reg = self.registry.write().await;
+        let removed = reg.instances.remove(&id).is_some();
+        info!(instance_id = %id, removed, "deregistered instance via gRPC");
+        Ok(TonicResponse::new(DeregisterInstanceResponse { removed }))
+    }
 }
 
 #[tokio::main]
@@ -71,89 +193,52 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let bind: SocketAddr = std::env::var("NODUS_BIND")
+    let http_bind: SocketAddr = std::env::var("NODUS_BIND")
         .unwrap_or_else(|_| "0.0.0.0:3006".to_owned())
         .parse()?;
-    let upstreams = parse_upstreams(
-        &std::env::var("NODUS_DOCS_UPSTREAMS").unwrap_or_else(|_| {
-            "api=http://127.0.0.1:3001/api/openapi.json,auth=http://127.0.0.1:3001/auth/openapi.json,media=http://127.0.0.1:3003/media/openapi.json".to_owned()
-        }),
-    );
+    let grpc_bind: SocketAddr = std::env::var("NODUS_DOCS_GRPC_BIND")
+        .unwrap_or_else(|_| "0.0.0.0:3007".to_owned())
+        .parse()?;
     let archive_dir = PathBuf::from(
         std::env::var("NODUS_DOCS_ARCHIVE_DIR")
             .unwrap_or_else(|_| "/var/lib/nodus/openapi-archive".to_owned()),
     );
-    let poll_secs: u64 = std::env::var("NODUS_DOCS_POLL_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
-        .max(5);
 
     let initial_archive = load_archive(&archive_dir);
     info!(
-        upstreams = upstreams.len(),
         archived = initial_archive.len(),
         archive_dir = %archive_dir.display(),
-        "starting nodus-docs"
+        %http_bind,
+        %grpc_bind,
+        "starting nodus-docs (push-based gRPC)"
     );
 
     let state = AppState {
         registry: Arc::new(RwLock::new(Registry {
-            upstreams: Vec::new(),
-            live_specs: BTreeMap::new(),
+            instances: BTreeMap::new(),
             archived_specs: initial_archive,
         })),
         archive_dir,
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-
-    // Initial poll before serving, then background refresh loop.
-    poll_all(&client, &upstreams, &state).await;
-    {
-        let bg_state = state.clone();
-        let bg_client = client.clone();
-        let bg_upstreams = upstreams.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                poll_all(&bg_client, &bg_upstreams, &bg_state).await;
-            }
-        });
-    }
-
-    let app = Router::new()
+    let http_app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(swagger_ui))
         .route("/api/docs", get(swagger_ui))
         .route("/api/docs/status", get(fleet_status))
         .route("/api/docs/specs/{service}/{version}", get(serve_spec))
-        .with_state(state);
+        .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    info!(%bind, "nodus-docs listening");
-    axum::serve(listener, app).await?;
+    let http_listener = tokio::net::TcpListener::bind(http_bind).await?;
+    let grpc_server = tonic::transport::Server::builder()
+        .add_service(DocsRegistryServer::new(state))
+        .serve(grpc_bind);
+
+    tokio::try_join!(
+        async { axum::serve(http_listener, http_app).await.map_err(anyhow::Error::from) },
+        async { grpc_server.await.map_err(anyhow::Error::from) },
+    )?;
     Ok(())
-}
-
-fn parse_upstreams(raw: &str) -> Vec<UpstreamTarget> {
-    raw.split(',')
-        .filter_map(|item| {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let (name, url) = trimmed.split_once('=')?;
-            Some(UpstreamTarget {
-                name: name.trim().to_owned(),
-                url: url.trim().to_owned(),
-            })
-        })
-        .collect()
 }
 
 fn sanitize_key(s: &str) -> String {
@@ -191,129 +276,14 @@ fn load_archive(dir: &Path) -> BTreeMap<(String, String), String> {
     out
 }
 
-async fn poll_all(client: &reqwest::Client, upstreams: &[UpstreamTarget], state: &AppState) {
-    let mut statuses = Vec::with_capacity(upstreams.len());
-    let mut live: BTreeMap<(String, String), (Vec<String>, Value)> = BTreeMap::new();
-    let mut new_archives: Vec<(String, String, String)> = Vec::new();
-
-    for target in upstreams {
-        match client.get(&target.url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(doc) => {
-                    let service = doc
-                        .pointer("/info/x-service")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&target.name)
-                        .to_owned();
-                    let version = doc
-                        .pointer("/info/version")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    let git_sha = doc
-                        .pointer("/info/x-git-sha")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-
-                    let key = (sanitize_key(&service), sanitize_key(&version));
-                    let entry = live
-                        .entry(key.clone())
-                        .or_insert_with(|| (Vec::new(), doc.clone()));
-                    entry.0.push(target.name.clone());
-
-                    if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
-                        new_archives.push((key.0, key.1, pretty));
-                    }
-
-                    statuses.push(UpstreamStatus {
-                        name: target.name.clone(),
-                        url: target.url.clone(),
-                        ok: true,
-                        service: Some(service),
-                        version: Some(version),
-                        git_sha,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    warn!(upstream = %target.name, %err, "invalid OpenAPI JSON from upstream");
-                    statuses.push(UpstreamStatus {
-                        name: target.name.clone(),
-                        url: target.url.clone(),
-                        ok: false,
-                        service: None,
-                        version: None,
-                        git_sha: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            },
-            Ok(resp) => {
-                let code = resp.status();
-                warn!(upstream = %target.name, %code, "upstream returned non-2xx");
-                statuses.push(UpstreamStatus {
-                    name: target.name.clone(),
-                    url: target.url.clone(),
-                    ok: false,
-                    service: None,
-                    version: None,
-                    git_sha: None,
-                    error: Some(format!("HTTP {code}")),
-                });
-            }
-            Err(err) => {
-                warn!(upstream = %target.name, %err, "failed to reach upstream");
-                statuses.push(UpstreamStatus {
-                    name: target.name.clone(),
-                    url: target.url.clone(),
-                    ok: false,
-                    service: None,
-                    version: None,
-                    git_sha: None,
-                    error: Some(err.to_string()),
-                });
-            }
-        }
-    }
-
-    let mut reg = state.registry.write().await;
-    reg.upstreams = statuses;
-    reg.live_specs = live;
-
-    for (svc, ver, body) in new_archives {
-        let key = (svc.clone(), ver.clone());
-        if !reg.archived_specs.contains_key(&key) {
-            if std::fs::create_dir_all(&state.archive_dir).is_ok() {
-                let file = state.archive_dir.join(format!("{svc}__{ver}.json"));
-                let _ = std::fs::write(&file, &body);
-            }
-            reg.archived_specs.insert(key, body);
-        }
-    }
-}
-
-fn drifted_services(reg: &Registry) -> BTreeSet<String> {
-    let mut versions_by_service: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (svc, ver) in reg.live_specs.keys() {
-        versions_by_service
-            .entry(svc.as_str())
-            .or_default()
-            .insert(ver.as_str());
-    }
-    versions_by_service
-        .into_iter()
-        .filter(|(_, vers)| vers.len() > 1)
-        .map(|(svc, _)| svc.to_owned())
-        .collect()
-}
-
-/// `GET /api/docs/status` — live fleet health, running versions, drift detection, and archive list.
+/// `GET /api/docs/status` — live pushed fleet health, drift detection, and archive list.
 async fn fleet_status(State(state): State<AppState>) -> Json<Value> {
     let reg = state.registry.read().await;
-    let drifted = drifted_services(&reg);
+    let drifted = reg.drifted_services();
+    let grouped = reg.live_grouped();
+    let now = Instant::now();
 
-    let live: Vec<ServiceVersionSummary> = reg
-        .live_specs
+    let live: Vec<ServiceVersionSummary> = grouped
         .iter()
         .map(|((svc, ver), (instances, _))| ServiceVersionSummary {
             service: svc.clone(),
@@ -323,10 +293,22 @@ async fn fleet_status(State(state): State<AppState>) -> Json<Value> {
         })
         .collect();
 
+    let instances: Vec<InstanceSummary> = reg
+        .instances
+        .values()
+        .filter(|i| i.expires_at > now)
+        .map(|i| InstanceSummary {
+            instance_id: i.instance_id.clone(),
+            service: i.service.clone(),
+            version: i.version.clone(),
+            git_sha: i.git_sha.clone(),
+        })
+        .collect();
+
     let archived: Vec<Value> = reg
         .archived_specs
         .keys()
-        .filter(|k| !reg.live_specs.contains_key(*k))
+        .filter(|k| !grouped.contains_key(*k))
         .map(|(svc, ver)| {
             json!({
                 "service": svc,
@@ -340,8 +322,8 @@ async fn fleet_status(State(state): State<AppState>) -> Json<Value> {
         "drift_detected": !drifted.is_empty(),
         "drifted_services": drifted,
         "live": live,
+        "instances": instances,
         "archived": archived,
-        "upstreams": reg.upstreams,
     }))
 }
 
@@ -359,9 +341,9 @@ async fn serve_spec(
     let ver = version.strip_suffix(".json").unwrap_or(&version).to_owned();
     let key = (service, ver);
     let reg = state.registry.read().await;
+    let grouped = reg.live_grouped();
 
-    let doc: Option<Value> = reg
-        .live_specs
+    let doc: Option<Value> = grouped
         .get(&key)
         .map(|(_, v)| v.clone())
         .or_else(|| {
@@ -401,10 +383,11 @@ async fn serve_spec(
 /// `GET /api/docs` — interactive Swagger UI with live fleet, drift badge, and historical navigation.
 async fn swagger_ui(State(state): State<AppState>) -> Html<String> {
     let reg = state.registry.read().await;
-    let drifted = drifted_services(&reg);
+    let drifted = reg.drifted_services();
+    let grouped = reg.live_grouped();
 
     let mut urls = Vec::new();
-    for ((svc, ver), (instances, _)) in &reg.live_specs {
+    for ((svc, ver), (instances, _)) in &grouped {
         let drift_mark = if drifted.contains(svc) {
             " [DRIFT]"
         } else {
@@ -417,7 +400,7 @@ async fn swagger_ui(State(state): State<AppState>) -> Html<String> {
         }));
     }
     for (svc, ver) in reg.archived_specs.keys() {
-        if reg.live_specs.contains_key(&(svc.clone(), ver.clone())) {
+        if grouped.contains_key(&(svc.clone(), ver.clone())) {
             continue;
         }
         urls.push(json!({
