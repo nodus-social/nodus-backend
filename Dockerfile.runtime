@@ -86,3 +86,7 @@ CMD ["nodus-prune"]
 FROM runtime-base AS runtime-calc
 COPY --chmod=0755 --from=binaries /nodus-calc /usr/local/bin/nodus-calc
 CMD ["nodus-calc"]
+
+FROM runtime-base AS runtime-docs
+COPY --chmod=0755 --from=binaries /nodus-docs /usr/local/bin/nodus-docs
+CMD ["nodus-docs"]

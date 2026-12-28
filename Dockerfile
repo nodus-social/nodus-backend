@@ -64,10 +64,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nodus-cargo-registry 
     --mount=type=cache,target=/src/nodus-backend/target,id=nodus-server-target \
     cargo build --release \
       --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan \
-      --bin nodus-prune --bin nodus-calc \
+      --bin nodus-prune --bin nodus-calc --bin nodus-docs \
  && mkdir -p /out \
  && cp target/release/nodus-api target/release/nodus-media target/release/nodus-feed \
-       target/release/nodus-scan target/release/nodus-prune target/release/nodus-calc /out/
+       target/release/nodus-scan target/release/nodus-prune target/release/nodus-calc \
+       target/release/nodus-docs /out/
 
 # The exported artifact of this file: every role binary at the root of a scratch
 # image, so `--output type=local,dest=dist` writes `dist/nodus-api` and its five
