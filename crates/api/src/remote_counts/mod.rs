@@ -8,11 +8,10 @@
 //! profile backfill uses.
 //!
 //! Refresh is triggered where a single status, a thread or a page of statuses is read.
-//! A page refresh asks only due Misskey notes and stops at a small cap inside one shared
-//! budget, so reaction tallies and their custom emoji URLs reach feed cards, quoted cards
-//! and replies without opening each post; the outbox-first profile load still stays one
-//! page. Ingest records any counters a delivered note carries inline, which costs no
-//! request.
+//! A page refresh asks only due remote statuses and stops at a small cap inside one shared
+//! budget, so accurate counts, reaction tallies and their custom emoji URLs reach feed
+//! cards, profile lists, quoted cards and replies without opening each post. Ingest records
+//! any counters a delivered note carries inline, which costs no request.
 
 mod activitypub;
 mod misskey;
@@ -41,13 +40,14 @@ const THREAD_BUDGET: StdDuration = StdDuration::from_secs(4);
 const THREAD_STATUS_MAX: usize = 8;
 /// The most due remote authors one thread read refreshes.
 const THREAD_AUTHOR_MAX: usize = 6;
-/// The most due Misskey notes one page read refreshes for reaction chips.
+/// The most due remote statuses one page read refreshes.
 ///
-/// A page read happens on every timeline load, so this stays small and shares the same
-/// outbound budget as a thread read: the first page a reader sees gets its reaction
-/// tallies and custom emoji URLs, and the rest follow on the next refresh.
+/// A page read happens on every timeline or profile load, so this stays small and shares
+/// the same outbound budget as a thread read: the first page a reader sees gets accurate
+/// counters, reaction tallies and custom emoji URLs, and the rest follow on the next
+/// refresh.
 const PAGE_STATUS_MAX: usize = 8;
-/// The most time a page read may add asking Misskey origins for reaction tallies.
+/// The most time a page read may add asking remote origins for counters.
 const PAGE_BUDGET: StdDuration = StdDuration::from_secs(4);
 /// A single status read only has its own status (and its boost target) and their authors.
 const SHOW_STATUS_MAX: usize = 2;
@@ -58,14 +58,12 @@ pub(crate) fn inline_counts(value: &serde_json::Value) -> RemoteStatusCounts {
     activitypub::inline_counts(value)
 }
 
-/// Refreshes the due Misskey notes on a page so reaction chips render without opening
-/// each post.
+/// Refreshes the due remote statuses on a page so counters and reaction chips render
+/// without opening each post.
 ///
-/// Only Misskey note URIs are asked here: their `notes/show` answer carries the reaction
-/// map and the `reactionEmojis` URLs the feed, quoted cards and replies draw. A plain
-/// ActivityPub note has no reaction map to load, so hydrating a list does not turn every
-/// federation post into an outbound document read. Rows are updated in place; rows the
-/// budget could not reach keep their stored values.
+/// Misskey notes ask `notes/show` for the full counters, reaction map and `reactionEmojis`
+/// URLs; other peers fall back to their `ActivityPub` document and published collections.
+/// Rows are updated in place; rows the budget could not reach keep their stored values.
 pub(crate) async fn refresh_page(state: &AppState, rows: &mut [StatusRow]) {
     let budget = Budget::start(PAGE_BUDGET);
     let mut attempted = 0_usize;
@@ -73,20 +71,13 @@ pub(crate) async fn refresh_page(state: &AppState, rows: &mut [StatusRow]) {
         if attempted >= PAGE_STATUS_MAX || budget.left().is_none() {
             break;
         }
-        if !is_misskey_note(row) || !status_due(row) {
+        if !status_due(row) {
             continue;
         }
         attempted += 1;
         let current = row.clone();
         *row = refresh_row_within(state, current, &budget).await;
     }
-}
-
-/// Whether a stored remote row names a Misskey note endpoint this module can ask.
-fn is_misskey_note(row: &StatusRow) -> bool {
-    row.uri
-        .as_deref()
-        .is_some_and(|uri| misskey::note_target(uri).is_some())
 }
 
 /// Refreshes one status a reader opened, plus its boost target when it is a boost.

@@ -628,3 +628,61 @@ async fn a_quoted_misskey_status_loads_its_reactions_without_opening_the_quote()
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_timeline_page_loads_activitypub_counts_without_opening() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let uri = format!("{base}/users/alice/statuses/feed-counts");
+        let status = seed_note(pool, &alice, &uri, None).await;
+
+        let (code, body) = send_anon(&app, "GET", "/api/v1/timelines/public").await;
+        assert_eq!(code.as_u16(), 200, "timeline: {body}");
+        let timeline = json_of(&body);
+        let row = timeline
+            .as_array()
+            .expect("timeline array")
+            .iter()
+            .find(|item| item["id"] == status)
+            .expect("seeded status on the timeline");
+        assert_eq!(row["favourites_count"], 10, "likes collection: {row}");
+        assert_eq!(row["reblogs_count"], 2, "inline shares total: {row}");
+        assert_eq!(row["replies_count"], 6, "replies collection: {row}");
+        assert_eq!(
+            notes_calls.load(Ordering::SeqCst),
+            0,
+            "an ActivityPub note does not ask the Misskey endpoint"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_profile_page_loads_due_misskey_counts_without_opening() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/feed-emoji"), None).await;
+
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{alice}/statuses")).await;
+        assert_eq!(code.as_u16(), 200, "profile statuses: {body}");
+        let profile = json_of(&body);
+        let row = profile
+            .as_array()
+            .expect("profile array")
+            .iter()
+            .find(|item| item["id"] == status)
+            .expect("seeded status on the profile");
+        assert_eq!(row["favourites_count"], 3, "reaction total: {row}");
+        assert_eq!(row["reblogs_count"], 2, "renote count: {row}");
+        assert_eq!(row["replies_count"], 1, "reply count: {row}");
+        assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
