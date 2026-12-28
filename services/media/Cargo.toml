@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 nodus-server-media = { path = "../../crates/media" }
+nodus-server-proto = { path = "../../crates/proto" }
 tokio.workspace = true
 
 [lints]

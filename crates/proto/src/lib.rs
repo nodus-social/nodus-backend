@@ -23,3 +23,69 @@ pub mod docs {
 
     tonic::include_proto!("nodus.docs");
 }
+
+/// Spawns a background task that pushes this container's compile-time OpenAPI 3.1
+/// spec to `nodus-docs` over internal gRPC (`NODUS_DOCS_GRPC_URL`).
+///
+/// Completely opt-in: if `NODUS_DOCS_GRPC_URL` is unset or empty, this is a no-op.
+pub fn spawn_docs_reporter(
+    service: &'static str,
+    version: &'static str,
+    git_sha: &'static str,
+    openapi_json: String,
+) {
+    let Ok(endpoint) = std::env::var("NODUS_DOCS_GRPC_URL") else {
+        return;
+    };
+    let endpoint = endpoint.trim().to_owned();
+    if endpoint.is_empty() {
+        return;
+    }
+    let instance_id = std::env::var("NODUS_INSTANCE_ID")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| format!("{service}-{}", std::process::id()));
+    let ttl_secs: u64 = 120;
+
+    tokio::spawn(async move {
+        let Ok(ep) = tonic::transport::Endpoint::from_shared(endpoint.clone()) else {
+            tracing::warn!(%service, %endpoint, "invalid NODUS_DOCS_GRPC_URL");
+            return;
+        };
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(ttl_secs / 2));
+        loop {
+            interval.tick().await;
+            match ep.connect().await {
+                Ok(channel) => {
+                    let mut client = docs::docs_registry_client::DocsRegistryClient::new(channel);
+                    let req = docs::RegisterSpecRequest {
+                        instance_id: instance_id.clone(),
+                        service: service.to_owned(),
+                        version: version.to_owned(),
+                        git_sha: git_sha.to_owned(),
+                        openapi_json: openapi_json.clone(),
+                        ttl_secs,
+                    };
+                    match client.register_spec(req).await {
+                        Ok(resp) => {
+                            let inner = resp.into_inner();
+                            if inner.drift_detected {
+                                tracing::warn!(
+                                    %service,
+                                    %version,
+                                    %instance_id,
+                                    "nodus-docs reported version drift across replicas"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(%service, %err, "failed to push OpenAPI spec to nodus-docs");
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%service, %endpoint, %err, "nodus-docs gRPC unreachable; will retry");
+                }
+            }
+        }
+    });
+}

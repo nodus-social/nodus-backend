@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 nodus-server-api.workspace = true
+nodus-server-proto = { path = "../../crates/proto" }
 tokio.workspace = true
 
 [lints]

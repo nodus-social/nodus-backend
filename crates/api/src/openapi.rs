@@ -24,10 +24,16 @@ struct EndpointSpec {
 
 include!(concat!(env!("OUT_DIR"), "/openapi_routes.rs"));
 
-const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("NODUS_BUILD_SHA"));
+pub const BUILD_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("NODUS_BUILD_SHA"));
+pub const BUILD_SHA: &str = env!("NODUS_BUILD_SHA");
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/openapi.json", get(spec))
+}
+
+/// Builds the full OpenAPI 3.1 JSON string for pushing to `nodus-docs` over gRPC.
+pub fn spec_json(domain: &str) -> String {
+    serde_json::to_string(&build_spec(domain, None)).unwrap_or_else(|_| "{}".to_owned())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -59,12 +65,16 @@ fn path_parameters(path: &str) -> Vec<Value> {
 
 /// `GET /api/openapi.json` — live compile-time generated spec for this container.
 async fn spec(State(state): State<AppState>, Query(query): Query<SpecQuery>) -> Json<Value> {
-    let base_url = format!("https://{}", state.instance().domain);
     let layer_filter = query
         .layer
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    Json(build_spec(&state.instance().domain, layer_filter))
+}
+
+fn build_spec(domain: &str, layer_filter: Option<&str>) -> Value {
+    let base_url = format!("https://{domain}");
 
     let mut paths = serde_json::Map::new();
     for ep in ENDPOINTS {
@@ -106,7 +116,7 @@ async fn spec(State(state): State<AppState>, Query(query): Query<SpecQuery>) -> 
         }
     }
 
-    Json(json!({
+    json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Nodus Open API",
@@ -133,5 +143,5 @@ async fn spec(State(state): State<AppState>, Query(query): Query<SpecQuery>) -> 
             { "name": "ActivityPub & Federation", "description": "WebFinger, NodeInfo, Actor, Inbox/Outbox, and social graph collections." }
         ],
         "paths": Value::Object(paths)
-    }))
+    })
 }
