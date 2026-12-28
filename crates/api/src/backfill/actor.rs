@@ -6,7 +6,7 @@
 //! count is non-negative, a collection lives on the actor's own origin — is testable
 //! without a peer.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use nodus_server_store::accounts::{self, AccountRow, RemoteBackfill};
 
@@ -25,6 +25,31 @@ pub(super) struct ProfileRow {
     pub(super) value: String,
 }
 
+/// The optional profile details a peer publishes beside its name and bio.
+///
+/// Every member is optional: one the peer did not publish stays `None`, which the store's
+/// `COALESCE` reads as `keep what was stored`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ActorProfileDetails {
+    pub(crate) language: Option<String>,
+    pub(crate) location: Option<String>,
+    pub(crate) birthday: Option<String>,
+    pub(crate) avatar_blurhash: Option<String>,
+    pub(crate) banner_blurhash: Option<String>,
+}
+
+impl ActorProfileDetails {
+    fn as_fields(&self) -> [(&str, Option<&str>); 5] {
+        [
+            ("language", self.language.as_deref()),
+            ("location", self.location.as_deref()),
+            ("birthday", self.birthday.as_deref()),
+            ("avatar_blurhash", self.avatar_blurhash.as_deref()),
+            ("banner_blurhash", self.banner_blurhash.as_deref()),
+        ]
+    }
+}
+
 /// What a peer's actor document says about the account.
 #[derive(Debug, Clone)]
 pub(super) struct ActorFacts {
@@ -32,6 +57,7 @@ pub(super) struct ActorFacts {
     pub(super) note: String,
     pub(super) avatar_url: Option<String>,
     pub(super) header_url: Option<String>,
+    pub(super) details: ActorProfileDetails,
     pub(super) locked: bool,
     pub(super) bot: bool,
     pub(super) fields: Vec<ProfileRow>,
@@ -117,6 +143,26 @@ pub(super) async fn fetch_and_store(
             .as_ref()
             .and_then(|shown| shown.header_url.as_deref())
             .or(facts.header_url.as_deref()),
+        language: shown
+            .as_ref()
+            .and_then(|shown| shown.language.as_deref())
+            .or(facts.details.language.as_deref()),
+        location: shown
+            .as_ref()
+            .and_then(|shown| shown.location.as_deref())
+            .or(facts.details.location.as_deref()),
+        birthday: shown
+            .as_ref()
+            .and_then(|shown| shown.birthday.as_deref())
+            .or(facts.details.birthday.as_deref()),
+        avatar_blurhash: shown
+            .as_ref()
+            .and_then(|shown| shown.avatar_blurhash.as_deref())
+            .or(facts.details.avatar_blurhash.as_deref()),
+        banner_blurhash: shown
+            .as_ref()
+            .and_then(|shown| shown.banner_blurhash.as_deref())
+            .or(facts.details.banner_blurhash.as_deref()),
         locked: shown
             .as_ref()
             .and_then(|shown| shown.locked)
@@ -225,6 +271,7 @@ pub(super) fn actor_facts(document: &Value, host: &str) -> ActorFacts {
         note: crate::html::sanitize_html(text("summary")),
         avatar_url: picture(document, "icon", host),
         header_url: picture(document, "image", host),
+        details: actor_profile_details(document),
         locked: document
             .get("manuallyApprovesFollowers")
             .and_then(Value::as_bool)
@@ -241,6 +288,90 @@ pub(super) fn actor_facts(document: &Value, host: &str) -> ActorFacts {
         outbox: collection_url(document.get("outbox")),
         misskey: misskey::actor_is_misskey(document),
     }
+}
+
+/// The optional profile details a raw actor document carries.
+///
+/// Language, location and birthday are custom keys some peers publish (Misskey's namespace
+/// or schema/vcard spellings); the blurhashes sit on the actor's `icon` and `image`
+/// objects. A member the document omits stays `None`.
+pub(crate) fn actor_profile_details(document: &Value) -> ActorProfileDetails {
+    match document.as_object() {
+        Some(map) => actor_extra_details(map),
+        None => ActorProfileDetails::default(),
+    }
+}
+
+/// The same details from the unmodelled keys the SDK keeps on an `Actor`.
+pub(crate) fn actor_extra_details(extra: &Map<String, Value>) -> ActorProfileDetails {
+    ActorProfileDetails {
+        language: detail_key(extra, "language").or_else(|| detail_key(extra, "lang")),
+        location: detail_key(extra, "location"),
+        birthday: detail_key(extra, "birthday").or_else(|| detail_key(extra, "vcard:bday")),
+        avatar_blurhash: image_blurhash(extra.get("icon")),
+        banner_blurhash: image_blurhash(extra.get("image")),
+    }
+}
+
+/// The fields of `details` that differ from what the account stores, for change reports.
+pub(crate) fn changed_profile_details(
+    existing: &AccountRow,
+    details: &ActorProfileDetails,
+) -> Vec<String> {
+    let stored = [
+        ("language", existing.language.as_deref()),
+        ("location", existing.location.as_deref()),
+        ("birthday", existing.birthday.as_deref()),
+        ("avatar_blurhash", existing.avatar_blurhash.as_deref()),
+        ("banner_blurhash", existing.banner_blurhash.as_deref()),
+    ];
+    details
+        .as_fields()
+        .into_iter()
+        .zip(stored)
+        .filter_map(|((field, fresh), (_, before))| {
+            let fresh = fresh?;
+            (before != Some(fresh)).then(|| field.to_owned())
+        })
+        .collect()
+}
+
+/// The longest text stored in one profile detail column.
+const PROFILE_DETAIL_MAX_CHARS: usize = 255;
+/// Blurhash placeholders are short base83 strings; anything longer is cut.
+const BLURHASH_MAX_CHARS: usize = 128;
+
+fn detail_key(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(Value::as_str).and_then(detail_text)
+}
+
+/// Plain text for one stored profile detail, trimmed, markup stripped and capped.
+pub(super) fn detail_text(raw: &str) -> Option<String> {
+    bounded_detail(raw, PROFILE_DETAIL_MAX_CHARS)
+}
+
+/// A blurhash placeholder, trimmed and capped; an empty string is not stored.
+pub(super) fn blurhash_text(raw: &str) -> Option<String> {
+    bounded_detail(raw, BLURHASH_MAX_CHARS)
+}
+
+fn bounded_detail(raw: &str, max_chars: usize) -> Option<String> {
+    let text = crate::roles::plain_text(raw);
+    let bounded: String = text.chars().take(max_chars).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// A blurhash from an `icon`/`image` value, which may be one image object or a list.
+fn image_blurhash(image: Option<&Value>) -> Option<String> {
+    let images = match image? {
+        Value::Array(items) => items.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    images.iter().find_map(|entry| {
+        let raw = entry.get("blurhash").and_then(Value::as_str)?;
+        blurhash_text(raw)
+    })
 }
 
 /// An avatar or header URL from the document, when a client could open it.

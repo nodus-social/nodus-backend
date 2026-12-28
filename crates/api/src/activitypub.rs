@@ -981,6 +981,8 @@ pub async fn apply_actor_refresh(
             changed.push("header_url".to_owned());
         }
     }
+    let details = crate::backfill::actor_extra_details(&actor.extra);
+    changed.extend(crate::backfill::changed_profile_details(existing, &details));
     let updated = accounts::update_remote_profile(
         pool,
         &actor.id,
@@ -991,6 +993,11 @@ pub async fn apply_actor_refresh(
             header_url,
             emojis: Some(&emojis),
             roles: roles.as_ref(),
+            language: details.language.as_deref(),
+            location: details.location.as_deref(),
+            birthday: details.birthday.as_deref(),
+            avatar_blurhash: details.avatar_blurhash.as_deref(),
+            banner_blurhash: details.banner_blurhash.as_deref(),
         },
     )
     .await?
@@ -1031,6 +1038,7 @@ async fn update_remote_actor_document(
     let emojis = crate::emoji::stored(&crate::emoji::from_tags(value.get("tag")));
     let roles =
         crate::roles::from_actor_extra(&actor.extra).map(|roles| crate::roles::stored(&roles));
+    let details = crate::backfill::actor_profile_details(value);
     let updated = accounts::update_remote_profile(
         state.store().pool(),
         &actor.id,
@@ -1047,6 +1055,11 @@ async fn update_remote_actor_document(
                 .filter(|url| validate_remote_url(url).is_ok()),
             emojis: Some(&emojis),
             roles: roles.as_ref(),
+            language: details.language.as_deref(),
+            location: details.location.as_deref(),
+            birthday: details.birthday.as_deref(),
+            avatar_blurhash: details.avatar_blurhash.as_deref(),
+            banner_blurhash: details.banner_blurhash.as_deref(),
         },
     )
     .await?;
@@ -4026,6 +4039,79 @@ mod tests {
                 .expect("apply actor refresh");
             assert!(changed.contains(&"emojis".to_owned()));
             assert_eq!(refreshed.emojis, serde_json::json!([]));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_actor_update_stores_profile_details_and_blurhashes() {
+        with_isolated_state(|store, state| async move {
+            let actor_url = "https://remote.test/users/detail_editor";
+            seed_remote(&store, actor_url).await;
+            let document = serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "detail_editor",
+                "name": "Detail Editor",
+                "language": "ja-JP",
+                "location": "Kyoto",
+                "birthday": "2000-01-01",
+                "icon": {
+                    "type": "Image",
+                    "url": "https://remote.test/avatar.png",
+                    "blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+                },
+                "image": {
+                    "type": "Image",
+                    "url": "https://remote.test/banner.png",
+                    "blurhash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
+                }
+            });
+            let activity = Activity::new(ActivityKind::Update, actor_url.to_owned(), document);
+            ingest_activity(&state, &activity)
+                .await
+                .expect("ingest actor update");
+
+            let row = accounts::by_uri(store.pool(), actor_url)
+                .await
+                .expect("lookup")
+                .expect("stored account");
+            assert_eq!(row.language.as_deref(), Some("ja-JP"));
+            assert_eq!(row.location.as_deref(), Some("Kyoto"));
+            assert_eq!(row.birthday.as_deref(), Some("2000-01-01"));
+            assert_eq!(
+                row.avatar_blurhash.as_deref(),
+                Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+            );
+            assert_eq!(
+                row.banner_blurhash.as_deref(),
+                Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+            );
+            let body =
+                serde_json::to_value(crate::dto::AccountDto::from_row(&row, state.instance()))
+                    .expect("serialize account dto");
+            assert_eq!(body["language"], "ja-JP");
+            assert_eq!(body["location"], "Kyoto");
+            assert_eq!(body["birthday"], "2000-01-01");
+            assert_eq!(body["avatar_blurhash"], "LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+            assert_eq!(body["banner_blurhash"], "L6PZfSi_.AyE_3t7t7R**0o#DgR4");
+
+            let refreshed = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "detail_editor",
+                "name": "Detail Editor"
+            }))
+            .expect("parse actor without details");
+            let (changed, kept) = apply_actor_refresh(&state, &row, &refreshed)
+                .await
+                .expect("apply actor refresh without details");
+            assert!(!changed.contains(&"language".to_owned()));
+            assert_eq!(kept.language.as_deref(), Some("ja-JP"));
+            assert_eq!(
+                kept.avatar_blurhash.as_deref(),
+                Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+            );
         })
         .await;
     }

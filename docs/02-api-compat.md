@@ -98,6 +98,27 @@ embedded in statuses — carries `roles`: an array of
 account's own document): `role` is the moderation role (`Admin` / `Moderator`), while
 `roles` are profile badges/tags and carry no authorization meaning.
 
+Account documents also carry five optional profile detail fields, each present as `null`
+when the peer did not publish it:
+
+- `language`: the language tag Misskey publishes as `lang` (e.g. `ja-JP`), or an actor
+  document's `language` / `lang`.
+- `location`: the free-form location Misskey publishes as `location`, or an actor
+  document's `location`.
+- `birthday`: the birthday Misskey publishes as `birthday` (e.g. `YYYY-MM-DD`), or an
+  actor document's `birthday` / `vcard:bday`.
+- `avatar_blurhash`: Misskey's `avatarBlurhash`, or an ActivityPub actor `icon` object's
+  `blurhash`.
+- `banner_blurhash`: Misskey's `bannerBlurhash`, or an ActivityPub actor `image` object's
+  `blurhash`.
+
+The three text details are stored as plain text (markup stripped, entities unescaped,
+control characters removed, trimmed and capped at 255 characters); a renderer must
+HTML-escape them before inserting them into an HTML document. The blurhashes are capped
+at 128 characters. All five are nodus extensions: Mastodon has no equivalent top-level
+fields on the public account document, and omitting them did not change any existing
+field.
+
 ### Local account tags on `update_credentials`
 
 `PATCH` / `POST /api/v1/accounts/update_credentials` accepts `tags` to replace a local

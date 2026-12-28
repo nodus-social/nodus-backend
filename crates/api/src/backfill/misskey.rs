@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use super::actor::{plain_row, ProfileRow};
+use super::actor::{blurhash_text, detail_text, plain_row, ProfileRow};
 use super::Budget;
 use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
@@ -34,6 +34,11 @@ pub(super) struct ShownUser {
     pub note: Option<String>,
     pub avatar_url: Option<String>,
     pub header_url: Option<String>,
+    pub language: Option<String>,
+    pub location: Option<String>,
+    pub birthday: Option<String>,
+    pub avatar_blurhash: Option<String>,
+    pub banner_blurhash: Option<String>,
     pub bot: Option<bool>,
     pub locked: Option<bool>,
 }
@@ -132,6 +137,11 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         note: note_of(answer),
         avatar_url: picture(answer, "avatarUrl"),
         header_url: picture(answer, "bannerUrl"),
+        language: detail(answer, "lang"),
+        location: detail(answer, "location"),
+        birthday: detail(answer, "birthday"),
+        avatar_blurhash: blurhash(answer, "avatarBlurhash"),
+        banner_blurhash: blurhash(answer, "bannerBlurhash"),
         bot: answer.get("isBot").and_then(Value::as_bool),
         locked: answer.get("isLocked").and_then(Value::as_bool),
     }
@@ -178,4 +188,20 @@ fn note_of(answer: &Value) -> Option<String> {
 fn picture(answer: &Value, key: &str) -> Option<String> {
     let raw = answer.get(key).and_then(Value::as_str)?;
     super::link_allowed(raw).then(|| raw.to_owned())
+}
+
+/// A plain-text profile detail from the answer, trimmed and capped.
+fn detail(answer: &Value, key: &str) -> Option<String> {
+    answer
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(detail_text)
+}
+
+/// A blurhash placeholder from the answer, trimmed and capped.
+fn blurhash(answer: &Value, key: &str) -> Option<String> {
+    answer
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(blurhash_text)
 }

@@ -97,6 +97,16 @@ async fn actor(State(peer): State<Peer>) -> Json<Value> {
         "name": "Alice :nsfw:",
         "summary": "<p>Hello from the peer :nsfw:</p>",
         "inbox": format!("{}/users/alice/inbox", peer.base),
+        "icon": {
+            "type": "Image",
+            "url": "https://cdn.remote.test/avatar.png",
+            "blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+        },
+        "image": {
+            "type": "Image",
+            "url": "https://cdn.remote.test/banner.png",
+            "blurhash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
+        },
         "followers": format!("{}/users/alice/followers", peer.base),
         "following": format!("{}/users/alice/following", peer.base),
         "outbox": format!("{}/users/alice/outbox", peer.base),
@@ -134,6 +144,11 @@ async fn misskey_show_user() -> Json<Value> {
         "username": "misskey",
         "host": null,
         "description": "Coffee & <tea>",
+        "lang": "ja-JP",
+        "location": "Tokyo",
+        "birthday": "2000-01-01",
+        "avatarBlurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+        "bannerBlurhash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4",
         "followersCount": 12,
         "followingCount": 34,
         "notesCount": 1_006,
@@ -360,6 +375,14 @@ async fn a_remote_profile_is_filled_in_from_its_own_instance() {
             json!([]),
             "a Mastodon actor keeps no roles"
         );
+        assert_eq!(account["avatar_blurhash"], "LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+        assert_eq!(account["banner_blurhash"], "L6PZfSi_.AyE_3t7t7R**0o#DgR4");
+        assert!(
+            account["language"].is_null(),
+            "an actor without language details keeps the key null: {account}"
+        );
+        assert!(account["location"].is_null());
+        assert!(account["birthday"].is_null());
         assert_eq!(account["display_name"], "Alice :nsfw:");
         assert_eq!(
             account["emojis"][0]["shortcode"],
@@ -426,6 +449,11 @@ async fn a_misskey_profile_backfill_stores_and_emits_roles_with_badges() {
         assert_eq!(account["followers_count"], 12);
         assert_eq!(account["following_count"], 34);
         assert_eq!(account["statuses_count"], 1_006);
+        assert_eq!(account["language"], "ja-JP");
+        assert_eq!(account["location"], "Tokyo");
+        assert_eq!(account["birthday"], "2000-01-01");
+        assert_eq!(account["avatar_blurhash"], "LEHV6nWB2yk8pyo0adR*.7kCMdnj");
+        assert_eq!(account["banner_blurhash"], "L6PZfSi_.AyE_3t7t7R**0o#DgR4");
         assert_eq!(
             account["roles"],
             json!([
@@ -451,6 +479,17 @@ async fn a_misskey_profile_backfill_stores_and_emits_roles_with_badges() {
             .expect("read account")
             .expect("row");
         assert_eq!(stored.roles, account["roles"]);
+        assert_eq!(stored.language.as_deref(), Some("ja-JP"));
+        assert_eq!(stored.location.as_deref(), Some("Tokyo"));
+        assert_eq!(stored.birthday.as_deref(), Some("2000-01-01"));
+        assert_eq!(
+            stored.avatar_blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert_eq!(
+            stored.banner_blurhash.as_deref(),
+            Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+        );
     })
     .await;
 }
@@ -461,7 +500,13 @@ async fn a_local_account_has_no_roles() {
         let id = create_account(store.pool(), "noroles").await;
         let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{id}")).await;
         assert_eq!(status.as_u16(), 200, "account read: {body}");
-        assert_eq!(json_of(&body)["roles"], json!([]));
+        let account = json_of(&body);
+        assert_eq!(account["roles"], json!([]));
+        assert!(account["language"].is_null());
+        assert!(account["location"].is_null());
+        assert!(account["birthday"].is_null());
+        assert!(account["avatar_blurhash"].is_null());
+        assert!(account["banner_blurhash"].is_null());
     })
     .await;
 }

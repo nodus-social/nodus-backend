@@ -116,6 +116,11 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
             bot: Some(false),
             emojis: Some(&emojis),
             roles: Some(&roles),
+            language: Some("ja-JP"),
+            location: Some("Tokyo"),
+            birthday: Some("2000-01-01"),
+            avatar_blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            banner_blurhash: Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"),
         },
     )
     .await
@@ -128,6 +133,17 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
     assert_eq!(row.fields, fields);
     assert_eq!(row.emojis, emojis);
     assert_eq!(row.roles, roles);
+    assert_eq!(row.language.as_deref(), Some("ja-JP"));
+    assert_eq!(row.location.as_deref(), Some("Tokyo"));
+    assert_eq!(row.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        row.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        row.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
     assert_eq!(row.display_name, "Café");
     assert_eq!(row.note, "<p>hi</p>");
     assert_eq!(
@@ -157,6 +173,11 @@ async fn a_backfill_that_names_nothing_keeps_what_was_stored(pool: PgPool) {
             followers_count: Some(12),
             fields: Some(&fields),
             roles: Some(&roles),
+            language: Some("ja-JP"),
+            location: Some("Tokyo"),
+            birthday: Some("2000-01-01"),
+            avatar_blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            banner_blurhash: Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"),
             display_name: Some("Café"),
             ..RemoteBackfill::default()
         },
@@ -183,7 +204,66 @@ async fn a_backfill_that_names_nothing_keeps_what_was_stored(pool: PgPool) {
     assert_eq!(row.remote_statuses_count, Some(5));
     assert_eq!(row.fields, fields);
     assert_eq!(row.roles, roles, "an omitted role list keeps stored roles");
+    assert_eq!(row.language.as_deref(), Some("ja-JP"));
+    assert_eq!(row.location.as_deref(), Some("Tokyo"));
+    assert_eq!(row.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        row.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        row.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
     assert_eq!(row.display_name, "Café");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_profile_update_replaces_details_and_leaves_them_alone_when_omitted(pool: PgPool) {
+    let id = seed_remote(&pool, ACTOR).await;
+    let row = accounts::update_remote_profile(
+        &pool,
+        ACTOR,
+        &accounts::RemoteProfile {
+            language: Some("ja-JP"),
+            location: Some("Kyoto"),
+            birthday: Some("2000-01-01"),
+            avatar_blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            banner_blurhash: Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"),
+            ..accounts::RemoteProfile::default()
+        },
+    )
+    .await
+    .expect("update profile")
+    .expect("remote account");
+    assert_eq!(row.id, id);
+    assert_eq!(row.language.as_deref(), Some("ja-JP"));
+    assert_eq!(row.location.as_deref(), Some("Kyoto"));
+    assert_eq!(row.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        row.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        row.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
+
+    let kept = accounts::update_remote_profile(&pool, ACTOR, &accounts::RemoteProfile::default())
+        .await
+        .expect("update profile without details")
+        .expect("remote account");
+    assert_eq!(kept.language.as_deref(), Some("ja-JP"));
+    assert_eq!(kept.location.as_deref(), Some("Kyoto"));
+    assert_eq!(kept.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        kept.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        kept.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

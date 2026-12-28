@@ -195,6 +195,25 @@ pub struct AccountDto {
     pub avatar_meta: Option<AccountPictureMeta>,
     /// Rendered header shape, absent on the same terms as `avatar_meta`.
     pub header_meta: Option<AccountPictureMeta>,
+    /// The language tag a peer published (`ja-JP` from Misskey's `lang`), or `null`.
+    ///
+    /// Nodus extension: Mastodon publishes a default posting language only on the
+    /// authenticated `source` document, not on the public account document.
+    pub language: Option<String>,
+    /// The location a peer published, or `null`. Nodus extension.
+    pub location: Option<String>,
+    /// The birthday a peer published (Misskey uses `YYYY-MM-DD`), or `null`. Nodus extension.
+    pub birthday: Option<String>,
+    /// Blurhash placeholder for the avatar, or `null` when the peer published none.
+    ///
+    /// Nodus extension: Misskey's `avatarBlurhash`, or an ActivityPub actor `icon`
+    /// object's `blurhash` when present.
+    pub avatar_blurhash: Option<String>,
+    /// Blurhash placeholder for the header image, or `null` when the peer published none.
+    ///
+    /// Nodus extension: Misskey's `bannerBlurhash`, or an ActivityPub actor `image`
+    /// object's `blurhash` when present.
+    pub banner_blurhash: Option<String>,
     pub followers_count: i64,
     pub following_count: i64,
     pub statuses_count: i64,
@@ -339,6 +358,11 @@ impl AccountDto {
             header_static: still_url(&header),
             avatar_meta: None,
             header_meta: None,
+            language: row.language.clone(),
+            location: row.location.clone(),
+            birthday: row.birthday.clone(),
+            avatar_blurhash: row.avatar_blurhash.clone(),
+            banner_blurhash: row.banner_blurhash.clone(),
             followers_count: count(row.remote_followers_count, row.followers_count),
             following_count: count(row.remote_following_count, row.following_count),
             statuses_count: count(row.remote_statuses_count, row.statuses_count),

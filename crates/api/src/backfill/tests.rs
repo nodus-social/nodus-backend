@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::actor::{
     actor_facts, fields_json, first_page_url, has_members, plain_row, profile_rows, total_items,
+    ActorProfileDetails,
 };
 use super::misskey::{actor_is_misskey, shown_user};
 use super::outbox::may_read_next;
@@ -168,6 +169,11 @@ fn a_misskey_users_show_answer_maps_to_the_profile_columns() {
         "description": "Coffee & <tea>",
         "avatarUrl": "https://misskey.io/avatar.png",
         "bannerUrl": "https://misskey.io/banner.png",
+        "lang": "ja-JP",
+        "location": "Tokyo",
+        "birthday": "2000-01-01",
+        "avatarBlurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+        "bannerBlurhash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4",
         "followersCount": 12,
         "followingCount": 34,
         "notesCount": 1006,
@@ -194,8 +200,86 @@ fn a_misskey_users_show_answer_maps_to_the_profile_columns() {
         shown.header_url.as_deref(),
         Some("https://misskey.io/banner.png")
     );
+    assert_eq!(shown.language.as_deref(), Some("ja-JP"));
+    assert_eq!(shown.location.as_deref(), Some("Tokyo"));
+    assert_eq!(shown.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        shown.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        shown.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
     assert_eq!(shown.bot, Some(false));
     assert_eq!(shown.locked, Some(true));
+}
+
+#[test]
+fn misskey_profile_details_drop_empty_values_and_strip_markup() {
+    let shown = shown_user(&json!({
+        "lang": " <b>ja-JP</b> ",
+        "location": "  ",
+        "birthday": "2000-01-01<script>alert(1)</script>",
+        "avatarBlurhash": "   ",
+        "bannerBlurhash": "banner-hash"
+    }));
+    assert_eq!(shown.language.as_deref(), Some("ja-JP"));
+    assert_eq!(shown.location, None);
+    assert_eq!(shown.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(shown.avatar_blurhash, None);
+    assert_eq!(shown.banner_blurhash.as_deref(), Some("banner-hash"));
+}
+
+#[test]
+fn an_actor_document_reads_profile_details_and_image_blurhashes() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "language": "ja-JP",
+        "location": "Kyoto",
+        "birthday": "2000-01-01",
+        "icon": {
+            "type": "Image",
+            "url": "https://misskey.io/avatar.png",
+            "blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+        },
+        "image": [{
+            "type": "Image",
+            "url": "https://misskey.io/banner.png",
+            "blurhash": "  L6PZfSi_.AyE_3t7t7R**0o#DgR4  "
+        }]
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    assert_eq!(facts.details.language.as_deref(), Some("ja-JP"));
+    assert_eq!(facts.details.location.as_deref(), Some("Kyoto"));
+    assert_eq!(facts.details.birthday.as_deref(), Some("2000-01-01"));
+    assert_eq!(
+        facts.details.avatar_blurhash.as_deref(),
+        Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+    );
+    assert_eq!(
+        facts.details.banner_blurhash.as_deref(),
+        Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+    );
+}
+
+#[test]
+fn an_actor_document_falls_back_to_vcard_bday_and_ignores_empty_details() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "vcard:bday": "1999-12-31",
+        "icon": { "url": "https://misskey.io/avatar.png", "blurhash": "  " }
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    assert_eq!(facts.details.birthday.as_deref(), Some("1999-12-31"));
+    assert_eq!(facts.details.avatar_blurhash, None);
+    assert_eq!(facts.details.language, None);
+    assert_eq!(facts.details.location, None);
+
+    let empty = actor_facts(&json!({ "id": ACTOR, "type": "Person" }), "misskey.io");
+    assert_eq!(empty.details, ActorProfileDetails::default());
 }
 
 #[test]

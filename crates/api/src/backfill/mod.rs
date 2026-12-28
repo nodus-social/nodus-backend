@@ -23,7 +23,10 @@ pub(crate) use graph::{is_backfill_in_flight as is_follow_list_backfilling, refr
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
 pub(crate) use thread::prepare_thread;
 
-pub(crate) use actor::{collection_total, total_items};
+pub(crate) use actor::{
+    actor_extra_details, actor_profile_details, changed_profile_details, collection_total,
+    total_items,
+};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
