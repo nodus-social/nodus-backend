@@ -16,7 +16,10 @@ use nodus_server_core::limits::{PAGE_MAX_ACCOUNTS, STATUS_MAX_CHARS};
 use nodus_server_core::{Id, PageSize};
 use nodus_server_store::hydrate::{ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
-use nodus_server_store::statuses::{self, InteractionAudience, NewStatus, PinOutcome, StatusRow};
+use nodus_server_store::statuses::{
+    self, Attendance, EventWindow, InteractionAudience, NewStatus, PinOutcome, StatusDetails,
+    StatusPlace, StatusRow,
+};
 
 use crate::auth::{Auth, MaybeAuth};
 use crate::dto::{
@@ -50,6 +53,12 @@ pub struct CreateStatus {
     /// Mastodon's nested `poll` object: `{"options": [...], "expires_in": 300, ...}`.
     #[serde(default)]
     pub poll: Option<PollForm>,
+    /// Optional place metadata: `{"name", "latitude", "longitude", "url"}`.
+    #[serde(default)]
+    pub place: Option<PlaceForm>,
+    /// Optional event window: `{"start_time", "end_time"}`.
+    #[serde(default)]
+    pub event: Option<EventForm>,
     /// The same fields as a form body spells them: `poll[options][]=yes`.
     #[serde(default, rename = "poll[options][]")]
     pub(crate) poll_options: Vec<String>,
@@ -81,6 +90,28 @@ pub struct PollForm {
     pub multiple: Option<bool>,
     #[serde(default)]
     pub hide_totals: Option<bool>,
+}
+
+/// The `place` a status is composed with.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PlaceForm {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// The `event` a status is composed with.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EventForm {
+    #[serde(default)]
+    pub start_time: Option<String>,
+    #[serde(default)]
+    pub end_time: Option<String>,
 }
 
 impl CreateStatus {
@@ -145,6 +176,8 @@ pub async fn create(
         // The draft is checked now as well as when it goes out, so a reader is told about
         // an empty post while they are still looking at it.
         validated(&request)?;
+        validated_place(&request)?;
+        validated_event(&request)?;
         let queued = crate::schedules::store(&state, &auth.0.account.id, at, &request).await?;
         return Ok(Json(queued).into_response());
     }
@@ -249,6 +282,9 @@ pub(crate) async fn publish(
 ) -> ApiResult<StatusRow> {
     let mut visibility = validated(&request)?;
     let poll = validated_poll(&request)?;
+    let place = validated_place(&request)?;
+    let event = validated_event(&request)?;
+    let details = StatusDetails { place, event };
     let text = request.status.trim();
     let media_ids = validate_media(state, account_id, &request.media_ids).await?;
     let requested_sensitive = request.sensitive.unwrap_or(false);
@@ -292,7 +328,7 @@ pub(crate) async fn publish(
         }),
         _ => None,
     };
-    let row = nodus_server_store::statuses::create_with_poll(
+    let row = nodus_server_store::statuses::create_with_details(
         state.store().pool(),
         &NewStatus {
             id: &id,
@@ -316,6 +352,7 @@ pub(crate) async fn publish(
         &mention_ids,
         &tags,
         new_poll.as_ref(),
+        &details,
     )
     .await?;
     // The instance's rules act on what its own accounts publish too. This runs after the
@@ -446,6 +483,96 @@ fn validated_poll(request: &CreateStatus) -> ApiResult<Option<NewPollRequest>> {
     }))
 }
 
+/// Checks a composed `place` object and normalises its optional fields.
+fn validated_place(request: &CreateStatus) -> ApiResult<Option<StatusPlace>> {
+    let Some(form) = &request.place else {
+        return Ok(None);
+    };
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::unprocessable(
+            "Validation failed: place name must not be empty",
+        ));
+    }
+    if let Some(latitude) = form.latitude {
+        if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
+            return Err(ApiError::unprocessable(
+                "Validation failed: place latitude must be between -90 and 90",
+            ));
+        }
+    }
+    if let Some(longitude) = form.longitude {
+        if !longitude.is_finite() || !(-180.0..=180.0).contains(&longitude) {
+            return Err(ApiError::unprocessable(
+                "Validation failed: place longitude must be between -180 and 180",
+            ));
+        }
+    }
+    let url = form
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(Some(StatusPlace {
+        name: name.to_owned(),
+        latitude: form.latitude,
+        longitude: form.longitude,
+        url,
+    }))
+}
+
+/// Checks a composed `event` window: valid RFC 3339 times and an end never before its start.
+fn validated_event(request: &CreateStatus) -> ApiResult<Option<EventWindow>> {
+    let Some(form) = &request.event else {
+        return Ok(None);
+    };
+    let raw_start = form
+        .start_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::unprocessable(
+                "Validation failed: event start_time must be an ISO 8601 timestamp",
+            )
+        })?;
+    let start_time = chrono::DateTime::parse_from_rfc3339(raw_start)
+        .map_err(|_| {
+            ApiError::unprocessable(
+                "Validation failed: event start_time must be an ISO 8601 timestamp",
+            )
+        })?
+        .with_timezone(&chrono::Utc);
+    let end_time = match form
+        .end_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw_end) => {
+            let end = chrono::DateTime::parse_from_rfc3339(raw_end)
+                .map_err(|_| {
+                    ApiError::unprocessable(
+                        "Validation failed: event end_time must be an ISO 8601 timestamp",
+                    )
+                })?
+                .with_timezone(&chrono::Utc);
+            if end < start_time {
+                return Err(ApiError::unprocessable(
+                    "Validation failed: event end_time must not be before start_time",
+                ));
+            }
+            Some(end)
+        }
+        None => None,
+    };
+    Ok(Some(EventWindow {
+        start_time,
+        end_time,
+    }))
+}
+
 pub async fn show(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
@@ -454,6 +581,69 @@ pub async fn show(
     let mut row = visible_status(&state, auth.as_ref(), &id).await?;
     crate::remote_counts::refresh_show(&state, &mut row).await;
     Ok(Json(dto(&state, &row, auth.as_ref()).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttendanceBody {
+    #[serde(default)]
+    pub attendance: Option<String>,
+}
+
+/// `POST /api/v1/statuses/{id}/attendance`
+///
+/// Sets or clears the viewer's answer to an event status. The response is the refreshed
+/// status document so the client sees the new tallies without a second read.
+pub async fn attendance(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    Json(body): Json<AttendanceBody>,
+) -> ApiResult<Json<StatusDto>> {
+    auth.require_scope("write:statuses")?;
+    let row = visible_status(&state, Some(&auth), &id).await?;
+    if row.event_start_time.is_none() {
+        return Err(ApiError::unprocessable(
+            "Validation failed: status has no event",
+        ));
+    }
+    let requested = body
+        .attendance
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match requested {
+        None => {
+            nodus_server_store::statuses::clear_attendance(
+                state.store().pool(),
+                &row.id,
+                &auth.0.account.id,
+            )
+            .await?;
+        }
+        Some(value) if value.eq_ignore_ascii_case("clear") => {
+            nodus_server_store::statuses::clear_attendance(
+                state.store().pool(),
+                &row.id,
+                &auth.0.account.id,
+            )
+            .await?;
+        }
+        Some(value) => {
+            let parsed = Attendance::parse(&value.to_ascii_lowercase()).ok_or_else(|| {
+                ApiError::unprocessable(
+                    "Validation failed: attendance must be will_attend, might_attend, will_not_attend or clear",
+                )
+            })?;
+            nodus_server_store::statuses::set_attendance(
+                state.store().pool(),
+                &row.id,
+                &auth.0.account.id,
+                parsed,
+            )
+            .await?;
+        }
+    }
+    Ok(Json(dto(&state, &row, Some(&auth)).await?))
 }
 
 /// One revision in a status's edit history.
@@ -1344,12 +1534,18 @@ async fn decorate(
             domain: account.domain,
         });
     }
+    let attendance = if dto.event.is_some() {
+        nodus_server_store::statuses::event_attendance(pool, status_id, viewer_id).await?
+    } else {
+        nodus_server_store::statuses::EventAttendanceCounts::default()
+    };
     apply_decorations(
         dto,
         &nodus_server_store::StatusDecorations {
             tags,
             emojis,
             mentions,
+            attendance,
         },
         state.instance(),
         origin_host,
@@ -1405,6 +1601,15 @@ pub(crate) fn apply_decorations(
             })
         })
         .collect();
+    if let Some(event) = dto.event.as_mut() {
+        event.will_attend = decorations.attendance.will_attend;
+        event.might_attend = decorations.attendance.might_attend;
+        event.will_not_attend = decorations.attendance.will_not_attend;
+        event.viewer_attendance = decorations
+            .attendance
+            .viewer_attendance
+            .map(|attendance| attendance.as_str().to_owned());
+    }
 }
 
 pub(crate) async fn visible_status(

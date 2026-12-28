@@ -159,7 +159,7 @@ async fn decorations_carry_the_values_that_were_inserted() {
 
     let outcome = store
         .batch()
-        .decorations(&[decorated.clone(), bare.clone()])
+        .decorations(&[decorated.clone(), bare.clone()], None)
         .run()
         .await
         .expect("run the batch");
@@ -177,6 +177,7 @@ async fn decorations_carry_the_values_that_were_inserted() {
                 username: "bob".to_owned(),
                 domain: None,
             }],
+            attendance: Default::default(),
         }),
         "exactly the tag, emoji and mention that were inserted"
     );

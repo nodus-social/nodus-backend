@@ -20,6 +20,7 @@ use rsa::rand_core::OsRng;
 use rsa::RsaPrivateKey;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sqlx::types::Json as SqlJson;
 
 use nodus_server_core::limits::{LIBRARY_MAX_ITEMS, PAGE_MAX};
 use nodus_server_core::PageParams;
@@ -34,7 +35,7 @@ use nodus_server_store::libraries;
 use nodus_server_store::media;
 use nodus_server_store::polls;
 use nodus_server_store::relay;
-use nodus_server_store::statuses::{self, StatusRow};
+use nodus_server_store::statuses::{self, EventWindow, StatusDetails, StatusPlace, StatusRow};
 
 use crate::dto::profile_picture_url;
 use crate::error::{ApiError, ApiResult};
@@ -897,7 +898,7 @@ async fn update_remote_note(
     let spoiler_text = crate::html::escape_text(&note.summary);
     let visibility = (value.get("to").is_some() || value.get("cc").is_some())
         .then(|| addressed(&note.to, &note.cc));
-    let Some(row) = statuses::update_remote_content(
+    let Some(row) = statuses::update_remote_content_with_details(
         state.store().pool(),
         &note.id,
         &remote.id,
@@ -906,6 +907,7 @@ async fn update_remote_note(
         &spoiler_text,
         note.sensitive,
         visibility,
+        &note_details(note),
     )
     .await?
     else {
@@ -1821,7 +1823,7 @@ async fn ingest_note_document(
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
     let derived = crate::backfill::published_id(&note.id, Some(&note.published));
-    let row = statuses::upsert_remote(
+    let row = statuses::upsert_remote_with_details(
         state.store().pool(),
         &statuses::NewRemoteStatus {
             id: id.unwrap_or(&derived),
@@ -1836,6 +1838,7 @@ async fn ingest_note_document(
             in_reply_to_account_id: parent.as_ref().map(|row| row.account_id.as_str()),
             created_at,
         },
+        &note_details(&note),
     )
     .await?;
     record_inline_counts(state, value, &row.id).await?;
@@ -2008,13 +2011,19 @@ pub(crate) async fn refresh_note(
     let spoiler_text = crate::html::escape_text(&note.summary);
     let visibility = (value.get("to").is_some() || value.get("cc").is_some())
         .then(|| addressed(&note.to, &note.cc));
+    let details = note_details(&note);
+    let details_changed = existing.place.as_ref().map(|SqlJson(place)| place)
+        != details.place.as_ref()
+        || existing.event_start_time != details.event.as_ref().map(|event| event.start_time)
+        || existing.event_end_time != details.event.as_ref().and_then(|event| event.end_time);
     let content_changed = existing.content != content
         || existing.content_html != content_html
         || existing.spoiler_text != spoiler_text
         || existing.sensitive != note.sensitive
-        || visibility.is_some_and(|visibility| existing.visibility != visibility);
+        || visibility.is_some_and(|visibility| existing.visibility != visibility)
+        || details_changed;
     let row = if content_changed {
-        statuses::update_remote_content(
+        statuses::update_remote_content_with_details(
             pool,
             &note.id,
             &remote.id,
@@ -2023,6 +2032,7 @@ pub(crate) async fn refresh_note(
             &spoiler_text,
             note.sensitive,
             visibility,
+            &details,
         )
         .await?
         .unwrap_or(existing)
@@ -2469,6 +2479,34 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
             }
         })
         .collect();
+    let mut extra = Map::new();
+    if let Some(SqlJson(place)) = &row.place {
+        let mut place_object = Map::new();
+        place_object.insert("type".to_owned(), json!("Place"));
+        place_object.insert("name".to_owned(), json!(place.name));
+        if let Some(latitude) = place.latitude {
+            place_object.insert("latitude".to_owned(), json!(latitude));
+        }
+        if let Some(longitude) = place.longitude {
+            place_object.insert("longitude".to_owned(), json!(longitude));
+        }
+        if let Some(url) = &place.url {
+            place_object.insert("url".to_owned(), json!(url));
+        }
+        extra.insert("location".to_owned(), Value::Object(place_object));
+    }
+    if let Some(start_time) = row.event_start_time {
+        extra.insert(
+            "startTime".to_owned(),
+            json!(start_time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        );
+        if let Some(end_time) = row.event_end_time {
+            extra.insert(
+                "endTime".to_owned(),
+                json!(end_time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            );
+        }
+    }
     Ok(Note {
         id: id.clone(),
         kind: "Note".to_owned(),
@@ -2491,7 +2529,77 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
             .into_iter()
             .map(|href| Mention { href, name: None })
             .collect(),
-        extra: Map::default(),
+        extra,
+    })
+}
+
+/// Reads the `location`, `startTime` and `endTime` a remote note carries into the stored
+/// place/event shape. Invalid pieces are ignored rather than failing the ingest.
+fn note_details(note: &Note) -> StatusDetails {
+    StatusDetails {
+        place: note.extra.get("location").and_then(place_from_value),
+        event: event_from_extra(note.extra.get("startTime"), note.extra.get("endTime")),
+    }
+}
+
+fn place_from_value(value: &Value) -> Option<StatusPlace> {
+    match value {
+        Value::String(name) => {
+            let name = name.trim();
+            (!name.is_empty()).then(|| StatusPlace {
+                name: name.to_owned(),
+                latitude: None,
+                longitude: None,
+                url: None,
+            })
+        }
+        Value::Object(map) => {
+            let name = map
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            let latitude = map
+                .get("latitude")
+                .and_then(Value::as_f64)
+                .filter(|latitude| latitude.is_finite() && (-90.0..=90.0).contains(latitude));
+            let longitude = map
+                .get("longitude")
+                .and_then(Value::as_f64)
+                .filter(|longitude| longitude.is_finite() && (-180.0..=180.0).contains(longitude));
+            let url = map
+                .get("url")
+                .and_then(|url| match url {
+                    Value::String(url) => Some(url.as_str()),
+                    Value::Object(link) => link.get("href").and_then(Value::as_str),
+                    _ => None,
+                })
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(ToOwned::to_owned);
+            Some(StatusPlace {
+                name: name.to_owned(),
+                latitude,
+                longitude,
+                url,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn event_from_extra(start: Option<&Value>, end: Option<&Value>) -> Option<EventWindow> {
+    let start_time = chrono::DateTime::parse_from_rfc3339(start.and_then(Value::as_str)?.trim())
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let end_time = end
+        .and_then(Value::as_str)
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|date| date.with_timezone(&chrono::Utc))
+        .filter(|end_time| *end_time >= start_time);
+    Some(EventWindow {
+        start_time,
+        end_time,
     })
 }
 
@@ -4747,6 +4855,134 @@ mod tests {
         .await
         .expect("insert status and poll");
         (account, row, poll_id)
+    }
+
+    #[tokio::test]
+    async fn a_local_event_note_carries_location_and_event_times() {
+        with_isolated_state(|store, state| async move {
+            let username = format!("event_{}", Id::new());
+            let account = accounts::insert(
+                store.pool(),
+                &accounts::NewAccount {
+                    username: &username,
+                    display_name: &username,
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert local account");
+            let status_id = Id::new().to_string();
+            let start_time = chrono::DateTime::parse_from_rfc3339("2026-07-01T18:00:00Z")
+                .expect("start")
+                .with_timezone(&chrono::Utc);
+            let end_time = chrono::DateTime::parse_from_rfc3339("2026-07-01T20:00:00Z")
+                .expect("end")
+                .with_timezone(&chrono::Utc);
+            let details = StatusDetails {
+                place: Some(StatusPlace {
+                    name: "People's Park".to_owned(),
+                    latitude: Some(52.5),
+                    longitude: Some(13.5),
+                    url: Some("https://example.test/park".to_owned()),
+                }),
+                event: Some(EventWindow {
+                    start_time,
+                    end_time: Some(end_time),
+                }),
+            };
+            let row = statuses::create_with_details(
+                store.pool(),
+                &statuses::NewStatus {
+                    id: &status_id,
+                    account_id: &account.id,
+                    content: "meet at the park",
+                    content_html: "<p>meet at the park</p>",
+                    content_source: Some("meet at the park"),
+                    content_format: "html",
+                    spoiler_text: "",
+                    visibility: "public",
+                    sensitive: false,
+                    in_reply_to_id: None,
+                    in_reply_to_account_id: None,
+                    reblog_of_id: None,
+                    language: Some("en"),
+                },
+                &[],
+                &[],
+                &[],
+                None,
+                &details,
+            )
+            .await
+            .expect("insert status with details");
+            let activity = status_activity(&state, &row, &account)
+                .await
+                .expect("build create");
+            let value = activity.to_json();
+            let object = &value["object"];
+            assert_eq!(
+                object["location"],
+                json!({
+                    "type": "Place",
+                    "name": "People's Park",
+                    "latitude": 52.5,
+                    "longitude": 13.5,
+                    "url": "https://example.test/park"
+                })
+            );
+            assert_eq!(object["startTime"], "2026-07-01T18:00:00Z");
+            assert_eq!(object["endTime"], "2026-07-01T20:00:00Z");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_ingested_note_stores_place_and_event_fields() {
+        with_isolated_state(|store, state| async move {
+            let author = seed_remote(&store, "https://remote.test/users/mallory").await;
+            let note_uri = format!("https://remote.test/notes/{}", Id::new());
+            let note = json!({
+                "id": note_uri,
+                "type": "Note",
+                "attributedTo": author.uri.clone().unwrap(),
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>be there</p>",
+                "location": {
+                    "type": "Place",
+                    "name": "Remote Hall",
+                    "latitude": 40.7128,
+                    "longitude": -74.006,
+                    "url": "https://remote.test/hall"
+                },
+                "startTime": "2026-08-01T10:00:00Z",
+                "endTime": "2026-08-01T12:00:00Z"
+            });
+            ingest_note(&state, &author, &note)
+                .await
+                .expect("ingest note");
+            let row = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("stored status");
+            let place = row.place.expect("place stored").0;
+            assert_eq!(place.name, "Remote Hall");
+            assert_eq!(place.latitude, Some(40.7128));
+            assert_eq!(place.longitude, Some(-74.006));
+            assert_eq!(place.url.as_deref(), Some("https://remote.test/hall"));
+            assert_eq!(
+                row.event_start_time
+                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                Some("2026-08-01T10:00:00Z".to_owned())
+            );
+            assert_eq!(
+                row.event_end_time
+                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                Some("2026-08-01T12:00:00Z".to_owned())
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

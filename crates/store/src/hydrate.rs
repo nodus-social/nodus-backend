@@ -45,7 +45,10 @@ enum EssentialOp {
     Accounts(Vec<String>),
     MediaByStatus(Vec<String>),
     Relationships(String, Vec<String>),
-    Decorations(Vec<String>),
+    Decorations {
+        statuses: Vec<String>,
+        viewer: Option<String>,
+    },
     ExternalIds {
         statuses: Vec<String>,
         accounts: Vec<String>,
@@ -149,8 +152,10 @@ impl Batch<'_> {
                     outcome.relationships =
                         relationships::fetch_relationships(&mut *tx, viewer, ids).await?;
                 }
-                EssentialOp::Decorations(ids) => {
-                    outcome.decorations = decorations::fetch_decorations(&mut *tx, ids).await?;
+                EssentialOp::Decorations { statuses, viewer } => {
+                    outcome.decorations =
+                        decorations::fetch_decorations(&mut *tx, statuses, viewer.as_deref())
+                            .await?;
                 }
                 EssentialOp::ExternalIds { statuses, accounts } => {
                     outcome.external_ids =

@@ -9,11 +9,73 @@ use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{FromRow, PgPool};
 
 use nodus_server_core::limits::BIG_ACCOUNT_THRESHOLD;
 use nodus_server_core::{PageOrder, PageParams, PageSize, Visibility};
+
+/// A place a status points at, stored as the wire object's data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusPlace {
+    pub name: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub url: Option<String>,
+}
+
+/// When a status's event starts and (optionally) ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventWindow {
+    pub start_time: DateTime<Utc>,
+    pub end_time: Option<DateTime<Utc>>,
+}
+
+/// The optional place and event metadata a status is written with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatusDetails {
+    pub place: Option<StatusPlace>,
+    pub event: Option<EventWindow>,
+}
+
+/// What one account answered about an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attendance {
+    WillAttend,
+    MightAttend,
+    WillNotAttend,
+}
+
+impl Attendance {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WillAttend => "will_attend",
+            Self::MightAttend => "might_attend",
+            Self::WillNotAttend => "will_not_attend",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "will_attend" => Some(Self::WillAttend),
+            "might_attend" => Some(Self::MightAttend),
+            "will_not_attend" => Some(Self::WillNotAttend),
+            _ => None,
+        }
+    }
+}
+
+/// Event attendance tallies for one status, plus the viewer's own answer when present.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventAttendanceCounts {
+    pub will_attend: i64,
+    pub might_attend: i64,
+    pub will_not_attend: i64,
+    pub viewer_attendance: Option<Attendance>,
+}
 
 /// A row of `status`, as the timeline queries return it.
 #[derive(Debug, Clone, FromRow)]
@@ -58,6 +120,11 @@ pub struct StatusRow {
     /// The origin's reaction map, keyed by emoji or custom shortcode. Empty for a local
     /// status and until a remote note's reaction tally has been read.
     pub remote_reactions: Json<BTreeMap<String, i64>>,
+    /// Place metadata, when the status names a location.
+    pub place: Option<Json<StatusPlace>>,
+    /// Event window start; `None` when the status is not an event.
+    pub event_start_time: Option<DateTime<Utc>>,
+    pub event_end_time: Option<DateTime<Utc>>,
 }
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
@@ -65,7 +132,8 @@ pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s
      s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count, \
      s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
-     s.remote_counts_at, s.remote_counts_failed, s.remote_reactions";
+     s.remote_counts_at, s.remote_counts_failed, s.remote_reactions, \
+     s.place, s.event_start_time, s.event_end_time";
 
 /// A page of statuses, newest first.
 #[derive(Debug, Clone)]
@@ -295,6 +363,15 @@ pub async fn upsert_remote(
     pool: &PgPool,
     new: &NewRemoteStatus<'_>,
 ) -> Result<StatusRow, sqlx::Error> {
+    upsert_remote_with_details(pool, new, &StatusDetails::default()).await
+}
+
+/// Inserts or refreshes a remote note, carrying the place and event metadata it published.
+pub async fn upsert_remote_with_details(
+    pool: &PgPool,
+    new: &NewRemoteStatus<'_>,
+    details: &StatusDetails,
+) -> Result<StatusRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The previous version is read before the upsert so the history can tell a real
     // change from a peer repeating itself.
@@ -308,12 +385,14 @@ pub async fn upsert_remote(
     let inserted = previous.is_none();
     let sql = format!(
         "INSERT INTO status (id, account_id, uri, content, content_html, spoiler_text, \
-             visibility, sensitive, in_reply_to_id, in_reply_to_account_id, local, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, $11) \
+             visibility, sensitive, in_reply_to_id, in_reply_to_account_id, local, created_at, \
+             place, event_start_time, event_end_time) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, $11, $12, $13, $14) \
          ON CONFLICT (uri) DO UPDATE SET content = EXCLUDED.content, \
              content_html = EXCLUDED.content_html, spoiler_text = EXCLUDED.spoiler_text, \
              sensitive = EXCLUDED.sensitive, visibility = EXCLUDED.visibility, \
-             edited_at = now() \
+             place = EXCLUDED.place, event_start_time = EXCLUDED.event_start_time, \
+             event_end_time = EXCLUDED.event_end_time, edited_at = now() \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     let row = sqlx::query_as::<_, StatusRow>(&sql)
@@ -328,6 +407,9 @@ pub async fn upsert_remote(
         .bind(new.in_reply_to_id)
         .bind(new.in_reply_to_account_id)
         .bind(new.created_at)
+        .bind(details.place.as_ref().map(|place| Json(place.clone())))
+        .bind(details.event.map(|event| event.start_time))
+        .bind(details.event.and_then(|event| event.end_time))
         .fetch_one(&mut *tx)
         .await?;
     if let Some((old_content, old_spoiler, old_sensitive)) = previous {
@@ -425,7 +507,7 @@ pub async fn link_remote_reply(
 /// Refreshes a remote note from an edit by its author.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one statement replaces the editable content fields of a stored remote note"
+    reason = "one statement replaces the editable content and visibility of a stored remote note"
 )]
 pub async fn update_remote_content(
     pool: &PgPool,
@@ -436,6 +518,36 @@ pub async fn update_remote_content(
     spoiler_text: &str,
     sensitive: bool,
     visibility: Option<&str>,
+) -> Result<Option<StatusRow>, sqlx::Error> {
+    update_remote_content_with_details(
+        pool,
+        uri,
+        account_id,
+        content,
+        content_html,
+        spoiler_text,
+        sensitive,
+        visibility,
+        &StatusDetails::default(),
+    )
+    .await
+}
+
+/// The same edit, carrying the place and event metadata the edited note now publishes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one statement replaces the editable content, place and event fields of a stored remote note"
+)]
+pub async fn update_remote_content_with_details(
+    pool: &PgPool,
+    uri: &str,
+    account_id: &str,
+    content: &str,
+    content_html: &str,
+    spoiler_text: &str,
+    sensitive: bool,
+    visibility: Option<&str>,
+    details: &StatusDetails,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The row's own text decides whether this is a revision: an Update that says what we
@@ -450,7 +562,8 @@ pub async fn update_remote_content(
     .await?;
     let sql = format!(
         "UPDATE status SET content = $3, content_html = $4, spoiler_text = $5, \
-             sensitive = $6, visibility = COALESCE($7, visibility), edited_at = now() \
+             sensitive = $6, visibility = COALESCE($7, visibility), \
+             place = $8, event_start_time = $9, event_end_time = $10, edited_at = now() \
           WHERE uri = $1 AND account_id = $2 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -462,6 +575,9 @@ pub async fn update_remote_content(
         .bind(spoiler_text)
         .bind(sensitive)
         .bind(visibility)
+        .bind(details.place.as_ref().map(|place| Json(place.clone())))
+        .bind(details.event.map(|event| event.start_time))
+        .bind(details.event.and_then(|event| event.end_time))
         .fetch_optional(&mut *tx)
         .await?;
     if let (Some((old_content, old_spoiler, old_sensitive, old_html)), Some(row)) = (previous, &row)
@@ -1536,12 +1652,20 @@ async fn insert_row(
     conn: &mut sqlx::PgConnection,
     new: &NewStatus<'_>,
 ) -> Result<StatusRow, sqlx::Error> {
+    insert_row_with_details(conn, new, &StatusDetails::default()).await
+}
+
+async fn insert_row_with_details(
+    conn: &mut sqlx::PgConnection,
+    new: &NewStatus<'_>,
+    details: &StatusDetails,
+) -> Result<StatusRow, sqlx::Error> {
     let sql = format!(
         "INSERT INTO status (id, account_id, content, content_html, content_source, \
                              content_format, spoiler_text, visibility, sensitive, \
                              in_reply_to_id, in_reply_to_account_id, reblog_of_id, \
-                             language, local) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true) \
+                             language, local, place, event_start_time, event_end_time) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, $14, $15, $16) \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     sqlx::query_as::<_, StatusRow>(&sql)
@@ -1558,6 +1682,9 @@ async fn insert_row(
         .bind(new.in_reply_to_account_id)
         .bind(new.reblog_of_id)
         .bind(new.language)
+        .bind(details.place.as_ref().map(|place| Json(place.clone())))
+        .bind(details.event.map(|event| event.start_time))
+        .bind(details.event.and_then(|event| event.end_time))
         .fetch_one(conn)
         .await
 }
@@ -1630,7 +1757,77 @@ pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, co
      reblog_of_id, language, local, edited_at, quarantined_at, pinned_at, created_at, \
      favourites_count, reblogs_count, replies_count, \
      remote_favourites_count, remote_reblogs_count, remote_replies_count, \
-     remote_counts_at, remote_counts_failed, remote_reactions";
+     remote_counts_at, remote_counts_failed, remote_reactions, \
+     place, event_start_time, event_end_time";
+
+/// Records an account's attendance answer on an event status, replacing any previous answer.
+pub async fn set_attendance(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+    attendance: Attendance,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO status_attendance (status_id, account_id, attendance) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (status_id, account_id) \
+         DO UPDATE SET attendance = EXCLUDED.attendance, updated_at = now()",
+    )
+    .bind(status_id)
+    .bind(account_id)
+    .bind(attendance.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Removes an account's attendance answer from an event status.
+pub async fn clear_attendance(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM status_attendance WHERE status_id = $1 AND account_id = $2")
+        .bind(status_id)
+        .bind(account_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Attendance tallies for one status plus the viewer's own answer when signed in.
+pub async fn event_attendance(
+    pool: &PgPool,
+    status_id: &str,
+    viewer: Option<&str>,
+) -> Result<EventAttendanceCounts, sqlx::Error> {
+    #[derive(FromRow)]
+    struct Row {
+        will_attend: i64,
+        might_attend: i64,
+        will_not_attend: i64,
+        viewer_attendance: Option<String>,
+    }
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT \
+            COUNT(*) FILTER (WHERE attendance = 'will_attend')::bigint AS will_attend, \
+            COUNT(*) FILTER (WHERE attendance = 'might_attend')::bigint AS might_attend, \
+            COUNT(*) FILTER (WHERE attendance = 'will_not_attend')::bigint AS will_not_attend, \
+            (SELECT a.attendance FROM status_attendance a \
+              WHERE a.status_id = $1 AND a.account_id = $2::text) AS viewer_attendance \
+         FROM status_attendance WHERE status_id = $1",
+    )
+    .bind(status_id)
+    .bind(viewer)
+    .fetch_one(pool)
+    .await?;
+    Ok(EventAttendanceCounts {
+        will_attend: row.will_attend,
+        might_attend: row.might_attend,
+        will_not_attend: row.will_not_attend,
+        viewer_attendance: row.viewer_attendance.as_deref().and_then(Attendance::parse),
+    })
+}
 
 /// Reaction storage and the merged remote/local tally live in [`crate::reactions`].
 pub use crate::reactions::{
@@ -1716,8 +1913,30 @@ pub async fn create_with_poll(
     tags: &[String],
     new_poll: Option<&crate::polls::NewPoll<'_>>,
 ) -> Result<StatusRow, sqlx::Error> {
+    create_with_details(
+        pool,
+        new,
+        media_ids,
+        mention_ids,
+        tags,
+        new_poll,
+        &StatusDetails::default(),
+    )
+    .await
+}
+
+/// Inserts a status with its poll, place and event window in one transaction.
+pub async fn create_with_details(
+    pool: &PgPool,
+    new: &NewStatus<'_>,
+    media_ids: &[String],
+    mention_ids: &[String],
+    tags: &[String],
+    new_poll: Option<&crate::polls::NewPoll<'_>>,
+    details: &StatusDetails,
+) -> Result<StatusRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let row = insert_row(&mut tx, new).await?;
+    let row = insert_row_with_details(&mut tx, new, details).await?;
     if let Some(new_poll) = new_poll {
         crate::polls::create_in_tx(&mut tx, new_poll).await?;
     }

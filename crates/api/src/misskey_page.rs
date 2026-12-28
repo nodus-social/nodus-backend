@@ -53,7 +53,7 @@ pub(crate) async fn page_reads(
         .batch()
         .media_by_status(ids)
         .reactions(ids)
-        .decorations(ids)
+        .decorations(ids, None)
         .external_ids(ids, author_ids)
         .run()
         .await?;

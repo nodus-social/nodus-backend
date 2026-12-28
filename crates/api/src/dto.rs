@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use sqlx::types::Json;
 
 use nodus_server_core::limits::{
     IMAGE_SIZE_LIMIT, MEDIA_MAX_ATTACHMENTS, STATUS_MAX_CHARS, URL_RESERVED_CHARS, VIDEO_SIZE_LIMIT,
@@ -15,7 +16,7 @@ use nodus_server_core::Id;
 use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::hydrate::{BatchOutcome, PictureSize, ProfilePictures, RowMap};
 use nodus_server_store::media::MediaRow;
-use nodus_server_store::statuses::{ReactionCount, StatusRow};
+use nodus_server_store::statuses::{ReactionCount, StatusPlace, StatusRow};
 
 use crate::media::ProfileSlot;
 use crate::state::InstanceConfig;
@@ -481,6 +482,10 @@ pub struct StatusDto {
     pub emojis: Vec<serde_json::Value>,
     pub card: Option<serde_json::Value>,
     pub poll: Option<serde_json::Value>,
+    /// Place metadata attached to the status, or `null` when none was composed.
+    pub place: Option<PlaceDto>,
+    /// Event window and attendance for the status, or `null` when it is not an event.
+    pub event: Option<EventDto>,
     pub application: Option<ApplicationDto>,
     pub favourited: bool,
     pub reblogged: bool,
@@ -497,6 +502,37 @@ pub struct StatusDto {
     /// viewer is anonymous or has not reacted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer_reaction: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaceDto {
+    pub name: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub url: Option<String>,
+}
+
+impl PlaceDto {
+    #[must_use]
+    pub fn from_place(place: &StatusPlace) -> Self {
+        Self {
+            name: place.name.clone(),
+            latitude: place.latitude,
+            longitude: place.longitude,
+            url: place.url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventDto {
+    pub start_time: DateTime<Utc>,
+    pub end_time: Option<DateTime<Utc>>,
+    pub will_attend: i64,
+    pub might_attend: i64,
+    pub will_not_attend: i64,
+    /// Present only for a signed-in viewer who answered, otherwise `null`.
+    pub viewer_attendance: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -722,6 +758,18 @@ impl StatusDto {
             emojis: Vec::new(),
             card: None,
             poll: None,
+            place: row
+                .place
+                .as_ref()
+                .map(|Json(place)| PlaceDto::from_place(place)),
+            event: row.event_start_time.map(|start_time| EventDto {
+                start_time,
+                end_time: row.event_end_time,
+                will_attend: 0,
+                might_attend: 0,
+                will_not_attend: 0,
+                viewer_attendance: None,
+            }),
             application: Some(ApplicationDto {
                 name: "Nodus".to_owned(),
                 website: None,

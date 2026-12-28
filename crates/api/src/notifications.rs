@@ -359,7 +359,7 @@ async fn page_parts(
         .accounts(&account_ids)
         .profile_pictures(&account_ids)
         .media_by_status(&page_ids)
-        .decorations(&page_ids)
+        .decorations(&page_ids, Some(viewer))
         .polls(&page_ids, Some(viewer))
         .reactions(&page_ids)
         .run()

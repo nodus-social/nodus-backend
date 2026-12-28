@@ -20,7 +20,7 @@ use serde::Deserialize;
 use sqlx::types::Json;
 
 use super::{Batch, EssentialOp, RowMap};
-use crate::statuses::StatusEmoji;
+use crate::statuses::{Attendance, EventAttendanceCounts, StatusEmoji};
 
 /// What a status carries beside its own columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub struct StatusDecorations {
     pub emojis: Vec<StatusEmoji>,
     /// The accounts the status mentions, ordered by account id.
     pub mentions: Vec<MentionRow>,
+    /// Event attendance tallies and the viewer's own answer, when the status is an event.
+    pub attendance: EventAttendanceCounts,
 }
 
 /// A mentioned account, reduced to what a mention payload is built from.
@@ -42,20 +44,26 @@ pub struct MentionRow {
 }
 
 impl Batch<'_> {
-    /// Tags, custom emoji and mentions for these status ids. Essential: a page whose
-    /// statuses lost their mentions and hashtags is not the page the client rendered.
+    /// Tags, custom emoji, mentions and event attendance for these status ids. Essential: a
+    /// page whose statuses lost their mentions and hashtags is not the page the client
+    /// rendered.
     #[must_use]
-    pub fn decorations(mut self, ids: &[String]) -> Self {
-        self.essential.push(EssentialOp::Decorations(ids.to_vec()));
+    pub fn decorations(mut self, ids: &[String], viewer: Option<&str>) -> Self {
+        self.essential.push(EssentialOp::Decorations {
+            statuses: ids.to_vec(),
+            viewer: viewer.map(ToOwned::to_owned),
+        });
         self
     }
 }
 
-/// One statement for two tables and a join: the alternative is three round trips per page,
-/// or one per row, and either way the three families can disagree about the same instant.
+/// One statement for the decoration tables and a join: the alternative is several round
+/// trips per page, or one per row, and either way the families can disagree about the same
+/// instant.
 pub(super) async fn fetch_decorations<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     status_ids: &[String],
+    viewer: Option<&str>,
 ) -> Result<RowMap<StatusDecorations>, sqlx::Error> {
     let rows = sqlx::query_as::<_, DecorationsRow>(
         "WITH requested AS (SELECT unnest($1::text[]) AS status_id), \
@@ -71,14 +79,27 @@ pub(super) async fn fetch_decorations<'e>(
                                       ORDER BY a.id) \
                        FROM status_mention m JOIN account a ON a.id = m.account_id \
                       WHERE m.status_id = r.status_id) AS mentions, \
-                    (SELECT s.remote_reaction_emojis FROM status s WHERE s.id = r.status_id) AS reaction_emojis \
+                    (SELECT s.remote_reaction_emojis FROM status s WHERE s.id = r.status_id) AS reaction_emojis, \
+                    tally.will_attend, tally.might_attend, tally.will_not_attend, \
+                    (SELECT a.attendance FROM status_attendance a \
+                      WHERE a.status_id = r.status_id AND a.account_id = $2::text) AS viewer_attendance \
                FROM requested r \
+               CROSS JOIN LATERAL ( \
+                   SELECT COUNT(*) FILTER (WHERE a.attendance = 'will_attend')::bigint AS will_attend, \
+                          COUNT(*) FILTER (WHERE a.attendance = 'might_attend')::bigint AS might_attend, \
+                          COUNT(*) FILTER (WHERE a.attendance = 'will_not_attend')::bigint AS will_not_attend \
+                     FROM status_attendance a WHERE a.status_id = r.status_id \
+               ) tally \
          ) \
-         SELECT status_id, tags, emojis, mentions, reaction_emojis FROM decorated \
+         SELECT status_id, tags, emojis, mentions, reaction_emojis, \
+                will_attend, might_attend, will_not_attend, viewer_attendance FROM decorated \
           WHERE tags IS NOT NULL OR emojis IS NOT NULL OR mentions IS NOT NULL \
-             OR (reaction_emojis IS NOT NULL AND reaction_emojis <> '{}'::jsonb)",
+             OR (reaction_emojis IS NOT NULL AND reaction_emojis <> '{}'::jsonb) \
+             OR will_attend > 0 OR might_attend > 0 OR will_not_attend > 0 \
+             OR viewer_attendance IS NOT NULL",
     )
     .bind(status_ids)
+    .bind(viewer)
     .fetch_all(executor)
     .await?;
     Ok(rows
@@ -99,6 +120,12 @@ pub(super) async fn fetch_decorations<'e>(
                     .mentions
                     .map(|Json(mentions)| mentions)
                     .unwrap_or_default(),
+                attendance: EventAttendanceCounts {
+                    will_attend: row.will_attend,
+                    might_attend: row.might_attend,
+                    will_not_attend: row.will_not_attend,
+                    viewer_attendance: row.viewer_attendance.as_deref().and_then(Attendance::parse),
+                },
             };
             (row.status_id, decorations)
         })
@@ -113,4 +140,8 @@ struct DecorationsRow {
     emojis: Option<Json<Vec<StatusEmoji>>>,
     mentions: Option<Json<Vec<MentionRow>>>,
     reaction_emojis: Option<serde_json::Value>,
+    will_attend: i64,
+    might_attend: i64,
+    will_not_attend: i64,
+    viewer_attendance: Option<String>,
 }

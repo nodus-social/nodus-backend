@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::statuses::{CreateStatus, PollForm};
+use crate::statuses::{CreateStatus, EventForm, PlaceForm, PollForm};
 
 /// How long one worker owns a claimed scheduled post. Publishing a row is local work, so
 /// this is generous enough for a full batch while still recovering a crashed worker's row.
@@ -40,6 +40,10 @@ pub struct ScheduledParams {
     /// Kept as the nested shape so a scheduled poll round-trips through the queue.
     #[serde(default)]
     pub poll: Option<PollForm>,
+    #[serde(default)]
+    pub place: Option<PlaceForm>,
+    #[serde(default)]
+    pub event: Option<EventForm>,
 }
 
 /// One queued post, as Mastodon shapes it.
@@ -64,6 +68,8 @@ impl ScheduledStatusDto {
                 in_reply_to_id: None,
                 language: None,
                 poll: None,
+                place: None,
+                event: None,
             },
         );
         Self {
@@ -124,6 +130,8 @@ pub(crate) async fn store(
         in_reply_to_id: request.in_reply_to_id.clone(),
         language: request.language.clone().filter(|value| !value.is_empty()),
         poll: request.poll.clone(),
+        place: request.place.clone(),
+        event: request.event.clone(),
     };
     let value = serde_json::to_value(&params)
         .map_err(|error| ApiError::unprocessable(format!("could not store the post: {error}")))?;
@@ -171,6 +179,8 @@ pub async fn publish_due(state: &AppState) -> ApiResult<usize> {
             content_type: None,
             scheduled_at: None,
             poll: params.poll,
+            place: params.place,
+            event: params.event,
             poll_options: Vec::new(),
             poll_options_unbracketed: Vec::new(),
             poll_expires_in: None,

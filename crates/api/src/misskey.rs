@@ -93,6 +93,7 @@ async fn note_decorations(
             tags: statuses::tags_of(state.store().pool(), &row.id).await?,
             emojis,
             mentions: Vec::new(),
+            attendance: nodus_server_store::statuses::EventAttendanceCounts::default(),
         })
     }
 }
@@ -719,7 +720,7 @@ async fn timeline(
         .accounts(&author_ids)
         .media_by_status(&ids)
         .reactions(&ids)
-        .decorations(&ids)
+        .decorations(&ids, viewer_id.as_deref())
         .external_ids(&ids, &author_ids)
         .run()
         .await?;
