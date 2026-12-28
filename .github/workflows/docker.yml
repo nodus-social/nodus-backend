@@ -1,20 +1,14 @@
 # Two-phase build of the per-role nodus-backend images.
 #
-# Phase one (`binaries`) compiles all six role binaries once from the
-# superproject-style context root holding nodus-backend/, sdk/, server-sdk/ and
-# recommender/ — nodus-backend reaches the three siblings by path, so they are
-# checked out beside this checkout — exports them from Dockerfile's `binaries`
-# stage and uploads them as a build artifact.
+# Phase one (`binaries`) compiles all eight role binaries once inside
+# `rust:1.100.1-bookworm` using `Swatinem/rust-cache` so incremental pushes
+# reuse compiled dependencies and `target/`. The four sibling trees
+# (nodus-backend/, sdk/, server-sdk/, recommender/) sit side by side.
 #
 # Phase two (`images`) runs one job per role, all eight in parallel. Each job
 # layers that role's `runtime-<role>` stage from Dockerfile.runtime over the
 # downloaded binaries (`--build-context binaries=...`), so a runtime package
-# change never recompiles Rust, the eight runtime images build concurrently, and
-# the workspace compile happens once per run instead of once per role.
-#
-# CI has no warm builder to reuse: the workflow's GHA cache carries layers, not
-# the Dockerfile's cache mounts, so a build whose build stage is not cached
-# compiles the whole dependency graph cold. The timeout is sized for that.
+# change never recompiles Rust and the workspace compile happens once per run.
 #
 # Pull requests build every role image but do not log in or push. Only a main
 # ref or a v* tag publishes (a push, or a dispatched run on one of those refs):
@@ -30,22 +24,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Only the image publication needs the packages scope; the binaries job that
-# compiles the workspace never talks to GHCR.
 permissions:
   contents: read
 
 concurrency:
   group: docker-${{ github.ref }}
-  # A pull request's build is disposable, so a new push to the same PR replaces
-  # it. A main or tag build publishes, so let it finish instead of cancelling
-  # a half-pushed tag.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # `workflow_dispatch` runs from any branch, so the ref decides publication
-  # rather than the event: only main and v* tags push, and a PR never does.
-  # Both jobs see it; only the `images` job has anything to publish.
   PUBLISH: >-
     ${{ github.ref == 'refs/heads/main' ||
     startsWith(github.ref, 'refs/tags/v') }}
@@ -54,53 +40,44 @@ jobs:
   binaries:
     name: nodus-backend binaries
     runs-on: ubuntu-24.04
-    # The cold release build of four Rust trees is the expensive half of the
-    # run; the runtime images add a package install and a binary copy.
+    container: rust:1.100.1-bookworm
     timeout-minutes: 90
     steps:
       - name: Checkout nodus-backend
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           path: nodus-backend
           persist-credentials: false
 
       - name: Checkout nodus-sdk
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: nodus-social/nodus-sdk
           path: sdk
           persist-credentials: false
 
       - name: Checkout nodus-server-sdk
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: nodus-social/nodus-server-sdk
           path: server-sdk
           persist-credentials: false
 
       - name: Checkout nodus-recommender
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: nodus-social/nodus-recommender
           path: recommender
           persist-credentials: false
 
-      - name: Free disk space
-        # The cold release build of four Rust trees plus the rust:1-bookworm
-        # image needs more than the runner's free space holds; these toolchains
-        # are the largest unused thing the image ships.
+      - name: Pin active Rust toolchain
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL
-          df -h /
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain"
 
       - name: Stamp the pins label
         id: pins
-        # The Dockerfile's `nodus.pins` label records every tree the image was
-        # built from, read from the checkouts rather than github.sha: the three
-        # siblings are their default branches, and on a pull request this
-        # repository's HEAD is the merge commit that is actually compiled. The
-        # order is fixed: nodus-backend, sdk, server-sdk, recommender.
         run: |
           pins="nodus-backend@$(git -C nodus-backend rev-parse HEAD)"
           pins="$pins,sdk@$(git -C sdk rev-parse HEAD)"
@@ -109,37 +86,36 @@ jobs:
           printf 'NODUS_PINS=%s\n' "$pins" >> "$GITHUB_OUTPUT"
           printf 'NODUS_PINS=%s\n' "$pins"
 
-      # No GHCR login in this job: it exports binaries to an artifact, and the
-      # image jobs are the only ones that push.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: nodus-backend
+          shared-key: backend-release
+          cache-on-failure: true
+          key: >-
+            ${{ hashFiles('nodus-backend/Cargo.lock',
+            'nodus-backend/**/Cargo.toml', 'sdk/**/Cargo.toml',
+            'server-sdk/**/Cargo.toml', 'recommender/**/Cargo.toml') }}
 
       - name: Build the eight role binaries
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: nodus-backend/Dockerfile
-          target: binaries
-          platforms: linux/amd64
-          push: false
-          # The `binaries` stage is a scratch image holding the eight binaries at
-          # its root, so the local exporter writes dist/nodus-{api,media,feed,
-          # scan,prune,calc,docs,propagator} — the directory the runtime jobs
-          # mount as their `binaries` build context.
-          outputs: type=local,dest=dist
-          build-args: NODUS_PINS=${{ steps.pins.outputs.NODUS_PINS }}
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
+        working-directory: nodus-backend
+        run: |
+          cargo build --release \
+            --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan \
+            --bin nodus-prune --bin nodus-calc --bin nodus-docs --bin nodus-propagator
+          mkdir -p ../dist
+          cp target/release/nodus-api target/release/nodus-media \
+            target/release/nodus-feed target/release/nodus-scan \
+            target/release/nodus-prune target/release/nodus-calc \
+            target/release/nodus-docs target/release/nodus-propagator ../dist/
 
       - name: Write the pins beside the binaries
-        # The runtime jobs need the same label argument but have no checkouts to
-        # derive it from, so it rides along in the artifact.
         env:
           PINS: ${{ steps.pins.outputs.NODUS_PINS }}
         run: |
           mkdir -p dist
           printf '%s\n' "$PINS" > dist/pins.txt
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: nodus-binaries
           path: dist
@@ -155,21 +131,17 @@ jobs:
       contents: read
       packages: write
     strategy:
-      # Each role builds independently from the artifact, so one role failing
-      # does not cancel the seven that would have published.
       fail-fast: false
       matrix:
         role: [api, media, feed, scan, prune, calc, docs, propagator]
     steps:
       - name: Checkout nodus-backend
-        # Only Dockerfile.runtime is read from this context: the binaries come
-        # from the artifact, so the three sibling trees are not needed here.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Download the role binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           name: nodus-binaries
           path: binaries
@@ -180,9 +152,9 @@ jobs:
           pins="$(cat binaries/pins.txt)"
           printf 'NODUS_PINS=%s\n' "$pins" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-buildx-action@v4.4.1
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: docker/login-action@v4.8.0
         if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
@@ -190,7 +162,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        uses: docker/metadata-action@v6.2.0
         with:
           images: ghcr.io/nodus-social/nodus-backend-${{ matrix.role }}
           tags: |
@@ -203,7 +175,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build the ${{ matrix.role }} runtime image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@v7.4.0
         with:
           context: .
           file: Dockerfile.runtime
