@@ -65,6 +65,7 @@ pub mod stats;
 pub mod statuses;
 pub mod style_public;
 pub mod tags;
+pub mod translations;
 
 pub use error::StoreError;
 
