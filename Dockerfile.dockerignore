@@ -23,6 +23,7 @@
 **/.github
 **/*.md
 **/docs
+!nodus-backend/services/docs
 **/.env
 **/.env.*
 **/deploy/proof

@@ -2518,6 +2518,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nodus-server-api",
+ "nodus-server-proto",
  "tokio",
 ]
 
@@ -2536,6 +2537,7 @@ dependencies = [
  "leptos",
  "nodus-mail",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha1",
@@ -2605,6 +2607,21 @@ dependencies = [
 [[package]]
 name = "nodus-core"
 version = "0.1.0"
+
+[[package]]
+name = "nodus-docs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "nodus-server-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "nodus-federation"
@@ -2684,6 +2701,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nodus-server-media",
+ "nodus-server-proto",
  "tokio",
 ]
 
@@ -2741,6 +2759,23 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nodus-propagator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "nodus-server-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2910,9 +2945,11 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
+ "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tracing",
 ]
 
 [[package]]
@@ -5183,6 +5220,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
