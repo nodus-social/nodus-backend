@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package nodus.events;
+
+// Horizontally-scalable internal batched event propagation protocol.
+//
+// Backend services push domain updates (post replies, likes, shares, reactions,
+// follow list diffs, profile updates) into `nodus-propagator`, which coalesces
+// and micro-batches them before fanning out to subscribed clients and remote peers.
+service EventPropagator {
+  rpc Publish(UpdateEvent) returns (PublishAck);
+  rpc PublishBatch(UpdateBatch) returns (PublishAck);
+}
+
+message UpdateEvent {
+  // Topic key, e.g. "status:<id>", "account:<id>:followers", "account:<id>:following", "user:<id>".
+  string topic = 1;
+  // Event kind, e.g. "reply", "like", "share", "reaction", "follow_added", "follow_removed", "profile_updated".
+  string kind = 2;
+  // Deduplication/coalescing entity key within the topic (e.g. status_id or account_id).
+  string entity_id = 3;
+  // JSON payload for subscribers.
+  string payload_json = 4;
+  // Unix timestamp in milliseconds.
+  int64 ts_ms = 5;
+}
+
+message UpdateBatch {
+  repeated UpdateEvent events = 1;
+}
+
+message PublishAck {
+  uint32 accepted = 1;
+}

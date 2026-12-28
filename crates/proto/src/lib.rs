@@ -24,6 +24,12 @@ pub mod docs {
     tonic::include_proto!("nodus.docs");
 }
 
+pub mod events {
+    #![allow(clippy::pedantic, clippy::result_large_err)]
+
+    tonic::include_proto!("nodus.events");
+}
+
 /// Spawns a background task that pushes this container's compile-time OpenAPI 3.1
 /// spec to `nodus-docs` over internal gRPC (`NODUS_DOCS_GRPC_URL`).
 ///

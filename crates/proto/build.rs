@@ -11,11 +11,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "proto/telemetry.proto",
                 "proto/control.proto",
                 "proto/docs.proto",
+                "proto/events.proto",
             ],
             &["proto"],
         )?;
     println!("cargo:rerun-if-changed=proto/telemetry.proto");
     println!("cargo:rerun-if-changed=proto/control.proto");
     println!("cargo:rerun-if-changed=proto/docs.proto");
+    println!("cargo:rerun-if-changed=proto/events.proto");
     Ok(())
 }

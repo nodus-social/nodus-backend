@@ -610,11 +610,19 @@ pub async fn lookup(
     Ok(Json(documents.pop().expect("one account")))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FollowListQuery {
+    #[serde(flatten)]
+    pub page: PageQuery,
+    /// Optional case-insensitive filter on `acct` or `display_name`.
+    pub q: Option<String>,
+}
+
 pub async fn followers(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<FollowListQuery>,
 ) -> ApiResult<Response> {
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     follow_list(state, id, query, true, viewer).await
@@ -624,7 +632,7 @@ pub async fn following(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<FollowListQuery>,
 ) -> ApiResult<Response> {
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     follow_list(state, id, query, false, viewer).await
@@ -633,7 +641,7 @@ pub async fn following(
 async fn follow_list(
     state: AppState,
     id: String,
-    query: PageQuery,
+    query: FollowListQuery,
     followers: bool,
     viewer: Option<&str>,
 ) -> ApiResult<Response> {
@@ -645,7 +653,7 @@ async fn follow_list(
     if !crate::visibility::account_viewable(&state, &target, viewer).await? {
         return Err(ApiError::not_found("Record not found"));
     }
-    let params = query.params()?;
+    let params = query.page.params()?;
     if target.domain.is_some() && params.max_id.is_none() {
         crate::backfill::refresh_follow_list(&state, &target, followers).await;
     }
@@ -653,9 +661,30 @@ async fn follow_list(
     let page =
         nodus_server_store::accounts::follow_page(state.store().pool(), &id, followers, params)
             .await?;
-    let ids: Vec<String> = page.items.iter().map(|row| row.id.clone()).collect();
+    let filter = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let filtered_rows: Vec<_> = if let Some(q) = filter {
+        page.items
+            .into_iter()
+            .filter(|row| {
+                row.username.to_ascii_lowercase().contains(&q)
+                    || row.display_name.to_ascii_lowercase().contains(&q)
+                    || row
+                        .domain
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    } else {
+        page.items
+    };
+    let ids: Vec<String> = filtered_rows.iter().map(|row| row.id.clone()).collect();
     let pictures = state.store().batch().profile_pictures(&ids).run().await?;
-    let items = accounts_with_pictures(&page.items, &pictures, state.instance());
+    let items = accounts_with_pictures(&filtered_rows, &pictures, state.instance());
     let mut response = Json(items).into_response();
     if let Some(next) = page.next_max_id {
         let path = format!(

@@ -90,3 +90,7 @@ CMD ["nodus-calc"]
 FROM runtime-base AS runtime-docs
 COPY --chmod=0755 --from=binaries /nodus-docs /usr/local/bin/nodus-docs
 CMD ["nodus-docs"]
+
+FROM runtime-base AS runtime-propagator
+COPY --chmod=0755 --from=binaries /nodus-propagator /usr/local/bin/nodus-propagator
+CMD ["nodus-propagator"]
