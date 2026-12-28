@@ -6,10 +6,10 @@
 # checked out beside this checkout — exports them from Dockerfile's `binaries`
 # stage and uploads them as a build artifact.
 #
-# Phase two (`images`) runs one job per role, all six in parallel. Each job
+# Phase two (`images`) runs one job per role, all eight in parallel. Each job
 # layers that role's `runtime-<role>` stage from Dockerfile.runtime over the
 # downloaded binaries (`--build-context binaries=...`), so a runtime package
-# change never recompiles Rust, the six runtime images build concurrently, and
+# change never recompiles Rust, the eight runtime images build concurrently, and
 # the workspace compile happens once per run instead of once per role.
 #
 # CI has no warm builder to reuse: the workflow's GHA cache carries layers, not
@@ -113,7 +113,7 @@ jobs:
       # image jobs are the only ones that push.
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
-      - name: Build the six role binaries
+      - name: Build the eight role binaries
         uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75 # v6.9.0
         with:
           context: .
@@ -121,10 +121,10 @@ jobs:
           target: binaries
           platforms: linux/amd64
           push: false
-          # The `binaries` stage is a scratch image holding the six binaries at
+          # The `binaries` stage is a scratch image holding the eight binaries at
           # its root, so the local exporter writes dist/nodus-{api,media,feed,
-          # scan,prune,calc} — the directory the runtime jobs mount as their
-          # `binaries` build context.
+          # scan,prune,calc,docs,propagator} — the directory the runtime jobs
+          # mount as their `binaries` build context.
           outputs: type=local,dest=dist
           build-args: NODUS_PINS=${{ steps.pins.outputs.NODUS_PINS }}
           cache-from: type=gha,scope=backend
@@ -156,10 +156,10 @@ jobs:
       packages: write
     strategy:
       # Each role builds independently from the artifact, so one role failing
-      # does not cancel the five that would have published.
+      # does not cancel the seven that would have published.
       fail-fast: false
       matrix:
-        role: [api, media, feed, scan, prune, calc]
+        role: [api, media, feed, scan, prune, calc, docs, propagator]
     steps:
       - name: Checkout nodus-backend
         # Only Dockerfile.runtime is read from this context: the binaries come

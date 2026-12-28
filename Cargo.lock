@@ -2740,10 +2740,13 @@ name = "nodus-nodus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nodus-docs",
+ "nodus-propagator",
  "nodus-server-api",
  "nodus-server-calc",
  "nodus-server-feed",
  "nodus-server-media",
+ "nodus-server-proto",
  "nodus-server-prune",
  "nodus-server-runtime",
  "nodus-server-scan",
