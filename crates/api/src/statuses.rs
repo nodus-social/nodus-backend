@@ -818,11 +818,92 @@ fn insert_backfill_header(response: &mut Response, pending: bool) {
     );
 }
 
+/// Query parameters accepted by `GET /api/v1/accounts/{id}/statuses`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AccountStatusesQuery {
+    pub max_id: Option<String>,
+    pub since_id: Option<String>,
+    pub min_id: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+    #[serde(default)]
+    pub only_media: bool,
+    #[serde(default)]
+    pub exclude_replies: bool,
+    #[serde(default)]
+    pub exclude_reblogs: bool,
+    #[serde(default)]
+    pub only_replies: bool,
+    pub sort: Option<String>,
+}
+
+impl AccountStatusesQuery {
+    fn page_query(&self) -> PageQuery {
+        PageQuery {
+            max_id: self.max_id.clone(),
+            since_id: self.since_id.clone(),
+            min_id: self.min_id.clone(),
+            limit: self.limit,
+            local: None,
+        }
+    }
+
+    fn filters(&self) -> nodus_server_store::statuses::ProfileFilters {
+        nodus_server_store::statuses::ProfileFilters {
+            exclude_replies: self.exclude_replies,
+            exclude_reblogs: self.exclude_reblogs,
+            only_media: self.only_media,
+            only_replies: self.only_replies,
+        }
+    }
+
+    fn sort(&self) -> nodus_server_store::statuses::ProfileSort {
+        nodus_server_store::statuses::ProfileSort::from_opt(self.sort.as_deref())
+    }
+}
+
+fn account_statuses_next_link(
+    account_id: &str,
+    next_max_id: Option<&str>,
+    next_offset: Option<u32>,
+    size: PageSize,
+    filters: nodus_server_store::statuses::ProfileFilters,
+    sort: nodus_server_store::statuses::ProfileSort,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(max_id) = next_max_id {
+        parts.push(format!("max_id={max_id}"));
+    } else {
+        let offset = next_offset?;
+        parts.push(format!("offset={offset}"));
+    }
+    parts.push(format!("limit={}", size.get()));
+    if filters.only_media {
+        parts.push("only_media=true".to_owned());
+    }
+    if filters.exclude_replies {
+        parts.push("exclude_replies=true".to_owned());
+    }
+    if filters.exclude_reblogs {
+        parts.push("exclude_reblogs=true".to_owned());
+    }
+    if filters.only_replies {
+        parts.push("only_replies=true".to_owned());
+    }
+    if sort != nodus_server_store::statuses::ProfileSort::Newest {
+        parts.push(format!("sort={}", sort.as_str()));
+    }
+    Some(format!(
+        "</api/v1/accounts/{account_id}/statuses?{}>; rel=\"next\"",
+        parts.join("&")
+    ))
+}
+
 pub async fn account_statuses(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<AccountStatusesQuery>,
 ) -> ApiResult<Response> {
     let account = state
         .store()
@@ -835,33 +916,65 @@ pub async fn account_statuses(
     {
         return Err(ApiError::not_found("Record not found"));
     }
-    let params = query.params()?;
+    let params = query.page_query().params()?;
+    let filters = query.filters();
+    let sort = query.sort();
     // Profile metadata may still be read inline on the first load; the outbox walk is
     // always scheduled in the background, so the list answers from stored rows now and
     // later pages keep the same `max_id`/`Link` cursor working as they arrive.
-    let account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+    let account = if query.offset.unwrap_or(0) == 0 {
+        crate::backfill::prepare_profile(&state, account, params, viewer).await?
+    } else {
+        account
+    };
     let pool = state.store().pool();
-    let page = nodus_server_store::statuses::account_page(pool, &id, params).await?;
-    let page = crate::backfill::finish_page(&state, &account, params, page).await?;
+    let filtered = nodus_server_store::statuses::account_statuses_page(
+        pool,
+        &id,
+        params,
+        filters,
+        sort,
+        query.offset,
+    )
+    .await?;
+    let (items_rows, next_max_id, next_offset) = if !filters.any_active()
+        && sort == nodus_server_store::statuses::ProfileSort::Newest
+        && query.offset.is_none()
+    {
+        let page = crate::backfill::finish_page(
+            &state,
+            &account,
+            params,
+            nodus_server_store::statuses::StatusPage {
+                items: filtered.items,
+                next_max_id: filtered.next_max_id,
+            },
+        )
+        .await?;
+        (page.items, page.next_max_id, None)
+    } else {
+        (filtered.items, filtered.next_max_id, filtered.next_offset)
+    };
     let backfill_pending = crate::backfill::profile_backfill_pending(&account);
     // One snapshot for the whole page. Looping `dto` here read the author, media,
     // decorations and viewer flags of every row separately: ~12 statements per status,
     // 245 for a 20-status page, all queueing for a pool connection.
     let (items, _, _) =
-        crate::pages::hydrate_statuses(&state, page.items, viewer, &[], None).await?;
+        crate::pages::hydrate_statuses(&state, items_rows, viewer, &[], None).await?;
     let mut response = Json(items).into_response();
-    if let Some(next) = page.next_max_id {
-        let size = nodus_server_core::PageSize::default_max(params.limit);
-        if let Some(link) = params.next_link(
-            &format!("/api/v1/accounts/{}/statuses", account.id),
-            next.parse().ok(),
-            size,
-        ) {
-            if let Ok(value) = axum::http::HeaderValue::from_str(&link) {
-                response
-                    .headers_mut()
-                    .insert(axum::http::header::LINK, value);
-            }
+    let size = nodus_server_core::PageSize::default_max(params.limit);
+    if let Some(link) = account_statuses_next_link(
+        &account.id,
+        next_max_id.as_deref(),
+        next_offset,
+        size,
+        filters,
+        sort,
+    ) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&link) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::LINK, value);
         }
     }
     insert_backfill_header(&mut response, backfill_pending);
@@ -1456,4 +1569,47 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodus_server_store::statuses::{ProfileFilters, ProfileSort};
+
+    #[test]
+    fn account_statuses_next_link_preserves_filters_sort_and_offset() {
+        let filters = ProfileFilters {
+            only_media: true,
+            exclude_replies: true,
+            exclude_reblogs: false,
+            only_replies: false,
+        };
+        let link = account_statuses_next_link(
+            "01TEST",
+            None,
+            Some(20),
+            PageSize::default_max(Some(20)),
+            filters,
+            ProfileSort::Liked,
+        )
+        .expect("offset link present");
+        assert_eq!(
+            link,
+            "</api/v1/accounts/01TEST/statuses?offset=20&limit=20&only_media=true&exclude_replies=true&sort=liked>; rel=\"next\""
+        );
+
+        let keyset = account_statuses_next_link(
+            "01TEST",
+            Some("01NEXT"),
+            None,
+            PageSize::default_max(Some(20)),
+            ProfileFilters::default(),
+            ProfileSort::Newest,
+        )
+        .expect("keyset link present");
+        assert_eq!(
+            keyset,
+            "</api/v1/accounts/01TEST/statuses?max_id=01NEXT&limit=20>; rel=\"next\""
+        );
+    }
 }

@@ -616,8 +616,13 @@ pub struct FollowListQuery {
     pub since_id: Option<String>,
     pub min_id: Option<String>,
     pub limit: Option<u32>,
+    pub offset: Option<u32>,
     /// Optional case-insensitive filter on `acct` or `display_name`.
     pub q: Option<String>,
+    /// Optional relationship/origin filter (`all`, `mutuals`, `follows_you`, `you_follow`, `local`, `remote`).
+    pub filter: Option<String>,
+    /// Optional sort order (`default`, `followers_desc`, `followers_asc`, `name`, `recent`).
+    pub sort: Option<String>,
 }
 
 impl FollowListQuery {
@@ -630,6 +635,42 @@ impl FollowListQuery {
             local: None,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn follow_list_next_link(
+    id: &str,
+    followers: bool,
+    next_max_id: Option<&str>,
+    next_offset: Option<u32>,
+    size: PageSize,
+    q: Option<&str>,
+    filter: nodus_server_store::accounts::FollowListFilter,
+    sort: nodus_server_store::accounts::FollowListSort,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(max_id) = next_max_id {
+        parts.push(format!("max_id={max_id}"));
+    } else {
+        let offset = next_offset?;
+        parts.push(format!("offset={offset}"));
+    }
+    parts.push(format!("limit={}", size.get()));
+    if let Some(q) = q {
+        let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        parts.push(format!("q={encoded}"));
+    }
+    if filter != nodus_server_store::accounts::FollowListFilter::All {
+        parts.push(format!("filter={}", filter.as_str()));
+    }
+    if sort != nodus_server_store::accounts::FollowListSort::Default {
+        parts.push(format!("sort={}", sort.as_str()));
+    }
+    let edge = if followers { "followers" } else { "following" };
+    Some(format!(
+        "</api/v1/accounts/{id}/{edge}?{}>; rel=\"next\"",
+        parts.join("&")
+    ))
 }
 
 pub async fn followers(
@@ -668,17 +709,23 @@ async fn follow_list(
         return Err(ApiError::not_found("Record not found"));
     }
     let params = query.page_query().params()?;
-    if target.domain.is_some() && params.max_id.is_none() {
+    if target.domain.is_some() && params.max_id.is_none() && query.offset.unwrap_or(0) == 0 {
         crate::backfill::refresh_follow_list(&state, &target, followers).await;
     }
     let size = PageSize::clamp(params.limit, nodus_server_core::limits::PAGE_MAX_ACCOUNTS);
-    let filter = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let page = nodus_server_store::accounts::follow_page(
+    let q = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let filter = nodus_server_store::accounts::FollowListFilter::from_opt(query.filter.as_deref());
+    let sort = nodus_server_store::accounts::FollowListSort::from_opt(query.sort.as_deref());
+    let page = nodus_server_store::accounts::follow_page_filtered(
         state.store().pool(),
         &id,
         followers,
         params,
+        q,
         filter,
+        sort,
+        query.offset,
+        viewer,
     )
     .await?;
     let filtered_rows = page.items;
@@ -692,23 +739,20 @@ async fn follow_list(
             HeaderValue::from_static("pending"),
         );
     }
-    if let Some(next) = page.next_max_id {
-        let path = format!(
-            "/api/v1/accounts/{id}/{}",
-            if followers { "followers" } else { "following" }
-        );
-        if let Some(mut link) = params.next_link(&path, next.parse().ok(), size) {
-            if let Some(q) = filter {
-                let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-                if let Some(pos) = link.find('>') {
-                    link.insert_str(pos, &format!("&q={encoded}"));
-                }
-            }
-            if let Ok(value) = HeaderValue::from_str(&link) {
-                response
-                    .headers_mut()
-                    .insert(axum::http::header::LINK, value);
-            }
+    if let Some(link) = follow_list_next_link(
+        &id,
+        followers,
+        page.next_max_id.as_deref(),
+        page.next_offset,
+        size,
+        q,
+        filter,
+        sort,
+    ) {
+        if let Ok(value) = HeaderValue::from_str(&link) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::LINK, value);
         }
     }
     Ok(response)

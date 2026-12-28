@@ -154,6 +154,7 @@ pub async fn profile(
         exclude_replies: query.exclude_replies,
         exclude_reblogs: query.exclude_reblogs,
         only_media: query.only_media,
+        only_replies: false,
     };
     let (account, page) = match profile_target(&segment, &state.instance().domain) {
         ProfileTarget::Id(id) => {

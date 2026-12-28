@@ -1040,12 +1040,89 @@ pub async fn set_lossless_permissions(
     Ok(result.rows_affected() == 1)
 }
 
-/// A page of accounts from a follow list, with the `follow.id` cursor for the next page.
+/// A page of accounts from a follow list, with the `follow.id` cursor or offset for the next page.
 #[derive(Debug, Clone)]
 pub struct FollowPage {
     pub items: Vec<AccountRow>,
     pub next_max_id: Option<String>,
+    pub next_offset: Option<u32>,
 }
+
+/// Filter applied to followers/following lists in SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowListFilter {
+    #[default]
+    All,
+    Mutuals,
+    FollowsYou,
+    YouFollow,
+    Local,
+    Remote,
+}
+
+impl FollowListFilter {
+    #[must_use]
+    pub fn from_opt(value: Option<&str>) -> Self {
+        match value {
+            Some("mutuals") => Self::Mutuals,
+            Some("follows_you") => Self::FollowsYou,
+            Some("you_follow") => Self::YouFollow,
+            Some("local") => Self::Local,
+            Some("remote") => Self::Remote,
+            _ => Self::All,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mutuals => "mutuals",
+            Self::FollowsYou => "follows_you",
+            Self::YouFollow => "you_follow",
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+/// Sort order applied to followers/following lists in SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowListSort {
+    #[default]
+    Default,
+    FollowersDesc,
+    FollowersAsc,
+    Name,
+    Recent,
+}
+
+impl FollowListSort {
+    #[must_use]
+    pub fn from_opt(value: Option<&str>) -> Self {
+        match value {
+            Some("followers_desc") => Self::FollowersDesc,
+            Some("followers_asc") => Self::FollowersAsc,
+            Some("name") => Self::Name,
+            Some("recent") => Self::Recent,
+            _ => Self::Default,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::FollowersDesc => "followers_desc",
+            Self::FollowersAsc => "followers_asc",
+            Self::Name => "name",
+            Self::Recent => "recent",
+        }
+    }
+}
+
+/// Maximum offset allowed for offset-paginated follow lists.
+pub const MAX_FOLLOW_OFFSET: u32 = 10_000;
 
 #[derive(Debug, FromRow)]
 struct FollowAccountRow {
@@ -1063,6 +1140,81 @@ pub async fn follow_page(
     params: PageParams,
     q: Option<&str>,
 ) -> Result<FollowPage, sqlx::Error> {
+    follow_page_filtered(
+        pool,
+        account_id,
+        followers,
+        params,
+        q,
+        FollowListFilter::All,
+        FollowListSort::Default,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Followers or following with optional SQL search, relationship/origin filter, sort order,
+/// and keyset or offset pagination.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn follow_page_filtered(
+    pool: &PgPool,
+    account_id: &str,
+    followers: bool,
+    params: PageParams,
+    q: Option<&str>,
+    filter: FollowListFilter,
+    sort: FollowListSort,
+    offset: Option<u32>,
+    viewer: Option<&str>,
+) -> Result<FollowPage, sqlx::Error> {
+    let filter_clause = match filter {
+        FollowListFilter::All => "",
+        FollowListFilter::Local => "AND a.domain IS NULL",
+        FollowListFilter::Remote => "AND a.domain IS NOT NULL",
+        FollowListFilter::FollowsYou => {
+            if viewer.is_none() {
+                return Ok(FollowPage {
+                    items: Vec::new(),
+                    next_max_id: None,
+                    next_offset: None,
+                });
+            }
+            "AND EXISTS (SELECT 1 FROM follow fv \
+                         WHERE fv.account_id = a.id AND fv.target_account_id = $viewer \
+                           AND fv.state = 'accepted')"
+        }
+        FollowListFilter::YouFollow => {
+            if viewer.is_none() {
+                return Ok(FollowPage {
+                    items: Vec::new(),
+                    next_max_id: None,
+                    next_offset: None,
+                });
+            }
+            "AND EXISTS (SELECT 1 FROM follow fv \
+                         WHERE fv.account_id = $viewer AND fv.target_account_id = a.id \
+                           AND fv.state = 'accepted')"
+        }
+        FollowListFilter::Mutuals => {
+            if viewer.is_some() {
+                "AND EXISTS (SELECT 1 FROM follow fv1 \
+                             WHERE fv1.account_id = $viewer AND fv1.target_account_id = a.id \
+                               AND fv1.state = 'accepted') \
+                 AND EXISTS (SELECT 1 FROM follow fv2 \
+                             WHERE fv2.account_id = a.id AND fv2.target_account_id = $viewer \
+                               AND fv2.state = 'accepted')"
+            } else if followers {
+                "AND EXISTS (SELECT 1 FROM follow f2 \
+                             WHERE f2.account_id = $1 AND f2.target_account_id = a.id \
+                               AND f2.state = 'accepted')"
+            } else {
+                "AND EXISTS (SELECT 1 FROM follow f2 \
+                             WHERE f2.account_id = a.id AND f2.target_account_id = $1 \
+                               AND f2.state = 'accepted')"
+            }
+        }
+    };
     let pattern = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
         let escaped = s
             .replace('\\', "\\\\")
@@ -1071,46 +1223,102 @@ pub async fn follow_page(
         format!("%{escaped}%")
     });
     let size = PageSize::clamp(params.limit, PAGE_MAX_ACCOUNTS);
-    let max_id = params.max_id.map(|id| id.to_string());
-    let lower_id = params.lower_bound().map(|id| id.to_string());
-    let order = match params.order() {
-        PageOrder::NewestFirst => "DESC",
-        PageOrder::OldestFirst => "ASC",
-    };
+    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
     let (join_col, filter_col) = if followers {
         ("f.account_id", "f.target_account_id")
     } else {
         ("f.target_account_id", "f.account_id")
     };
+    let use_offset = sort != FollowListSort::Default || offset.is_some();
+
+    if !use_offset {
+        let max_id = params.max_id.map(|id| id.to_string());
+        let lower_id = params.lower_bound().map(|id| id.to_string());
+        let order = match params.order() {
+            PageOrder::NewestFirst => "DESC",
+            PageOrder::OldestFirst => "ASC",
+        };
+        let extra = filter_clause.replace("$viewer", "$6");
+        let sql = format!(
+            "SELECT f.id AS follow_id, {ACCOUNT_COLUMNS_ALIASED} \
+               FROM follow f JOIN account a ON a.id = {join_col} \
+              WHERE {filter_col} = $1 AND f.state = 'accepted' \
+                AND ($2::text IS NULL OR f.id < $2) \
+                AND ($3::text IS NULL OR f.id > $3) \
+                AND ($5::text IS NULL OR a.username ILIKE $5 \
+                     OR (a.username || '@' || COALESCE(a.domain, '')) ILIKE $5 \
+                     OR a.display_name ILIKE $5) \
+                AND ($6::text IS NULL OR TRUE) \
+                {extra} \
+              ORDER BY f.id {order} LIMIT $4"
+        );
+        let mut rows = sqlx::query_as::<_, FollowAccountRow>(&sql)
+            .bind(account_id)
+            .bind(max_id)
+            .bind(lower_id)
+            .bind(size.as_i64() + 1)
+            .bind(pattern)
+            .bind(viewer)
+            .fetch_all(pool)
+            .await?;
+        let next_max_id = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|row| row.follow_id.clone())
+        } else {
+            None
+        };
+        return Ok(FollowPage {
+            items: rows.into_iter().map(|row| row.account).collect(),
+            next_max_id,
+            next_offset: None,
+        });
+    }
+
+    let off = offset.unwrap_or(0).min(MAX_FOLLOW_OFFSET);
+    let order_by = match sort {
+        FollowListSort::Default => "f.id DESC",
+        FollowListSort::FollowersDesc => {
+            "COALESCE(a.remote_followers_count, a.followers_count) DESC, f.id DESC"
+        }
+        FollowListSort::FollowersAsc => {
+            "COALESCE(a.remote_followers_count, a.followers_count) ASC, f.id DESC"
+        }
+        FollowListSort::Name => {
+            "LOWER(COALESCE(NULLIF(a.display_name, ''), a.username)) ASC, f.id DESC"
+        }
+        FollowListSort::Recent => "a.last_status_at DESC NULLS LAST, f.id DESC",
+    };
+    let extra = filter_clause.replace("$viewer", "$5");
     let sql = format!(
         "SELECT f.id AS follow_id, {ACCOUNT_COLUMNS_ALIASED} \
            FROM follow f JOIN account a ON a.id = {join_col} \
           WHERE {filter_col} = $1 AND f.state = 'accepted' \
-            AND ($2::text IS NULL OR f.id < $2) \
-            AND ($3::text IS NULL OR f.id > $3) \
-            AND ($5::text IS NULL OR a.username ILIKE $5 \
-                 OR (a.username || '@' || COALESCE(a.domain, '')) ILIKE $5 \
-                 OR a.display_name ILIKE $5) \
-          ORDER BY f.id {order} LIMIT $4"
+            AND ($4::text IS NULL OR a.username ILIKE $4 \
+                 OR (a.username || '@' || COALESCE(a.domain, '')) ILIKE $4 \
+                 OR a.display_name ILIKE $4) \
+            AND ($5::text IS NULL OR TRUE) \
+            {extra} \
+          ORDER BY {order_by} LIMIT $2 OFFSET $3"
     );
     let mut rows = sqlx::query_as::<_, FollowAccountRow>(&sql)
         .bind(account_id)
-        .bind(max_id)
-        .bind(lower_id)
         .bind(size.as_i64() + 1)
+        .bind(i64::from(off))
         .bind(pattern)
+        .bind(viewer)
         .fetch_all(pool)
         .await?;
-    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
-    let next_max_id = if rows.len() > limit {
+    let next_offset = if rows.len() > limit {
         rows.truncate(limit);
-        rows.last().map(|row| row.follow_id.clone())
+        let next = off.saturating_add(size.get());
+        (next <= MAX_FOLLOW_OFFSET).then_some(next)
     } else {
         None
     };
     Ok(FollowPage {
         items: rows.into_iter().map(|row| row.account).collect(),
-        next_max_id,
+        next_max_id: None,
+        next_offset,
     })
 }
 

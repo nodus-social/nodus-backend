@@ -27,10 +27,12 @@ const GRAPH_TTL: Duration = Duration::from_secs(5 * 60);
 /// Maximum time spent fetching the synchronous first page of a remote followers/following collection.
 const GRAPH_BUDGET: Duration = Duration::from_secs(6);
 /// Maximum collection pages walked synchronously per ActivityPub request.
-const SYNC_MAX_PAGES: usize = 2;
+const SYNC_MAX_PAGES: usize = 1;
 /// Maximum actor URIs resolved and linked synchronously per ActivityPub request.
-const SYNC_MAX_ITEMS: usize = 40;
-/// Maximum items requested per Misskey `/api/users/{followers,following}` page.
+const SYNC_MAX_ITEMS: usize = 10;
+/// Maximum items requested synchronously on the first Misskey `/api/users/{followers,following}` load.
+const MISSKEY_SYNC_LIMIT: usize = 10;
+/// Maximum items requested per Misskey `/api/users/{followers,following}` page during background catchup.
 const MISSKEY_PAGE_LIMIT: usize = 100;
 /// Maximum collection pages walked by a detached background full-collection walker per burst.
 const BG_MAX_PAGES: usize = 30;
@@ -316,12 +318,14 @@ fn parse_misskey_entry(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_misskey_page(
     state: &AppState,
     host: &str,
     user_id: &str,
     followers: bool,
     until_id: Option<&str>,
+    limit: usize,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> MisskeyPage {
@@ -342,7 +346,7 @@ async fn fetch_misskey_page(
     };
     let mut payload = serde_json::json!({
         "userId": user_id,
-        "limit": MISSKEY_PAGE_LIMIT,
+        "limit": limit,
     });
     if let Some(cursor) = until_id {
         if let Some(map) = payload.as_object_mut() {
@@ -552,6 +556,7 @@ async fn walk_misskey_background(
             &user_id,
             followers,
             Some(&until_id),
+            MISSKEY_PAGE_LIMIT,
             instance_signer.as_ref(),
             &budget,
         )
@@ -652,6 +657,7 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
             &mk_user_id,
             followers,
             None,
+            MISSKEY_SYNC_LIMIT,
             instance_signer.as_ref(),
             &budget,
         )
@@ -665,7 +671,7 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
                     ingest_misskey_page(state, &account.id, domain, followers, &items).await;
                 let resume_cursor = if !saved.completed && saved.next_cursor.is_some() {
                     saved.next_cursor.clone()
-                } else if page_len < MISSKEY_PAGE_LIMIT || last_id.is_none() {
+                } else if page_len < MISSKEY_SYNC_LIMIT || last_id.is_none() {
                     mark_completed(pool, &account.id, kind).await;
                     None
                 } else {

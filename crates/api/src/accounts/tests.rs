@@ -31,3 +31,25 @@ fn a_urlencoded_credentials_form_refuses_profile_fields() {
         error.message()
     );
 }
+
+#[test]
+fn follow_list_next_link_preserves_query_filter_sort_and_offset() {
+    use nodus_server_core::PageSize;
+    use nodus_server_store::accounts::{FollowListFilter, FollowListSort};
+
+    let link = super::follow_list_next_link(
+        "01ACC",
+        true,
+        None,
+        Some(40),
+        PageSize::clamp(Some(40), 80),
+        Some("ada lovelace"),
+        FollowListFilter::Remote,
+        FollowListSort::FollowersDesc,
+    )
+    .expect("offset link present");
+    assert_eq!(
+        link,
+        "</api/v1/accounts/01ACC/followers?offset=40&limit=40&q=ada+lovelace&filter=remote&sort=followers_desc>; rel=\"next\""
+    );
+}

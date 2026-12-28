@@ -703,10 +703,179 @@ pub async fn account_page(
 /// The flags come from the Mastodon account-statuses surface. `pinned` is not here:
 /// there is no pinned-status table, so a handler cannot honour it without inventing one.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ProfileFilters {
     pub exclude_replies: bool,
     pub exclude_reblogs: bool,
     pub only_media: bool,
+    pub only_replies: bool,
+}
+
+impl ProfileFilters {
+    /// True when any filter narrows the profile status list.
+    #[must_use]
+    pub const fn any_active(self) -> bool {
+        self.exclude_replies || self.exclude_reblogs || self.only_media || self.only_replies
+    }
+}
+
+/// Server-side sort order for an account's status list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileSort {
+    #[default]
+    Newest,
+    Oldest,
+    Liked,
+    Boosted,
+}
+
+impl ProfileSort {
+    #[must_use]
+    pub fn from_opt(value: Option<&str>) -> Self {
+        match value {
+            Some("oldest") => Self::Oldest,
+            Some("liked") => Self::Liked,
+            Some("boosted") => Self::Boosted,
+            _ => Self::Newest,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Newest => "newest",
+            Self::Oldest => "oldest",
+            Self::Liked => "liked",
+            Self::Boosted => "boosted",
+        }
+    }
+}
+
+/// A page of filtered/sorted account statuses with either keyset or offset continuation.
+#[derive(Debug, Clone)]
+pub struct FilteredStatusPage {
+    pub items: Vec<StatusRow>,
+    pub next_max_id: Option<String>,
+    pub next_offset: Option<u32>,
+}
+
+/// Maximum offset allowed for offset-paginated profile lists.
+pub const MAX_PROFILE_OFFSET: u32 = 10_000;
+
+/// Filtered and sorted statuses for `/api/v1/accounts/{id}/statuses`.
+///
+/// Keyset pagination (`max_id`/`since_id`/`min_id`) is used when `sort` is `Newest` and
+/// `offset` is `None`. Non-default sorts or explicit offsets paginate with `OFFSET`.
+#[allow(clippy::too_many_lines)]
+pub async fn account_statuses_page(
+    pool: &PgPool,
+    account_id: &str,
+    params: PageParams,
+    filters: ProfileFilters,
+    sort: ProfileSort,
+    offset: Option<u32>,
+) -> Result<FilteredStatusPage, sqlx::Error> {
+    let size = PageSize::default_max(params.limit);
+    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
+    let use_offset = sort != ProfileSort::Newest || offset.is_some();
+
+    if !use_offset {
+        let (max_id, lower_id, order) = page_bounds(params);
+        let sql = format!(
+            "SELECT {STATUS_COLUMNS} FROM status s \
+               JOIN account a ON a.id = s.account_id \
+             WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+               AND s.quarantined_at IS NULL \
+               AND a.deleted_at IS NULL \
+               AND s.visibility IN ('public', 'unlisted') \
+               AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                               AND (p.expires_at IS NULL OR p.expires_at > now())) \
+               AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                               AND m.action = 'suspend' \
+                               AND (m.expires_at IS NULL OR m.expires_at > now())) \
+               AND ($2::text IS NULL OR s.id < $2) \
+               AND ($3::text IS NULL OR s.id > $3) \
+               AND (NOT $5 OR s.in_reply_to_id IS NULL) \
+               AND (NOT $6 OR s.in_reply_to_id IS NOT NULL) \
+               AND (NOT $7 OR s.reblog_of_id IS NULL) \
+               AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m \
+                               WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
+             ORDER BY s.id {order} LIMIT $4"
+        );
+        let rows = sqlx::query_as::<_, StatusRow>(&sql)
+            .bind(account_id)
+            .bind(max_id)
+            .bind(lower_id)
+            .bind(size.as_i64() + 1)
+            .bind(filters.exclude_replies)
+            .bind(filters.only_replies)
+            .bind(filters.exclude_reblogs)
+            .bind(filters.only_media)
+            .fetch_all(pool)
+            .await?;
+        let page = finish(rows, size);
+        return Ok(FilteredStatusPage {
+            items: page.items,
+            next_max_id: page.next_max_id,
+            next_offset: None,
+        });
+    }
+
+    let off = offset.unwrap_or(0).min(MAX_PROFILE_OFFSET);
+    let order_by = match sort {
+        ProfileSort::Newest => "s.id DESC",
+        ProfileSort::Oldest => "s.id ASC",
+        ProfileSort::Liked => {
+            "COALESCE(orig.remote_favourites_count, orig.favourites_count, \
+                      s.remote_favourites_count, s.favourites_count) DESC, s.id DESC"
+        }
+        ProfileSort::Boosted => {
+            "COALESCE(orig.remote_reblogs_count, orig.reblogs_count, \
+                      s.remote_reblogs_count, s.reblogs_count) DESC, s.id DESC"
+        }
+    };
+    let sql = format!(
+        "SELECT {STATUS_COLUMNS} FROM status s \
+           JOIN account a ON a.id = s.account_id \
+           LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+         WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+           AND s.quarantined_at IS NULL \
+           AND a.deleted_at IS NULL \
+           AND s.visibility IN ('public', 'unlisted') \
+           AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                           AND (p.expires_at IS NULL OR p.expires_at > now())) \
+           AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                           AND m.action = 'suspend' \
+                           AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           AND (NOT $4 OR s.in_reply_to_id IS NULL) \
+           AND (NOT $5 OR s.in_reply_to_id IS NOT NULL) \
+           AND (NOT $6 OR s.reblog_of_id IS NULL) \
+           AND (NOT $7 OR EXISTS (SELECT 1 FROM media_attachment m \
+                           WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
+         ORDER BY {order_by} LIMIT $2 OFFSET $3"
+    );
+    let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
+        .bind(account_id)
+        .bind(size.as_i64() + 1)
+        .bind(i64::from(off))
+        .bind(filters.exclude_replies)
+        .bind(filters.only_replies)
+        .bind(filters.exclude_reblogs)
+        .bind(filters.only_media)
+        .fetch_all(pool)
+        .await?;
+    let next_offset = if rows.len() > limit {
+        rows.truncate(limit);
+        let next = off.saturating_add(size.get());
+        (next <= MAX_PROFILE_OFFSET).then_some(next)
+    } else {
+        None
+    };
+    Ok(FilteredStatusPage {
+        items: rows,
+        next_max_id: None,
+        next_offset,
+    })
 }
 
 /// A profile page: an account's own statuses under the direct-reference rules.
@@ -790,6 +959,7 @@ async fn profile_rows<'e>(
            AND (NOT $6 OR s.in_reply_to_id IS NULL) \
            AND (NOT $7 OR s.reblog_of_id IS NULL) \
            AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m WHERE m.status_id = s.id)) \
+           AND (NOT $9 OR s.in_reply_to_id IS NOT NULL) \
            AND ($2::text IS NULL OR s.id < $2) \
            AND ($3::text IS NULL OR s.id > $3) \
          ORDER BY s.id {order} LIMIT $4"
@@ -803,6 +973,7 @@ async fn profile_rows<'e>(
         .bind(filters.exclude_replies)
         .bind(filters.exclude_reblogs)
         .bind(filters.only_media)
+        .bind(filters.only_replies)
         .fetch_all(executor)
         .await?;
     Ok(finish(rows, size))
