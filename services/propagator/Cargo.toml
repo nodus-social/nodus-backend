@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Horizontally-scalable micro-batched update propagator for Nodus (posts, replies, likes, shares, reactions, follow diffs)."
 
+[lib]
+name = "nodus_propagator"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nodus-propagator"
 path = "src/main.rs"

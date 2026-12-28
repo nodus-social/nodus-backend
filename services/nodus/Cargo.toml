@@ -14,10 +14,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+nodus-docs = { path = "../docs" }
+nodus-propagator = { path = "../propagator" }
 nodus-server-api.workspace = true
 nodus-server-calc = { path = "../../crates/calc" }
 nodus-server-feed = { path = "../../crates/feed" }
 nodus-server-media = { path = "../../crates/media" }
+nodus-server-proto = { path = "../../crates/proto" }
 nodus-server-prune = { path = "../../crates/prune" }
 nodus-server-runtime = { path = "../../crates/runtime" }
 nodus-server-scan = { path = "../../crates/scan" }

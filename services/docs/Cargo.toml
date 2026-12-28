@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Opt-in push-based gRPC OpenAPI aggregator, version-drift detector, historical archive, and Swagger UI for Nodus."
 
+[lib]
+name = "nodus_docs"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nodus-docs"
 path = "src/main.rs"

@@ -23,20 +23,28 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// The binary under test.
-const ROLES: [&str; 7] = [
+const ROLES: [&str; 9] = [
     "api",
     "media-worker",
     "feed",
     "scan",
     "prune",
     "calc",
+    "docs",
+    "propagator",
     "aio",
 ];
 
 /// Everything a dry run must not inherit, so a developer's shell cannot decide the answer.
-const AMBIENT: [&str; 4] = [
+const AMBIENT: [&str; 10] = [
     "NODUS_BIND",
     "NODUS_MEDIA_BIND",
+    "NODUS_DOCS_BIND",
+    "NODUS_DOCS_GRPC_BIND",
+    "NODUS_PROPAGATOR_BIND",
+    "NODUS_PROPAGATOR_GRPC_BIND",
+    "NODUS_AIO_DISABLE_DOCS",
+    "NODUS_AIO_DISABLE_PROPAGATOR",
     "NODUS_TELEMETRY_SOCKET",
     "NODUS_TELEMETRY_BIND",
 ];
@@ -94,7 +102,7 @@ fn help_names_the_seven_roles() {
     assert!(ok, "--help should exit 0, stderr:\n{stderr}");
     assert_names_every_role("--help", &stdout);
     assert!(
-        stdout.contains("aio           api and media-worker in one process"),
+        stdout.contains("aio           api, media-worker, docs and propagator in one process"),
         "the help should say what aio is, got:\n{stdout}"
     );
     assert!(
@@ -193,7 +201,7 @@ fn calc_dry_run_reaches_the_calc_run_path() {
 }
 
 #[test]
-fn aio_dry_run_reaches_both_listener_run_paths() {
+fn aio_dry_run_reaches_all_listener_run_paths() {
     let (_api_held, api_port) = held_port();
     let (_media_held, media_port) = held_port();
     let api = format!("127.0.0.1:{api_port}");
@@ -204,13 +212,48 @@ fn aio_dry_run_reaches_both_listener_run_paths() {
         false,
     );
     assert!(ok, "`nodus aio --dry-run` should exit 0, stderr:\n{stderr}");
+    let out = stdout.trim();
+    assert!(
+        out.contains(&format!("nodus_server_api::run on {api}")),
+        "aio dry run should name api: {out}"
+    );
+    assert!(
+        out.contains(&format!("nodus_server_media::run on {media}")),
+        "aio dry run should name media: {out}"
+    );
+    assert!(
+        out.contains("nodus_docs::run"),
+        "aio dry run should name docs: {out}"
+    );
+    assert!(
+        out.contains("nodus_propagator::run"),
+        "aio dry run should name propagator: {out}"
+    );
+}
+
+#[test]
+fn aio_dry_run_respects_disable_flags() {
+    let (_api_held, api_port) = held_port();
+    let (_media_held, media_port) = held_port();
+    let api = format!("127.0.0.1:{api_port}");
+    let media = format!("127.0.0.1:{media_port}");
+    let (ok, stdout, stderr) = dry_run(
+        "aio",
+        &[
+            ("NODUS_BIND", &api),
+            ("NODUS_MEDIA_BIND", &media),
+            ("NODUS_AIO_DISABLE_DOCS", "1"),
+            ("NODUS_AIO_DISABLE_PROPAGATOR", "1"),
+        ],
+        true,
+    );
+    assert!(ok, "`nodus aio --dry-run` should exit 0, stderr:\n{stderr}");
     assert_eq!(
         stdout.trim(),
         format!(
             "nodus aio dry run: would start nodus_server_api::run on {api}, and \
              nodus_server_media::run on {media}"
         ),
-        "aio's dry run should name both run paths and both addresses"
     );
 }
 

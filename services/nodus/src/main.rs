@@ -1,13 +1,12 @@
 //! One binary, several roles.
 //!
 //! The deployed units keep their names and their behaviour: `nodus-api`, `nodus-media`,
-//! `nodus-feed`, `nodus-scan`, `nodus-prune` and `nodus-calc` are still what systemd
-//! starts. This binary is the additive entrypoint a host can use instead, and it starts the
-//! *same* run paths those units start rather than a copy of them: `nodus api` and
-//! `nodus-api` both execute `nodus_server_api::run`, and every other role has the same
-//! arrangement with its own crate.
+//! `nodus-feed`, `nodus-scan`, `nodus-prune`, `nodus-calc`, `nodus-docs` and
+//! `nodus-propagator` are still what systemd/Docker start. This binary is the additive
+//! entrypoint a host can use instead, and it starts the *same* run paths those units
+//! start rather than a copy of them.
 //!
-//! Seven roles, no eighth:
+//! Nine roles:
 //!
 //! | Role | What starts |
 //! | --- | --- |
@@ -17,16 +16,12 @@
 //! | `scan` | the scanner sweep, with a control listener when telemetry is configured |
 //! | `prune` | the pruning worker, with a control listener when telemetry is configured |
 //! | `calc` | the recommendation worker, with a control listener when telemetry is configured |
-//! | `aio` | api and media in one process: api on `NODUS_BIND`, media on `NODUS_MEDIA_BIND` |
-//!
-//! `aio` is api plus media only. The three workers are deliberately not in it: they are
-//! long-running loops rather than listeners, and folding them in would give one process the
-//! failure domain of four services.
-//!
-//! Launching a second copy of the same role against the same database is the operator's
-//! problem, not the parser's: every role here is the same process the unit starts.
+//! | `docs` | the OpenAPI aggregator & Swagger UI, on `NODUS_BIND` / `NODUS_DOCS_GRPC_BIND` |
+//! | `propagator` | the micro-batched update propagator, on `NODUS_BIND` / `NODUS_PROPAGATOR_GRPC_BIND` |
+//! | `aio` | api, media-worker, docs and propagator in one process (workers stay separate) |
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -38,14 +33,14 @@ use tokio::sync::{mpsc, watch};
 /// The port `nodus-media.service` binds. `aio` uses it when `NODUS_MEDIA_BIND` says
 /// nothing, so the combined process answers where the split deployment answers.
 const DEFAULT_MEDIA_BIND: &str = "0.0.0.0:3003";
+const DEFAULT_DOCS_GRPC_BIND: &str = "127.0.0.1:3007";
+const DEFAULT_PROPAGATOR_GRPC_BIND: &str = "127.0.0.1:3009";
 
 /// How long a role gets to finish its graceful stop before the process gives up on it.
-/// The stop path is a cancelled `axum::serve`, so anything longer means it is stuck.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Set this, or pass `--dry-run`, to print what a role would start and where it would
-/// listen, then exit 0 without binding anything. It exists so a test can prove the dispatch
-/// without starting five more servers.
+/// listen, then exit 0 without binding anything.
 const DRY_RUN_ENV: &str = "NODUS_ROLE_DRY_RUN";
 
 const HELP: &str = "\
@@ -67,9 +62,15 @@ Roles:
                 answers for a pass now on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
   calc          the recommendation worker: crawling, recomputing and retention
                 answers for a maintenance tick on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
-  aio           api and media-worker in one process (nothing else: the three workers are
-                long-running loops, not listeners, so they stay separate roles)
-                api on NODUS_BIND, media on NODUS_MEDIA_BIND (default 0.0.0.0:3003)
+  docs          the opt-in push-based gRPC OpenAPI aggregator and Swagger UI
+                listens on NODUS_BIND (default 0.0.0.0:3006) and NODUS_DOCS_GRPC_BIND (0.0.0.0:3007)
+  propagator    the micro-batched update propagator (SSE + internal gRPC)
+                listens on NODUS_BIND (default 0.0.0.0:3008) and NODUS_PROPAGATOR_GRPC_BIND (0.0.0.0:3009)
+  aio           api, media-worker, docs and propagator in one process (nothing else: the
+                three workers are long-running loops, not listeners, so they stay separate roles)
+                api on NODUS_BIND, media on NODUS_MEDIA_BIND (default 0.0.0.0:3003),
+                docs on NODUS_DOCS_BIND (default 0.0.0.0:3006, opt-out NODUS_AIO_DISABLE_DOCS=1),
+                propagator on NODUS_PROPAGATOR_BIND (default 0.0.0.0:3008, opt-out NODUS_AIO_DISABLE_PROPAGATOR=1)
 
 With no role, or with --help, this text is printed and nothing starts.
 
@@ -77,13 +78,14 @@ With no role, or with --help, this text is printed and nothing starts.
 it would listen on, then exits 0 without binding.
 
 The deployed units are unchanged: nodus-api, nodus-media, nodus-feed, nodus-scan,
-nodus-prune and nodus-calc still start their own binaries. See docs/entrypoints.md.";
+nodus-prune, nodus-calc, nodus-docs and nodus-propagator still start their own binaries.
+See docs/entrypoints.md.";
 
-/// One role's answer to "what would you start, and where would you listen?".
-///
-/// Returned by each crate's `plan`, so `--dry-run` prints the role's own reading of its
-/// environment rather than a copy of it kept here.
 type Plan = (&'static str, &'static str, String);
+
+fn env_truthy(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -147,19 +149,30 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        "docs" => start(nodus_docs::plan, nodus_docs::run(), dry_run).await,
+        "propagator" => start(nodus_propagator::plan, nodus_propagator::run(), dry_run).await,
         "aio" => {
             if dry_run {
                 let api = nodus_server_api::run::plan();
                 let media =
                     nodus_server_media::run::plan_on("NODUS_MEDIA_BIND", DEFAULT_MEDIA_BIND);
-                return announce_aio(api, media);
+                let docs = (!env_truthy("NODUS_AIO_DISABLE_DOCS")).then(|| {
+                    nodus_docs::plan_on("NODUS_DOCS_BIND", nodus_docs::DEFAULT_HTTP_BIND)
+                });
+                let propagator = (!env_truthy("NODUS_AIO_DISABLE_PROPAGATOR")).then(|| {
+                    nodus_propagator::plan_on(
+                        "NODUS_PROPAGATOR_BIND",
+                        nodus_propagator::DEFAULT_HTTP_BIND,
+                    )
+                });
+                return announce_aio(api, media, docs, propagator);
             }
             finish(aio().await)
         }
         other => {
             eprintln!(
                 "nodus: unknown role `{other}`; expected one of: api, media-worker, feed, \
-                 scan, prune, calc, aio\n\
+                 scan, prune, calc, docs, propagator, aio\n\
                  Run `nodus --help` for what each role does."
             );
             ExitCode::from(2)
@@ -167,10 +180,6 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Start one role's run path, or describe it when `--dry-run` asked for that.
-///
-/// The future is created either way but only polled on the real path: an `async fn` does
-/// nothing until it is first polled, so `--dry-run` opens no socket and reads no database.
 async fn start<F>(plan: fn() -> Plan, role_run: F, dry_run: bool) -> ExitCode
 where
     F: Future<Output = anyhow::Result<()>>,
@@ -181,17 +190,23 @@ where
     finish(role_run.await)
 }
 
-/// Print what a role would start, in one line a test can match exactly.
 fn announce((role, path, listen): Plan) -> ExitCode {
     println!("nodus {role} dry run: would start {path} on {listen}");
     ExitCode::SUCCESS
 }
 
-fn announce_aio(api: Plan, media: Plan) -> ExitCode {
-    println!(
-        "nodus aio dry run: would start {} on {}, and {} on {}",
-        api.1, api.2, media.1, media.2
-    );
+fn announce_aio(api: Plan, media: Plan, docs: Option<Plan>, propagator: Option<Plan>) -> ExitCode {
+    let mut parts = vec![
+        format!("{} on {}", api.1, api.2),
+        format!("{} on {}", media.1, media.2),
+    ];
+    if let Some(d) = docs {
+        parts.push(format!("{} on {}", d.1, d.2));
+    }
+    if let Some(p) = propagator {
+        parts.push(format!("{} on {}", p.1, p.2));
+    }
+    println!("nodus aio dry run: would start {}", parts.join(", and "));
     ExitCode::SUCCESS
 }
 
@@ -205,15 +220,8 @@ fn finish(result: anyhow::Result<()>) -> ExitCode {
     }
 }
 
-/// Both roles in one process, each on its own listener, sharing one stop signal.
-///
-/// This is the part that is not just two calls in a row: a role that stops — with an
-/// error, or by returning before anyone asked it to — takes the other one down, so the
-/// operator never finds half a deployment running and believes the other half is up.
-///
-/// `NODUS_AIO_ANNOUNCE_SECS` makes the process print the two addresses it was given and
-/// ask both roles to stop after that many seconds. It exists for the listener test, which
-/// needs a process that binds, serves and exits on its own; it changes nothing else.
+/// Runs `api`, `media-worker`, and (unless opted out) `docs` and `propagator` in one
+/// process, each on its own listener, sharing one stop signal.
 async fn aio() -> anyhow::Result<()> {
     let agent = runtime::init("aio");
     let api_address = address("NODUS_BIND", runtime::DEFAULT_BIND)?;
@@ -221,6 +229,37 @@ async fn aio() -> anyhow::Result<()> {
     let api = runtime::read_with_bind(api_address.clone()).map_err(|error| anyhow!("{error}"))?;
     let media =
         runtime::read_with_bind(media_address.clone()).map_err(|error| anyhow!("{error}"))?;
+
+    let docs_enabled = !env_truthy("NODUS_AIO_DISABLE_DOCS");
+    let propagator_enabled = !env_truthy("NODUS_AIO_DISABLE_PROPAGATOR");
+
+    let docs_binds = if docs_enabled {
+        let http: SocketAddr = std::env::var("NODUS_DOCS_BIND")
+            .unwrap_or_else(|_| nodus_docs::DEFAULT_HTTP_BIND.to_owned())
+            .parse()
+            .map_err(|e| anyhow!("NODUS_DOCS_BIND: {e}"))?;
+        let grpc: SocketAddr = std::env::var("NODUS_DOCS_GRPC_BIND")
+            .unwrap_or_else(|_| DEFAULT_DOCS_GRPC_BIND.to_owned())
+            .parse()
+            .map_err(|e| anyhow!("NODUS_DOCS_GRPC_BIND: {e}"))?;
+        Some((http, grpc))
+    } else {
+        None
+    };
+
+    let propagator_binds = if propagator_enabled {
+        let http: SocketAddr = std::env::var("NODUS_PROPAGATOR_BIND")
+            .unwrap_or_else(|_| nodus_propagator::DEFAULT_HTTP_BIND.to_owned())
+            .parse()
+            .map_err(|e| anyhow!("NODUS_PROPAGATOR_BIND: {e}"))?;
+        let grpc: SocketAddr = std::env::var("NODUS_PROPAGATOR_GRPC_BIND")
+            .unwrap_or_else(|_| DEFAULT_PROPAGATOR_GRPC_BIND.to_owned())
+            .parse()
+            .map_err(|e| anyhow!("NODUS_PROPAGATOR_GRPC_BIND: {e}"))?;
+        Some((http, grpc))
+    } else {
+        None
+    };
 
     let telemetry = api
         .telemetry
@@ -237,17 +276,24 @@ async fn aio() -> anyhow::Result<()> {
     };
 
     let (stop, stop_rx) = watch::channel(false);
-    let (done_tx, mut done_rx) = mpsc::channel::<(&'static str, anyhow::Result<()>)>(2);
+    let (done_tx, mut done_rx) = mpsc::channel::<(&'static str, anyhow::Result<()>)>(4);
 
     tracing::info!(
         api = %api_address,
         media = %media_address,
-        "aio: api and media in one process"
+        docs = ?docs_binds,
+        propagator = ?propagator_binds,
+        "aio: starting listeners in one process"
     );
     if let Some(seconds) = announce {
-        // Printed rather than logged so a test reads two plain lines, not a log format.
         println!("nodus aio: api on {api_address}");
         println!("nodus aio: media on {media_address}");
+        if let Some((http, grpc)) = docs_binds {
+            println!("nodus aio: docs on {http} (gRPC {grpc})");
+        }
+        if let Some((http, grpc)) = propagator_binds {
+            println!("nodus aio: propagator on {http} (gRPC {grpc})");
+        }
         let stop = stop.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
@@ -255,19 +301,64 @@ async fn aio() -> anyhow::Result<()> {
         });
     }
 
-    let api_task = tokio::spawn(forward(
+    let mut tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+    tasks.push((
         "api",
-        done_tx.clone(),
-        nodus_server_api::run::serve(api, stopped(stop_rx.clone())),
+        tokio::spawn(forward(
+            "api",
+            done_tx.clone(),
+            nodus_server_api::run::serve(api, stopped(stop_rx.clone())),
+        )),
     ));
-    let media_task = tokio::spawn(forward(
+    tasks.push((
         "media",
-        done_tx,
-        nodus_server_media::run::serve(media, stopped(stop_rx.clone())),
+        tokio::spawn(forward(
+            "media",
+            done_tx.clone(),
+            nodus_server_media::run::serve(media, stopped(stop_rx.clone())),
+        )),
     ));
+    if let Some((http, grpc)) = docs_binds {
+        tasks.push((
+            "docs",
+            tokio::spawn(forward(
+                "docs",
+                done_tx.clone(),
+                nodus_docs::run_until(http, grpc, stop_rx.clone()),
+            )),
+        ));
+        // Report `nodus-api` and `nodus-media` compile-time OpenAPI specs into the
+        // local AIO `nodus-docs` gRPC listener if the operator did not override it.
+        if std::env::var_os("NODUS_DOCS_GRPC_URL").is_none() {
+            let docs_url = format!("http://{grpc}");
+            std::env::set_var("NODUS_DOCS_GRPC_URL", &docs_url);
+        }
+        let domain = std::env::var("NODUS_DOMAIN").unwrap_or_else(|_| "localhost".to_owned());
+        nodus_server_proto::spawn_docs_reporter(
+            "nodus-api",
+            nodus_server_api::openapi::BUILD_VERSION,
+            nodus_server_api::openapi::BUILD_SHA,
+            nodus_server_api::openapi::spec_json(&domain),
+        );
+        nodus_server_proto::spawn_docs_reporter(
+            "nodus-media",
+            nodus_server_media::serve::MEDIA_BUILD_VERSION,
+            nodus_server_media::serve::MEDIA_BUILD_SHA,
+            nodus_server_media::serve::openapi_json().to_owned(),
+        );
+    }
+    if let Some((http, grpc)) = propagator_binds {
+        tasks.push((
+            "propagator",
+            tokio::spawn(forward(
+                "propagator",
+                done_tx.clone(),
+                nodus_propagator::run_until(http, grpc, stop_rx.clone()),
+            )),
+        ));
+    }
+    drop(done_tx);
 
-    // Either the operator asked to stop, the announce timer expired, or a role finished
-    // on its own. Only the last case is a failure, and it names the role that went first.
     let first = tokio::select! {
         _ = runtime::shutdown() => None,
         () = stopped(stop_rx.clone()) => None,
@@ -276,25 +367,19 @@ async fn aio() -> anyhow::Result<()> {
 
     let mut failure = match &first {
         Some((role, Ok(()))) => Some(anyhow!(
-            "the {role} role stopped serving; stopping the other role so the process \
-             cannot look healthy with half its listeners gone"
+            "the {role} role stopped serving; stopping the other roles so the process \
+             cannot look healthy with part of its listeners gone"
         )),
         Some((role, Err(error))) => Some(anyhow!("the {role} role failed: {error:#}")),
         None => None,
     };
 
     let _ = stop.send(true);
-    let mut api_task = Some(api_task);
-    let mut media_task = Some(media_task);
-    if let Some((finished, _)) = &first {
-        if *finished == "api" {
-            api_task = None;
-        } else {
-            media_task = None;
+    let finished_role = first.as_ref().map(|(r, _)| *r);
+    for (role, task) in tasks {
+        if finished_role == Some(role) {
+            continue;
         }
-    }
-    for (role, task) in [("api", api_task), ("media", media_task)] {
-        let Some(task) = task else { continue };
         match tokio::time::timeout(STOP_GRACE, task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -315,7 +400,6 @@ async fn aio() -> anyhow::Result<()> {
     }
 }
 
-/// Await a role and hand its result to the select loop above.
 async fn forward<F>(
     role: &'static str,
     done: mpsc::Sender<(&'static str, anyhow::Result<()>)>,
@@ -327,8 +411,6 @@ async fn forward<F>(
     let _ = done.send((role, result)).await;
 }
 
-/// Resolve when the shared stop signal is raised, including when it was raised before
-/// this future was first polled.
 async fn stopped(mut stop: watch::Receiver<bool>) {
     loop {
         if *stop.borrow_and_update() {
@@ -340,7 +422,6 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     }
 }
 
-/// The address a role listens on: the named variable, or the role's default.
 fn address(variable: &str, default: &str) -> anyhow::Result<Address> {
     let value = std::env::var(variable).unwrap_or_else(|_| default.to_owned());
     nodus_server_transport::parse(&value).map_err(|error| anyhow!("{variable}: {error}"))
