@@ -32,10 +32,10 @@ use page::{actor_outbox, outbox_next as next_page, read_page};
 /// previous one stored and a slow peer cannot stretch a single step.
 const PAGES_PER_REQUEST: usize = 1;
 
-/// One extra page is walked when the page read stored nothing and the outbox names a next
-/// page: an outbox whose first page is only unsupported or failed activities must not read
-/// as an empty profile while there is content behind it.
-const EMPTY_PAGE_FALLBACK_MAX: usize = 1;
+/// Extra pages walked when a page stored nothing and the outbox names a next page:
+/// an outbox whose first pages are only unsupported or failed activities must not read
+/// as an empty profile while there is content behind them.
+const EMPTY_PAGE_FALLBACK_MAX: usize = 4;
 
 /// The most pages one background run walks before yielding and rescheduling itself.
 const BACKGROUND_PAGES_PER_RUN: usize = 4;
@@ -134,7 +134,6 @@ pub(super) async fn walk_within(
         {
             walked += 1;
             cursor = next_page(&document, actor_uri);
-            let before_ingest = budget.refusals();
             let page_ids = ingest_page(
                 state,
                 account,
@@ -146,10 +145,9 @@ pub(super) async fn walk_within(
             .await?;
             stored += page_ids.len();
             new_status_ids.extend(page_ids);
-            if budget.refused_since(before_ingest) {
-                truncated = true;
-                break;
-            }
+            // Note: optional enrichment refusals inside `ingest_page` (boost targets /
+            // reply parents) must NOT abort the outbox walk itself; the inline notes on
+            // the page were already stored and `cursor` points to the next valid page.
         } else if budget.refused_since(before) {
             // A local refusal (outbound budget or spent request time) is truncation, not
             // a peer failure: keep the cursor we had and leave the retry window unpoisoned.
@@ -213,6 +211,7 @@ pub(super) async fn run_background(
     account_id: &str,
     want: u32,
     viewer: Option<&str>,
+    mut force_first: bool,
 ) {
     let gate = state
         .remote_budget()
@@ -225,7 +224,8 @@ pub(super) async fn run_background(
             tracing::debug!(account = %account_id, "outbox backfill deferred: background pool full");
             return;
         };
-        let more = run_once(state, account_id, want, viewer).await;
+        let more = run_once(state, account_id, want, viewer, force_first).await;
+        force_first = false;
         drop(permit);
         if !more {
             return;
@@ -240,12 +240,15 @@ async fn run_once(
     account_id: &str,
     want: u32,
     viewer: Option<&str>,
+    mut force_first: bool,
 ) -> bool {
     let budget = Budget::start(BACKGROUND_WALK_BUDGET);
     let mut pages = 0usize;
     loop {
         if budget.left().is_none() {
-            return false;
+            // If we made progress before hitting the wall-clock slice, yield and
+            // reschedule so slow peers finish walking instead of stalling mid-outbox.
+            return pages > 0;
         }
         if pages >= BACKGROUND_PAGES_PER_RUN {
             return true;
@@ -258,9 +261,10 @@ async fn run_once(
                 return false;
             }
         };
-        if !super::outbox_pending(&account) {
+        if !force_first && !super::outbox_pending(&account) {
             return false;
         }
+        force_first = false;
         let outcome = match walk_within(state, &account, want, &budget).await {
             Ok(outcome) => outcome,
             Err(error) => {

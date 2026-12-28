@@ -672,30 +672,16 @@ async fn follow_list(
         crate::backfill::refresh_follow_list(&state, &target, followers).await;
     }
     let size = PageSize::clamp(params.limit, nodus_server_core::limits::PAGE_MAX_ACCOUNTS);
-    let page =
-        nodus_server_store::accounts::follow_page(state.store().pool(), &id, followers, params)
-            .await?;
-    let filter = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let filtered_rows: Vec<_> = if let Some(q) = filter {
-        page.items
-            .into_iter()
-            .filter(|row| {
-                row.username.to_ascii_lowercase().contains(&q)
-                    || row.display_name.to_ascii_lowercase().contains(&q)
-                    || row
-                        .domain
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
-            })
-            .collect()
-    } else {
-        page.items
-    };
+    let filter = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let page = nodus_server_store::accounts::follow_page(
+        state.store().pool(),
+        &id,
+        followers,
+        params,
+        filter,
+    )
+    .await?;
+    let filtered_rows = page.items;
     let ids: Vec<String> = filtered_rows.iter().map(|row| row.id.clone()).collect();
     let pictures = state.store().batch().profile_pictures(&ids).run().await?;
     let items = accounts_with_pictures(&filtered_rows, &pictures, state.instance());
@@ -705,7 +691,13 @@ async fn follow_list(
             "/api/v1/accounts/{id}/{}",
             if followers { "followers" } else { "following" }
         );
-        if let Some(link) = params.next_link(&path, next.parse().ok(), size) {
+        if let Some(mut link) = params.next_link(&path, next.parse().ok(), size) {
+            if let Some(q) = filter {
+                let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+                if let Some(pos) = link.find('>') {
+                    link.insert_str(pos, &format!("&q={encoded}"));
+                }
+            }
             if let Ok(value) = HeaderValue::from_str(&link) {
                 response
                     .headers_mut()
@@ -1083,9 +1075,9 @@ pub async fn export(
         ..PageParams::default()
     };
     let following =
-        nodus_server_store::accounts::follow_page(pool, &account.id, false, single_page).await?;
+        nodus_server_store::accounts::follow_page(pool, &account.id, false, single_page, None).await?;
     let followers =
-        nodus_server_store::accounts::follow_page(pool, &account.id, true, single_page).await?;
+        nodus_server_store::accounts::follow_page(pool, &account.id, true, single_page, None).await?;
     let handles = |page: &nodus_server_store::accounts::FollowPage| {
         page.items
             .iter()

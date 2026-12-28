@@ -392,8 +392,12 @@ fn one_request_walks_one_outbox_page_unless_it_stored_nothing() {
         "a page that stored nothing gets one fallback page while the outbox has more"
     );
     assert!(
-        !may_read_next(2, 0),
-        "the fallback is one page, not a loop through the rest of the outbox"
+        may_read_next(4, 0),
+        "empty pages get fallback pages up to EMPTY_PAGE_FALLBACK_MAX while the outbox has more"
+    );
+    assert!(
+        !may_read_next(5, 0),
+        "the fallback is bounded, not a loop through the rest of the outbox"
     );
 }
 

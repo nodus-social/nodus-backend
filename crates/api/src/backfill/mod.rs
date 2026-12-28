@@ -187,6 +187,30 @@ pub(crate) async fn refresh_metadata_within(
 /// outbox pages progressively, persists `remote_outbox_next` after each page and emits an
 /// update for every newly stored status. The page the caller gets is always what is
 /// stored now; `profile_backfill_pending` says whether more is on the way.
+/// Rate-limit window for recovery walks triggered when a reader paginates past the stored
+/// rows of a remote account whose earlier backfill stopped short of `remote_statuses_count`.
+const RECOVERY_TTL: StdDuration = StdDuration::from_secs(5 * 60);
+
+static RECOVERY_RECENT: LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn recovery_allowed(account_id: &str) -> bool {
+    let Ok(mut guard) = RECOVERY_RECENT.lock() else {
+        return false;
+    };
+    if guard.len() > 4096 {
+        guard.retain(|_, at| at.elapsed() < RECOVERY_TTL);
+    }
+    if guard
+        .get(account_id)
+        .is_some_and(|at| at.elapsed() < RECOVERY_TTL)
+    {
+        return false;
+    }
+    guard.insert(account_id.to_owned(), std::time::Instant::now());
+    true
+}
+
 pub(crate) async fn prepare_profile(
     state: &AppState,
     account: AccountRow,
@@ -194,13 +218,22 @@ pub(crate) async fn prepare_profile(
     viewer: Option<&str>,
 ) -> ApiResult<AccountRow> {
     let account = refresh_metadata(state, account).await?;
-    if outbox_pending(&account) {
+    let needs_recovery = account.domain.is_some()
+        && params.max_id.is_some()
+        && account.remote_outbox_next.is_none()
+        && !account.remote_outbox_failed
+        && account
+            .remote_statuses_count
+            .is_some_and(|reported| reported > account.statuses_count)
+        && recovery_allowed(&account.id);
+    if outbox_pending(&account) || needs_recovery {
         let want = PageSize::default_max(params.limit).get();
         let state = state.clone();
         let account_id = account.id.clone();
         let viewer = viewer.map(str::to_owned);
         tokio::spawn(async move {
-            outbox::run_background(&state, &account_id, want, viewer.as_deref()).await;
+            outbox::run_background(&state, &account_id, want, viewer.as_deref(), needs_recovery)
+                .await;
         });
     }
     Ok(account)

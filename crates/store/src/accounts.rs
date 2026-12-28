@@ -1061,7 +1061,18 @@ pub async fn follow_page(
     account_id: &str,
     followers: bool,
     params: PageParams,
+    q: Option<&str>,
 ) -> Result<FollowPage, sqlx::Error> {
+    let pattern = q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let escaped = s
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
     let size = PageSize::clamp(params.limit, PAGE_MAX_ACCOUNTS);
     let max_id = params.max_id.map(|id| id.to_string());
     let lower_id = params.lower_bound().map(|id| id.to_string());
@@ -1080,6 +1091,9 @@ pub async fn follow_page(
           WHERE {filter_col} = $1 AND f.state = 'accepted' \
             AND ($2::text IS NULL OR f.id < $2) \
             AND ($3::text IS NULL OR f.id > $3) \
+            AND ($5::text IS NULL OR a.username ILIKE $5 \
+                 OR (a.username || '@' || COALESCE(a.domain, '')) ILIKE $5 \
+                 OR a.display_name ILIKE $5) \
           ORDER BY f.id {order} LIMIT $4"
     );
     let mut rows = sqlx::query_as::<_, FollowAccountRow>(&sql)
@@ -1087,6 +1101,7 @@ pub async fn follow_page(
         .bind(max_id)
         .bind(lower_id)
         .bind(size.as_i64() + 1)
+        .bind(pattern)
         .fetch_all(pool)
         .await?;
     let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
