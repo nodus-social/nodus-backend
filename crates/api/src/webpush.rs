@@ -164,7 +164,7 @@ fn seal(
     let cipher = Aes128Gcm::new_from_slice(&cek).map_err(|error| error.to_string())?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: &plaintext,
                 // RFC 8188 section 2 authenticates the plaintext with empty AAD; the
@@ -712,7 +712,7 @@ mod tests {
         let cipher = Aes128Gcm::new_from_slice(&cek).expect("cipher");
         let mut plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: ciphertext,
                     aad: &[],

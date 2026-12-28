@@ -30,7 +30,7 @@ pub mod events {
     tonic::include_proto!("nodus.events");
 }
 
-/// Spawns a background task that pushes this container's compile-time OpenAPI 3.1
+/// Spawns a background task that pushes this container's compile-time `OpenAPI` 3.1
 /// spec to `nodus-docs` over internal gRPC (`NODUS_DOCS_GRPC_URL`).
 ///
 /// Completely opt-in: if `NODUS_DOCS_GRPC_URL` is unset or empty, this is a no-op.

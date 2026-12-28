@@ -157,9 +157,15 @@ pub fn key(account_id: &str) -> String {
 /// It implements the same ordering and trimming the Valkey one does — a `BTreeMap` keyed by
 /// `(score, id)` is the sorted set, and re-pushing a status replaces its score exactly like
 /// `ZADD` — so a test that passes here is testing the contract, not a stub.
+#[expect(
+    clippy::zero_sized_map_values,
+    reason = "BTreeMap<(i64, String), ()> mirrors a Redis sorted set with score-ordered lookup"
+)]
+type MemoryTimelineMap = HashMap<String, BTreeMap<(i64, String), ()>>;
+
 #[derive(Debug, Default)]
 pub struct MemoryHomeCache {
-    timelines: Mutex<HashMap<String, BTreeMap<(i64, String), ()>>>,
+    timelines: Mutex<MemoryTimelineMap>,
     /// Set by [`Self::fail`] so a test can prove the SQL fallback runs on a broken cache.
     broken: AtomicBool,
 }
@@ -182,7 +188,7 @@ impl MemoryHomeCache {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, BTreeMap<(i64, String), ()>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemoryTimelineMap> {
         self.timelines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

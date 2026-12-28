@@ -71,7 +71,7 @@ pub async fn prune_older_than(pool: &PgPool, retention_days: i64) -> Result<u64,
         "DELETE FROM translations
          WHERE last_accessed_at < now() - make_interval(days => $1)",
     )
-    .bind(retention_days.max(1) as i32)
+    .bind(i32::try_from(retention_days.max(1)).unwrap_or(i32::MAX))
     .execute(pool)
     .await?;
     Ok(result.rows_affected())

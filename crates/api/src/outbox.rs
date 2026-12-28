@@ -615,8 +615,7 @@ impl DeliveryFailure {
     /// answer are the peer being unwell, which is exactly what the queue exists for.
     fn retryable(&self) -> bool {
         match self.status {
-            None => true,
-            Some(408 | 429) => true,
+            None | Some(408 | 429) => true,
             Some(code) => code >= 500,
         }
     }

@@ -59,10 +59,9 @@ pub(crate) async fn refresh_show(state: &AppState, row: &mut StatusRow) {
     if row.remote_counts_at.is_some() {
         if status_due(row) {
             let state = state.clone();
-            let stale = row.clone();
+            let mut snapshot = row.clone();
             tokio::spawn(async move {
-                let mut stale = stale;
-                refresh_show_inline(&state, &mut stale).await;
+                refresh_show_inline(&state, &mut snapshot).await;
             });
         }
         return;
@@ -95,10 +94,9 @@ pub(crate) async fn refresh_thread(state: &AppState, rows: &mut [StatusRow]) {
         let any_due = rows.iter().any(|row| !row.local && status_due(row));
         if any_due {
             let state = state.clone();
-            let stale = rows.to_vec();
+            let mut snapshot = rows.to_vec();
             tokio::spawn(async move {
-                let mut stale = stale;
-                refresh_thread_inline(&state, &mut stale).await;
+                refresh_thread_inline(&state, &mut snapshot).await;
             });
         }
         return;

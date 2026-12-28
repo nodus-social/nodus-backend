@@ -976,6 +976,12 @@ fn export_handle(row: &AccountRow, instance: &InstanceConfig) -> String {
 /// no email, no password hash, no session or OAuth token, no private key — and it is a
 /// projection instead of "serialize then delete keys" so a column added to `account` later
 /// is absent by default rather than published by accident.
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "one projection builds the complete account export archive"
+)]
 pub async fn export(
     State(state): State<AppState>,
     auth: Auth,
@@ -1075,9 +1081,11 @@ pub async fn export(
         ..PageParams::default()
     };
     let following =
-        nodus_server_store::accounts::follow_page(pool, &account.id, false, single_page, None).await?;
+        nodus_server_store::accounts::follow_page(pool, &account.id, false, single_page, None)
+            .await?;
     let followers =
-        nodus_server_store::accounts::follow_page(pool, &account.id, true, single_page, None).await?;
+        nodus_server_store::accounts::follow_page(pool, &account.id, true, single_page, None)
+            .await?;
     let handles = |page: &nodus_server_store::accounts::FollowPage| {
         page.items
             .iter()

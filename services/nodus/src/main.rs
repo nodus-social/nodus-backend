@@ -156,16 +156,15 @@ async fn main() -> ExitCode {
                 let api = nodus_server_api::run::plan();
                 let media =
                     nodus_server_media::run::plan_on("NODUS_MEDIA_BIND", DEFAULT_MEDIA_BIND);
-                let docs = (!env_truthy("NODUS_AIO_DISABLE_DOCS")).then(|| {
-                    nodus_docs::plan_on("NODUS_DOCS_BIND", nodus_docs::DEFAULT_HTTP_BIND)
-                });
+                let docs = (!env_truthy("NODUS_AIO_DISABLE_DOCS"))
+                    .then(|| nodus_docs::plan_on("NODUS_DOCS_BIND", nodus_docs::DEFAULT_HTTP_BIND));
                 let propagator = (!env_truthy("NODUS_AIO_DISABLE_PROPAGATOR")).then(|| {
                     nodus_propagator::plan_on(
                         "NODUS_PROPAGATOR_BIND",
                         nodus_propagator::DEFAULT_HTTP_BIND,
                     )
                 });
-                return announce_aio(api, media, docs, propagator);
+                return announce_aio(&api, &media, docs, propagator);
             }
             finish(aio().await)
         }
@@ -195,7 +194,12 @@ fn announce((role, path, listen): Plan) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn announce_aio(api: Plan, media: Plan, docs: Option<Plan>, propagator: Option<Plan>) -> ExitCode {
+fn announce_aio(
+    api: &Plan,
+    media: &Plan,
+    docs: Option<Plan>,
+    propagator: Option<Plan>,
+) -> ExitCode {
     let mut parts = vec![
         format!("{} on {}", api.1, api.2),
         format!("{} on {}", media.1, media.2),
@@ -222,6 +226,10 @@ fn finish(result: anyhow::Result<()>) -> ExitCode {
 
 /// Runs `api`, `media-worker`, and (unless opted out) `docs` and `propagator` in one
 /// process, each on its own listener, sharing one stop signal.
+#[expect(
+    clippy::too_many_lines,
+    reason = "starts and supervises all co-located roles with one shared shutdown signal"
+)]
 async fn aio() -> anyhow::Result<()> {
     let agent = runtime::init("aio");
     let api_address = address("NODUS_BIND", runtime::DEFAULT_BIND)?;
@@ -360,7 +368,7 @@ async fn aio() -> anyhow::Result<()> {
     drop(done_tx);
 
     let first = tokio::select! {
-        _ = runtime::shutdown() => None,
+        () = runtime::shutdown() => None,
         () = stopped(stop_rx.clone()) => None,
         done = done_rx.recv() => done,
     };

@@ -97,6 +97,10 @@ pub struct LibraryForm {
 /// `Option<Option<T>>` alone cannot tell a missing field from an explicit `null`, and
 /// clearing a cover is different from leaving it alone; this wraps the inner value as
 /// present as soon as the field appears in the body.
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes an omitted JSON field from an explicit null that clears the cover"
+)]
 fn present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,

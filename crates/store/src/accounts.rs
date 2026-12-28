@@ -1063,16 +1063,13 @@ pub async fn follow_page(
     params: PageParams,
     q: Option<&str>,
 ) -> Result<FollowPage, sqlx::Error> {
-    let pattern = q
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("%{escaped}%")
-        });
+    let pattern = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        format!("%{escaped}%")
+    });
     let size = PageSize::clamp(params.limit, PAGE_MAX_ACCOUNTS);
     let max_id = params.max_id.map(|id| id.to_string());
     let lower_id = params.lower_bound().map(|id| id.to_string());

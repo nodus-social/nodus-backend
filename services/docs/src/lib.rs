@@ -1,8 +1,8 @@
-//! `nodus-docs` — opt-in, push-based internal gRPC OpenAPI aggregator,
+//! `nodus-docs` — opt-in, push-based internal gRPC `OpenAPI` aggregator,
 //! fleet version-drift detector, automatic historical archive, and Swagger UI.
 //!
 //! Zero polling: backend containers (`nodus-api`, `nodus-auth`, `nodus-media`, ...)
-//! push their compile-time OpenAPI 3.1 spec over internal gRPC (`DocsRegistry`)
+//! push their compile-time `OpenAPI` 3.1 spec over internal gRPC (`DocsRegistry`)
 //! on startup and renew their lease periodically. Operators who do not want public
 //! API docs simply omit this container.
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -23,8 +23,8 @@ use nodus_server_proto::docs::{
     RegisterSpecResponse,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::sync::{RwLock, watch};
+use serde_json::{json, Value};
+use tokio::sync::{watch, RwLock};
 use tonic::{Request, Response as TonicResponse, Status};
 use tracing::info;
 
@@ -151,13 +151,13 @@ impl DocsRegistry for AppState {
         );
 
         let key = (service.clone(), version.clone());
-        if !reg.archived_specs.contains_key(&key) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = reg.archived_specs.entry(key) {
             if let Ok(pretty) = serde_json::to_string_pretty(&spec) {
                 if std::fs::create_dir_all(&self.archive_dir).is_ok() {
                     let file = self.archive_dir.join(format!("{service}__{version}.json"));
                     let _ = std::fs::write(&file, &pretty);
                 }
-                reg.archived_specs.insert(key, pretty);
+                entry.insert(pretty);
             }
         }
 
@@ -370,7 +370,7 @@ struct SpecQuery {
     tag: Option<String>,
 }
 
-/// `GET /api/docs/specs/{service}/{version}` — serves a live or archived OpenAPI 3.1 spec.
+/// `GET /api/docs/specs/{service}/{version}` — serves a live or archived `OpenAPI` 3.1 spec.
 async fn serve_spec(
     State(state): State<AppState>,
     AxumPath((service, version)): AxumPath<(String, String)>,
@@ -381,20 +381,22 @@ async fn serve_spec(
     let reg = state.registry.read().await;
     let grouped = reg.live_grouped();
 
-    let doc: Option<Value> = grouped
-        .get(&key)
-        .map(|(_, v)| v.clone())
-        .or_else(|| {
-            reg.archived_specs
-                .get(&key)
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        });
+    let doc: Option<Value> = grouped.get(&key).map(|(_, v)| v.clone()).or_else(|| {
+        reg.archived_specs
+            .get(&key)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    });
 
     let Some(mut doc) = doc else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    if let Some(wanted_tag) = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(wanted_tag) = query
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) {
             paths.retain(|_, methods| {
                 let Some(obj) = methods.as_object_mut() else {

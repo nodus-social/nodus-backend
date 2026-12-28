@@ -348,11 +348,10 @@ async fn preview_media(state: &AppState, row: &StatusRow) -> Vec<cards::PreviewM
 
 /// The custom emoji the previewed status declares, in the DTO's emoji shape.
 async fn preview_emojis(state: &AppState, row: &StatusRow) -> Vec<serde_json::Value> {
-    let mut emojis =
-        match nodus_server_store::statuses::emojis_of(state.store().pool(), &row.id).await {
-            Ok(list) => list,
-            Err(_) => Vec::new(),
-        };
+    let mut emojis: Vec<nodus_server_store::statuses::StatusEmoji> =
+        nodus_server_store::statuses::emojis_of(state.store().pool(), &row.id)
+            .await
+            .unwrap_or_default();
     if let Ok(extra) =
         nodus_server_store::statuses::reaction_emojis_of(state.store().pool(), &row.id).await
     {

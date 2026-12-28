@@ -262,12 +262,7 @@ pub fn status_created(
 /// author and home-timeline set) plus the viewer whose read scheduled the backfill, so a
 /// `/api/v1/streaming?stream=user` connection on the open profile or thread appends the
 /// row even when the viewer does not follow the author. A duplicate recipient is told once.
-pub fn status_backfilled(
-    account_id: &str,
-    status_id: &str,
-    home: &[String],
-    viewers: &[String],
-) {
+pub fn status_backfilled(account_id: &str, status_id: &str, home: &[String], viewers: &[String]) {
     let update = Arc::new(LiveEvent::Update {
         status_id: status_id.to_owned(),
     });

@@ -261,7 +261,11 @@ async fn send_with_headers(
         .await
         .expect("body")
         .to_bytes();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -498,8 +502,13 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
         // The first statuses read answers from storage and schedules the outbox walk in
         // the background, whose failure is then reported by the next empty read: an empty
         // page would read as "this account posted nothing" while it says it has 42.
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "first statuses read: {body}");
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
@@ -538,8 +547,13 @@ async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_back
         seed_original(pool, first).await;
         seed_original(pool, older).await;
 
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(
             json_of(&body),
@@ -625,9 +639,13 @@ async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
         seed_original(pool, first).await;
         seed_original(pool, older).await;
 
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses?limit=1"), None)
-                .await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?limit=1"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(json_of(&body), json!([]));
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
@@ -732,8 +750,13 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;
         seed_remote(pool, bob, "origin.test", "bob").await;
 
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(json_of(&body), json!([]));
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
@@ -749,8 +772,13 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
             "a first page that stored nothing walks one fallback page"
         );
 
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "fallback statuses page: {body}");
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("complete"));
         let page = json_of(&body);
@@ -827,8 +855,13 @@ async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_pe
             "a budget refusal must not mark the peer failed"
         );
 
-        let (status, headers, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/accounts/{id}/statuses"), None).await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(json_of(&body), json!([]));
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
@@ -876,9 +909,13 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
         seed_original(pool, first).await;
         seed_original(pool, older).await;
 
-        let (status, _, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{id}?limit=1"), None)
-                .await;
+        let (status, _, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/pages/profile/{id}?limit=1"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "profile page: {body}");
         let page = json_of(&body);
         assert_eq!(page["statuses"], json!([]));
@@ -899,9 +936,13 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
         })
         .await;
 
-        let (status, _, body) =
-            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{id}?limit=1"), None)
-                .await;
+        let (status, _, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/pages/profile/{id}?limit=1"),
+            None,
+        )
+        .await;
         assert_eq!(status.as_u16(), 200, "profile page complete: {body}");
         let page = json_of(&body);
         assert_eq!(page["backfill_pending"], false, "{page}");
@@ -939,11 +980,8 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
 async fn a_background_outbox_fill_sends_an_update_to_the_viewers_stream() {
     allow_peer();
     let first = "https://origin.test/notes/1";
-    let (base, _page_two_reads) = start_outbox_peer(
-        vec![announce(first, "2026-01-02T00:00:00Z")],
-        Vec::new(),
-    )
-    .await;
+    let (base, _page_two_reads) =
+        start_outbox_peer(vec![announce(first, "2026-01-02T00:00:00Z")], Vec::new()).await;
     run_db_test(move |store, app| async move {
         let pool = store.pool();
         let id = seed_remote(pool, &format!("{base}/users/alice"), PEER, "alice").await;

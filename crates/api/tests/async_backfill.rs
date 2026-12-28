@@ -22,9 +22,7 @@ use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount};
 use nodus_server_store::remote_thread_backfill;
 use nodus_server_store::statuses::{self, NewRemoteStatus, NewStatus};
-use support::{
-    create_account, create_status, json_of, run_db_test, run_db_test_with_budget,
-};
+use support::{create_account, create_status, json_of, run_db_test, run_db_test_with_budget};
 
 async fn send_with_headers(
     app: &axum::Router,
@@ -45,7 +43,11 @@ async fn send_with_headers(
         .await
         .expect("body")
         .to_bytes();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -111,18 +113,13 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
         let root = create_reply(pool, &author, &parent, &author, "focal root").await;
         let mut replies = Vec::new();
         for index in 0..5 {
-            replies.push(
-                create_reply(pool, &author, &root, &author, &format!("reply {index}")).await,
-            );
+            replies
+                .push(create_reply(pool, &author, &root, &author, &format!("reply {index}")).await);
         }
 
         // A full thread stays oldest-first and carries no Link when it fits one page.
-        let (status, headers, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/statuses/{root}/context"),
-        )
-        .await;
+        let (status, headers, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/statuses/{root}/context")).await;
         assert_eq!(status, StatusCode::OK, "full context: {body}");
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("complete"));
         assert!(link_target(&headers).is_none(), "all replies fit one page");
@@ -151,7 +148,8 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
         );
         let next_one = link_target(&headers).expect("Link for the older replies");
         assert!(
-            next_one.contains(&format!("/api/v1/statuses/{root}/context?max_id={}",
+            next_one.contains(&format!(
+                "/api/v1/statuses/{root}/context?max_id={}",
                 replies[3]
             )),
             "the Link carries the oldest id in the page: {next_one}"
@@ -172,7 +170,10 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
         let next_two = link_target(&headers).expect("Link for the final reply");
         let (status, headers, body) = send_with_headers(&app, "GET", &next_two).await;
         assert_eq!(status, StatusCode::OK, "context page three: {body}");
-        assert_eq!(ids(&json_of(&body)["descendants"]), vec![replies[0].clone()]);
+        assert_eq!(
+            ids(&json_of(&body)["descendants"]),
+            vec![replies[0].clone()]
+        );
         assert!(
             link_target(&headers).is_none(),
             "the last page must not advertise another Link"
@@ -180,12 +181,8 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
 
         // The page endpoint exposes the same cursor as `context.next` and carries the
         // explicit pending flag.
-        let (status, _, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/pages/status/{root}?limit=2"),
-        )
-        .await;
+        let (status, _, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/pages/status/{root}?limit=2")).await;
         assert_eq!(status, StatusCode::OK, "status page one: {body}");
         let page = json_of(&body);
         assert_eq!(
@@ -200,10 +197,7 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
         let (status, _, body) = send_with_headers(
             &app,
             "GET",
-            &format!(
-                "/api/v1/pages/status/{root}?limit=2&max_id={}",
-                replies[3]
-            ),
+            &format!("/api/v1/pages/status/{root}?limit=2&max_id={}", replies[3]),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "status page two: {body}");
@@ -218,15 +212,16 @@ async fn thread_descendants_paginate_with_max_id_and_next_cursor() {
         let (status, _, body) = send_with_headers(
             &app,
             "GET",
-            &format!(
-                "/api/v1/pages/status/{root}?limit=2&max_id={}",
-                replies[1]
-            ),
+            &format!("/api/v1/pages/status/{root}?limit=2&max_id={}", replies[1]),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "status page three: {body}");
         let page = json_of(&body);
-        assert_eq!(ids(&page["descendants"]), vec![replies[0].clone()], "{page}");
+        assert_eq!(
+            ids(&page["descendants"]),
+            vec![replies[0].clone()],
+            "{page}"
+        );
         assert!(page["context"]["next"].is_null(), "{page}");
     })
     .await;
@@ -237,12 +232,8 @@ async fn a_local_profile_page_reports_no_pending_backfill() {
     run_db_test(|store, app| async move {
         let author = create_account(store.pool(), "local-page").await;
         create_status(store.pool(), &author, "hello", "public", &[], &[]).await;
-        let (status, _, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/pages/profile/{author}"),
-        )
-        .await;
+        let (status, _, body) =
+            send_with_headers(&app, "GET", &format!("/api/v1/pages/profile/{author}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let page = json_of(&body);
         assert_eq!(page["backfill_pending"], false, "{page}");

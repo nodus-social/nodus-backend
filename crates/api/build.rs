@@ -1,14 +1,19 @@
-//! Compile-time OpenAPI route extractor and historical snapshot bundler for `nodus-server-api`.
+//! Compile-time `OpenAPI` route extractor and historical snapshot bundler for `nodus-server-api`.
 //!
-//! Scans `src/**/*.rs` for axum `.route(...)` registrations so the OpenAPI spec
+//! Scans `src/**/*.rs` for axum `.route(...)` registrations so the `OpenAPI` spec
 //! can never drift from the compiled router.
 
 use std::collections::BTreeSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single build script extracts routes and bundles historical OpenAPI snapshots"
+)]
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../../docs/openapi");
@@ -58,9 +63,10 @@ fn main() {
                 if !seen.insert((path.clone(), method.clone())) {
                     continue;
                 }
-                let summary = custom_summary
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} {path}", method.to_uppercase()));
+                let summary = custom_summary.map_or_else(
+                    || format!("{} {path}", method.to_uppercase()),
+                    str::to_owned,
+                );
                 entries.push((
                     order,
                     layer.to_owned(),
@@ -87,9 +93,10 @@ fn main() {
             "/api/v1/nodus/events" => "Nodus realtime event stream".to_owned(),
             _ => format!("{} {path}", method.to_uppercase()),
         };
-        routes_out.push_str(&format!(
-            "    EndpointSpec {{ path: {path:?}, method: {method:?}, layer: {layer:?}, tag: {tag:?}, summary: {summary:?}, streaming: {streaming} }},\n"
-        ));
+        let _ = writeln!(
+            routes_out,
+            "    EndpointSpec {{ path: {path:?}, method: {method:?}, layer: {layer:?}, tag: {tag:?}, summary: {summary:?}, streaming: {streaming} }},"
+        );
     }
     routes_out.push_str("];\n");
     fs::write(out_dir.join("openapi_routes.rs"), routes_out).unwrap();
@@ -114,7 +121,7 @@ fn main() {
     let mut hist_out = String::from("const HISTORICAL_SPECS: &[(&str, &str)] = &[\n");
     for (ver, canon) in snapshots {
         let p = canon.to_string_lossy();
-        hist_out.push_str(&format!("    ({ver:?}, include_str!({p:?})),\n"));
+        let _ = writeln!(hist_out, "    ({ver:?}, include_str!({p:?})),");
     }
     hist_out.push_str("];\n");
     fs::write(out_dir.join("openapi_history.rs"), hist_out).unwrap();

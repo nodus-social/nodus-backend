@@ -7,7 +7,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng as _;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::auth::Auth;
 use crate::error::ApiResult;

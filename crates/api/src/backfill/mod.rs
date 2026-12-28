@@ -76,10 +76,10 @@ pub(crate) async fn refresh_metadata(
     // first view is not an empty shell.
     if account.domain.is_some() && account.remote_backfill_at.is_some() && profile_due(&account) {
         let state = state.clone();
-        let stale = account.clone();
+        let stale_account = account.clone();
         tokio::spawn(async move {
             let budget = Budget::start(REQUEST_BUDGET);
-            let _ = refresh_metadata_within(&state, stale, &budget).await;
+            let _ = refresh_metadata_within(&state, stale_account, &budget).await;
         });
         return Ok(account);
     }
@@ -109,15 +109,14 @@ pub(crate) async fn refresh_metadata_within(
     let Some(left) = budget.left() else {
         return Ok(account);
     };
-    let _flight = if let Ok(guard) = tokio::time::timeout(left, gate.lock_owned()).await {
-        guard
-    } else {
+    let Ok(guard) = tokio::time::timeout(left, gate.lock_owned()).await else {
         tracing::debug!(
             account = %account.id,
             "profile refresh already in flight; serving stored row"
         );
         return Ok(account);
     };
+    let _flight = guard;
     let account = match state.store().account(&account.id).await {
         Ok(Some(current)) => current,
         Ok(None) => return Ok(account),
@@ -191,8 +190,9 @@ pub(crate) async fn refresh_metadata_within(
 /// rows of a remote account whose earlier backfill stopped short of `remote_statuses_count`.
 const RECOVERY_TTL: StdDuration = StdDuration::from_secs(5 * 60);
 
-static RECOVERY_RECENT: LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
-    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static RECOVERY_RECENT: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn recovery_allowed(account_id: &str) -> bool {
     let Ok(mut guard) = RECOVERY_RECENT.lock() else {

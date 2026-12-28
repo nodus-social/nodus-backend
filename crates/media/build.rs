@@ -1,7 +1,8 @@
-//! Compile-time OpenAPI route extractor for `nodus-media`.
+//! Compile-time `OpenAPI` route extractor for `nodus-media`.
 
 use std::collections::BTreeSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -46,15 +47,16 @@ fn main() {
         } else {
             "Media — Public"
         };
-        paths_json.push_str(&format!("\"{path}\":{{"));
+        let _ = write!(paths_json, "\"{path}\":{{");
         for (m_idx, method) in methods.iter().enumerate() {
             if m_idx > 0 {
                 paths_json.push(',');
             }
             let upper = method.to_uppercase();
-            paths_json.push_str(&format!(
+            let _ = write!(
+                paths_json,
                 "\"{method}\":{{\"tags\":[\"{tag}\"],\"summary\":\"{upper} {path}\",\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}"
-            ));
+            );
         }
         paths_json.push('}');
     }

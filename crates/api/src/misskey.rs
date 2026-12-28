@@ -80,21 +80,20 @@ async fn note_decorations(
     row: &StatusRow,
     reads: Option<&PageReads>,
 ) -> ApiResult<nodus_server_store::StatusDecorations> {
-    match reads {
-        Some(reads) => Ok(reads.decorations.get(&row.id).cloned().unwrap_or_default()),
-        None => {
-            let mut emojis = statuses::emojis_of(state.store().pool(), &row.id).await?;
-            for emoji in statuses::reaction_emojis_of(state.store().pool(), &row.id).await? {
-                if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
-                    emojis.push(emoji);
-                }
+    if let Some(reads) = reads {
+        Ok(reads.decorations.get(&row.id).cloned().unwrap_or_default())
+    } else {
+        let mut emojis = statuses::emojis_of(state.store().pool(), &row.id).await?;
+        for emoji in statuses::reaction_emojis_of(state.store().pool(), &row.id).await? {
+            if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
+                emojis.push(emoji);
             }
-            Ok(nodus_server_store::StatusDecorations {
-                tags: statuses::tags_of(state.store().pool(), &row.id).await?,
-                emojis,
-                mentions: Vec::new(),
-            })
         }
+        Ok(nodus_server_store::StatusDecorations {
+            tags: statuses::tags_of(state.store().pool(), &row.id).await?,
+            emojis,
+            mentions: Vec::new(),
+        })
     }
 }
 
@@ -787,6 +786,10 @@ struct CreateNoteBody {
     file_ids: Vec<String>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one handler validates note fields, attachments, and replies"
+)]
 async fn create_note(
     State(state): State<AppState>,
     peer: Peer,

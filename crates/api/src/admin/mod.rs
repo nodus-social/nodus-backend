@@ -12,10 +12,10 @@ mod accounts;
 mod appeals;
 /// The block-list transfer surface, which also owns the subscription sweep.
 pub mod blocklist;
-pub mod invites;
 mod escalation;
 mod federation;
 mod forwarded;
+pub mod invites;
 mod ip_blocks;
 mod media;
 mod moderation_rules;

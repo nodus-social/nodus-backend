@@ -95,10 +95,7 @@ pub fn analyze_login(
         ip_prefix.is_some_and(|prefix| known_networks.iter().any(|(kp, _)| kp == prefix));
     let known_device = known_networks.iter().any(|(_, kd)| kd == device);
     let rapid_jump = ip_prefix.is_some_and(|prefix| {
-        !known_prefix
-            && recent_active_prefixes
-                .iter()
-                .any(|active| active != prefix)
+        !known_prefix && recent_active_prefixes.iter().any(|active| active != prefix)
     });
 
     if rapid_jump {
@@ -145,7 +142,9 @@ pub fn is_quarantined(
     created_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> bool {
-    suspicious && verified_at.is_none() && (now - created_at) < Duration::hours(SUSPICIOUS_QUARANTINE_HOURS)
+    suspicious
+        && verified_at.is_none()
+        && (now - created_at) < Duration::hours(SUSPICIOUS_QUARANTINE_HOURS)
 }
 
 /// Human-readable description of a login anomaly reason for notices and emails.

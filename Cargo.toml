@@ -70,6 +70,7 @@ tokio-rustls = "0.26"
 webpki-roots = "1"
 
 [workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
@@ -80,6 +81,8 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 doc_markdown = "warn"
 items_after_statements = "allow"
+# Axum/sqlx/tonic async handlers routinely exceed clippy's 16 KiB future threshold.
+large_futures = "allow"
 
 [profile.release]
 lto = "thin"

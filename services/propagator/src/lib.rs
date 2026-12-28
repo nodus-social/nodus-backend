@@ -12,17 +12,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
+use axum::Router;
 use futures_util::Stream;
 use nodus_server_proto::events::event_propagator_server::{EventPropagator, EventPropagatorServer};
 use nodus_server_proto::events::{PublishAck, UpdateBatch, UpdateEvent};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, broadcast, watch};
-use tokio_stream::StreamExt as _;
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
@@ -109,10 +109,7 @@ impl PropagatorState {
 
 #[tonic::async_trait]
 impl EventPropagator for PropagatorState {
-    async fn publish(
-        &self,
-        request: Request<UpdateEvent>,
-    ) -> Result<Response<PublishAck>, Status> {
+    async fn publish(&self, request: Request<UpdateEvent>) -> Result<Response<PublishAck>, Status> {
         self.enqueue(request.into_inner()).await;
         Ok(Response::new(PublishAck { accepted: 1 }))
     }
@@ -169,8 +166,8 @@ pub fn plan() -> (&'static str, &'static str, String) {
 /// Same as [`plan`], reading the HTTP bind address from `var` (used by `nodus aio`).
 pub fn plan_on(var: &str, default_http: &str) -> (&'static str, &'static str, String) {
     let http = std::env::var(var).unwrap_or_else(|_| default_http.to_owned());
-    let grpc =
-        std::env::var("NODUS_PROPAGATOR_GRPC_BIND").unwrap_or_else(|_| DEFAULT_GRPC_BIND.to_owned());
+    let grpc = std::env::var("NODUS_PROPAGATOR_GRPC_BIND")
+        .unwrap_or_else(|_| DEFAULT_GRPC_BIND.to_owned());
     (
         "propagator",
         "nodus_propagator::run",

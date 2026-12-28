@@ -133,6 +133,10 @@ fn profile_target<'a>(segment: &'a str, local_domain: &str) -> ProfileTarget<'a>
     ProfileTarget::Handle { username, domain }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one handler resolves and hydrates the profile page payload"
+)]
 pub async fn profile(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
@@ -166,8 +170,7 @@ pub async fn profile(
             }
             // The remote account is filled in before its rows are read, so the page and the
             // counters beside it are the same account at the same moment.
-            let account =
-                crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+            let account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
             let page = nodus_server_store::statuses::profile_page(
                 state.store().pool(),
                 id,
@@ -197,7 +200,8 @@ pub async fn profile(
                         )));
                     }
                     checked = true;
-                    let _ = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+                    let _ =
+                        crate::backfill::prepare_profile(&state, account, params, viewer).await?;
                 }
             }
             let (account, page) = nodus_server_store::statuses::profile_page_by_handle(
@@ -415,6 +419,10 @@ async fn hidden_status_ids_for_gate(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "batch-hydrates statuses, quotes, relationships, and previews in one pass"
+)]
 async fn hydrate_statuses_with(
     state: &AppState,
     rows: Vec<StatusRow>,

@@ -448,7 +448,7 @@ async fn export_scanner_sets(pool: &sqlx::PgPool) -> ApiResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 fn rows(value: &Value) -> &[Value] {
-    value.as_array().map(Vec::as_slice).unwrap_or(&[])
+    value.as_array().map_or(&[], Vec::as_slice)
 }
 
 async fn import_rules(

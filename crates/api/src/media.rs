@@ -355,6 +355,10 @@ pub(crate) struct UploadFile<'a> {
 ///
 /// The returned row may be one this account already had: bytes it stored before are not
 /// stored or catalogued again.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ingest path enforces every upload limit, deduplication check, and enqueue"
+)]
 pub(crate) async fn ingest_upload(
     state: &AppState,
     auth: &Auth,

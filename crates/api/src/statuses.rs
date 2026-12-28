@@ -929,6 +929,10 @@ where
 ///
 /// `None` is the single-status path and reads this author's picture here; `Some` trusts
 /// the caller's batch for both the author and any boosted author.
+#[expect(
+    clippy::too_many_lines,
+    reason = "assembles the complete StatusDto from a status row and preloaded pictures"
+)]
 pub(crate) async fn dto_with_pictures(
     state: &AppState,
     row: &StatusRow,

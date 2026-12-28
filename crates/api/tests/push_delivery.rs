@@ -169,7 +169,7 @@ fn decrypt(secret: &SecretKey, auth: &str, body: &[u8]) -> Vec<u8> {
     let cipher = Aes128Gcm::new_from_slice(&cek).expect("cipher");
     let mut plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             // RFC 8188 section 2: the AEAD's additional authenticated data is empty.
             Payload {
                 msg: ciphertext,

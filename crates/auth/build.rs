@@ -1,7 +1,8 @@
-//! Compile-time OpenAPI route extractor for `nodus-auth`.
+//! Compile-time `OpenAPI` route extractor for `nodus-auth`.
 
 use std::collections::BTreeSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -30,7 +31,7 @@ fn main() {
         let path = raw_path.replace("{*", "{");
         for method in methods {
             if seen.insert((path.clone(), method.clone())) {
-                out.push_str(&format!("    ({path:?}, {method:?}),\n"));
+                let _ = writeln!(out, "    ({path:?}, {method:?}),");
             }
         }
     }

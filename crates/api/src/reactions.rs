@@ -69,7 +69,7 @@ pub async fn remove(
     let previous = statuses::viewer_reactions(
         state.store().pool(),
         &auth.0.account.id,
-        &[status.id.clone()],
+        std::slice::from_ref(&status.id),
     )
     .await
     .ok()

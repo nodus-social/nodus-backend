@@ -1,6 +1,6 @@
-//! Custom OpenID Connect (OIDC) provider support for `nodus-auth`.
+//! Custom `OpenID` Connect (OIDC) provider support for `nodus-auth`.
 //!
-//! Configured purely via environment variables so any standards-compliant OIDC IdP
+//! Configured purely via environment variables so any standards-compliant OIDC `IdP`
 //! (Keycloak, Authentik, Authelia, Pocket ID, Okta, etc.) works out of the box:
 //! - `NODUS_OIDC_ISSUER` (e.g. `https://auth.example.com/realms/main`)
 //! - `NODUS_OIDC_CLIENT_ID`
@@ -16,8 +16,8 @@ use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use rand::RngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -56,7 +56,8 @@ impl OidcConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                let domain = std::env::var("NODUS_DOMAIN").unwrap_or_else(|_| "localhost".to_owned());
+                let domain =
+                    std::env::var("NODUS_DOMAIN").unwrap_or_else(|_| "localhost".to_owned());
                 format!("https://{domain}/auth/oidc/callback")
             });
         Some(Self {
@@ -71,6 +72,10 @@ impl OidcConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names match the OIDC Discovery 1.0 JSON schema verbatim"
+)]
 struct DiscoveryDoc {
     authorization_endpoint: String,
     token_endpoint: String,
@@ -125,11 +130,8 @@ async fn discover(client: &reqwest::Client, issuer: &str) -> Result<DiscoveryDoc
 }
 
 /// `GET /auth/oidc/login` — starts the PKCE S256 OIDC authorization flow, preserving any
-/// `?invite=<code>` token across the IdP redirect.
-pub async fn login(
-    jar: CookieJar,
-    Query(query): Query<OidcLoginQuery>,
-) -> Response {
+/// `?invite=<code>` token across the `IdP` redirect.
+pub async fn login(jar: CookieJar, Query(query): Query<OidcLoginQuery>) -> Response {
     let Some(cfg) = OidcConfig::from_env() else {
         return (StatusCode::NOT_FOUND, "Custom OIDC is not configured.").into_response();
     };
@@ -169,7 +171,11 @@ pub async fn login(
         .build();
 
     let Ok(mut auth_url) = url::Url::parse(&doc.authorization_endpoint) else {
-        return (StatusCode::BAD_GATEWAY, "Invalid OIDC authorization endpoint.").into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            "Invalid OIDC authorization endpoint.",
+        )
+            .into_response();
     };
     auth_url
         .query_pairs_mut()
@@ -186,15 +192,20 @@ pub async fn login(
 
 /// `GET /auth/oidc/callback` — completes the OIDC code exchange and returns the verified
 /// identity (`sub`, `preferred_username`, `email`) plus any preserved invite code.
-pub async fn callback(
-    jar: CookieJar,
-    Query(query): Query<OidcCallbackQuery>,
-) -> Response {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one handler validates state/PKCE, exchanges the code, and resolves the user"
+)]
+pub async fn callback(jar: CookieJar, Query(query): Query<OidcCallbackQuery>) -> Response {
     let Some(cfg) = OidcConfig::from_env() else {
         return (StatusCode::NOT_FOUND, "Custom OIDC is not configured.").into_response();
     };
     if let Some(err) = query.error {
-        return (StatusCode::BAD_REQUEST, format!("OIDC sign-in cancelled: {err}")).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("OIDC sign-in cancelled: {err}"),
+        )
+            .into_response();
     }
     let (Some(code), Some(returned_state)) = (query.code, query.state) else {
         return (StatusCode::BAD_REQUEST, "Missing OIDC code or state.").into_response();

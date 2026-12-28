@@ -42,6 +42,8 @@ jobs:
     runs-on: ubuntu-24.04
     container: rust:1.100.1-bookworm
     timeout-minutes: 90
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - name: Checkout nodus-backend
         uses: actions/checkout@v7.0.1
@@ -75,6 +77,7 @@ jobs:
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain"
+          rustup component add rustfmt clippy
 
       - name: Stamp the pins label
         id: pins
@@ -95,6 +98,12 @@ jobs:
             ${{ hashFiles('nodus-backend/Cargo.lock',
             'nodus-backend/**/Cargo.toml', 'sdk/**/Cargo.toml',
             'server-sdk/**/Cargo.toml', 'recommender/**/Cargo.toml') }}
+
+      - name: Format and clippy checks
+        working-directory: nodus-backend
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --lib --bins -- -D warnings
 
       - name: Build the eight role binaries
         working-directory: nodus-backend

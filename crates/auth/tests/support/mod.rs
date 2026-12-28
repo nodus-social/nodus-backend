@@ -8,6 +8,7 @@ use nodus_auth::Config;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
+#[allow(dead_code)]
 pub fn config() -> Config {
     Config {
         domain: "social.test".to_owned(),

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use nodus_server_store::accounts::AccountRow;
 use serde_json::Value;
 
-use super::{Budget, DOCUMENT_ACCEPT, fetchable_url, same_origin_url, signer};
+use super::{fetchable_url, same_origin_url, signer, Budget, DOCUMENT_ACCEPT};
 use crate::remote::{self, Signer};
 use crate::state::AppState;
 
@@ -92,11 +92,7 @@ fn mark_fresh(account_id: &str, followers: bool) {
 /// Errors or privacy refusals (401/403, missing `first`/`orderedItems`) are swallowed
 /// quietly after marking the TTL so the endpoint still returns whatever local/known
 /// rows exist without hanging or repeatedly hammering a private peer.
-pub(crate) async fn refresh_follow_list(
-    state: &AppState,
-    account: &AccountRow,
-    followers: bool,
-) {
+pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, followers: bool) {
     if account.domain.is_none() || is_fresh(&account.id, followers) {
         return;
     }
@@ -222,7 +218,11 @@ async fn walk_remaining_background(
             break;
         };
         let mut page_uris = Vec::new();
-        extract_uris(&page, &mut page_uris, BG_MAX_ITEMS.saturating_sub(total_linked));
+        extract_uris(
+            &page,
+            &mut page_uris,
+            BG_MAX_ITEMS.saturating_sub(total_linked),
+        );
         page_uris.retain(|uri| seen.insert(uri.clone()));
         if page_uris.is_empty() {
             break;
@@ -270,19 +270,19 @@ async fn link_actor_uris(
         let remaining = budget.left().unwrap_or(Duration::from_millis(500));
         let new_edges = std::sync::Arc::clone(&new_edges);
         join_set.spawn(async move {
-            let peer = match nodus_server_store::accounts::by_uri(state.store().pool(), &uri).await
+            let peer = if let Ok(Some(existing)) =
+                nodus_server_store::accounts::by_uri(state.store().pool(), &uri).await
             {
-                Ok(Some(existing)) => existing,
-                _ => {
-                    let resolved = tokio::time::timeout(
-                        remaining,
-                        crate::activitypub::ensure_remote_actor_guarded(&state, &uri),
-                    )
-                    .await;
-                    match resolved {
-                        Ok(Ok(row)) => row,
-                        _ => return,
-                    }
+                existing
+            } else {
+                let resolved = tokio::time::timeout(
+                    remaining,
+                    crate::activitypub::ensure_remote_actor_guarded(&state, &uri),
+                )
+                .await;
+                match resolved {
+                    Ok(Ok(row)) => row,
+                    _ => return,
                 }
             };
             if peer.id == target_account_id {
@@ -368,9 +368,14 @@ async fn collect_sync_pages(
         Some(Value::String(url)) => Some(url.clone()),
         Some(Value::Object(page)) => {
             extract_uris(&Value::Object(page.clone()), &mut out, SYNC_MAX_ITEMS);
-            page.get("next").and_then(Value::as_str).map(ToOwned::to_owned)
+            page.get("next")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
         }
-        _ => root.get("next").and_then(Value::as_str).map(ToOwned::to_owned),
+        _ => root
+            .get("next")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     };
 
     if out.len() >= SYNC_MAX_ITEMS {
