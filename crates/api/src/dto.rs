@@ -462,6 +462,8 @@ pub struct StatusDto {
     pub reblogged: bool,
     pub muted: bool,
     pub bookmarked: bool,
+    /// Whether the author pinned this status to their profile.
+    pub pinned: bool,
     /// Reaction chips, filled by the page endpoints from their one batched read. Empty
     /// on every other surface, and omitted rather than serialised as `[]` so those
     /// payloads stay exactly what they were before pages existed.
@@ -704,6 +706,7 @@ impl StatusDto {
             reblogged: false,
             muted: false,
             bookmarked: false,
+            pinned: row.pinned_at.is_some(),
             reactions: Vec::new(),
             viewer_reaction: None,
         }

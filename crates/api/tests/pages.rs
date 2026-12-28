@@ -374,7 +374,7 @@ async fn a_handle_answers_the_same_profile_page_as_an_id() {
         assert_eq!(signed_in_by_handle, signed_in_by_id);
         assert_eq!(signed_in_by_handle["relationship"]["id"], author);
 
-        // `pinned=true` is refused on both forms, before either target is resolved.
+        // `pinned=true` narrows both forms to pinned statuses; none are pinned here.
         for target in [author.as_str(), handle.as_str()] {
             let (status, body) = send_anon(
                 &app,
@@ -382,10 +382,11 @@ async fn a_handle_answers_the_same_profile_page_as_an_id() {
                 &format!("/api/v1/pages/profile/{target}?pinned=true"),
             )
             .await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{target}: {body}");
+            let body = json_of(&expect_ok(status, &body, "pinned profile page"));
             assert_eq!(
-                json_of(&body)["error"],
-                "pinned statuses are not stored on this instance"
+                body["statuses"].as_array().map(Vec::len),
+                Some(0),
+                "{target}: {body}"
             );
         }
     })

@@ -16,7 +16,7 @@ use nodus_server_core::limits::{PAGE_MAX_ACCOUNTS, STATUS_MAX_CHARS};
 use nodus_server_core::{Id, PageSize};
 use nodus_server_store::hydrate::{ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
-use nodus_server_store::statuses::{self, InteractionAudience, NewStatus, StatusRow};
+use nodus_server_store::statuses::{self, InteractionAudience, NewStatus, PinOutcome, StatusRow};
 
 use crate::auth::{Auth, MaybeAuth};
 use crate::dto::{
@@ -247,7 +247,7 @@ pub(crate) async fn publish(
     account_id: &str,
     request: CreateStatus,
 ) -> ApiResult<StatusRow> {
-    let visibility = validated(&request)?;
+    let mut visibility = validated(&request)?;
     let poll = validated_poll(&request)?;
     let text = request.status.trim();
     let media_ids = validate_media(state, account_id, &request.media_ids).await?;
@@ -271,6 +271,13 @@ pub(crate) async fn publish(
         Some(id) => Some(visible_status_for_viewer(state, Some(account_id), id).await?),
         None => None,
     };
+    // Mastodon replies inherit their parent's audience unless the caller names one:
+    // answering a direct message without repeating `visibility=direct` stays private.
+    if request.visibility.is_none() {
+        if let Some(parent) = &in_reply_to {
+            visibility.clone_from(&parent.visibility);
+        }
+    }
     let id = Id::new().to_string();
     let rendered = render(text);
     let poll_id = poll.as_ref().map(|_| format!("{id}:poll"));
@@ -732,6 +739,58 @@ pub async fn unreblog(
     Ok(Json(dto(&state, &original, Some(&auth)).await?))
 }
 
+/// Pinning edits the author's own profile, so the token must own the status.
+async fn owned_status_for_pin(
+    state: &AppState,
+    auth: &Auth,
+    id: &str,
+    action: &str,
+) -> ApiResult<()> {
+    let row = nodus_server_store::statuses::by_id(state.store().pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    if row.account_id != auth.0.account.id {
+        return Err(ApiError::forbidden(format!(
+            "You are not allowed to {action} this status"
+        )));
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/statuses/{id}/pin`
+pub async fn pin(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StatusDto>> {
+    auth.require_scope("write:statuses")?;
+    owned_status_for_pin(&state, &auth, &id, "pin").await?;
+    match nodus_server_store::statuses::pin_owned(state.store().pool(), &id, &auth.0.account.id)
+        .await?
+    {
+        PinOutcome::Updated(row) => Ok(Json(dto(&state, &row, Some(&auth)).await?)),
+        PinOutcome::NotFound => Err(ApiError::not_found("Record not found")),
+        PinOutcome::LimitReached => Err(ApiError::unprocessable(
+            "Validation failed: You have already pinned the maximum number of posts",
+        )),
+    }
+}
+
+/// `POST /api/v1/statuses/{id}/unpin`
+pub async fn unpin(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StatusDto>> {
+    auth.require_scope("write:statuses")?;
+    owned_status_for_pin(&state, &auth, &id, "unpin").await?;
+    let row =
+        nodus_server_store::statuses::unpin_owned(state.store().pool(), &id, &auth.0.account.id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    Ok(Json(dto(&state, &row, Some(&auth)).await?))
+}
+
 pub async fn context(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
@@ -834,6 +893,8 @@ pub struct AccountStatusesQuery {
     pub exclude_reblogs: bool,
     #[serde(default)]
     pub only_replies: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub sort: Option<String>,
 }
 
@@ -854,6 +915,7 @@ impl AccountStatusesQuery {
             exclude_reblogs: self.exclude_reblogs,
             only_media: self.only_media,
             only_replies: self.only_replies,
+            pinned: self.pinned,
         }
     }
 
@@ -889,6 +951,9 @@ fn account_statuses_next_link(
     }
     if filters.only_replies {
         parts.push("only_replies=true".to_owned());
+    }
+    if filters.pinned {
+        parts.push("pinned=true".to_owned());
     }
     if sort != nodus_server_store::statuses::ProfileSort::Newest {
         parts.push(format!("sort={}", sort.as_str()));
@@ -1583,6 +1648,7 @@ mod tests {
             exclude_replies: true,
             exclude_reblogs: false,
             only_replies: false,
+            pinned: false,
         };
         let link = account_statuses_next_link(
             "01TEST",
@@ -1610,6 +1676,23 @@ mod tests {
         assert_eq!(
             keyset,
             "</api/v1/accounts/01TEST/statuses?max_id=01NEXT&limit=20>; rel=\"next\""
+        );
+
+        let pinned = account_statuses_next_link(
+            "01TEST",
+            Some("01PINNED"),
+            None,
+            PageSize::default_max(Some(20)),
+            ProfileFilters {
+                pinned: true,
+                ..ProfileFilters::default()
+            },
+            ProfileSort::Newest,
+        )
+        .expect("pinned link present");
+        assert_eq!(
+            pinned,
+            "</api/v1/accounts/01TEST/statuses?max_id=01PINNED&limit=20&pinned=true>; rel=\"next\""
         );
     }
 }

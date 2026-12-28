@@ -34,6 +34,8 @@ pub struct StatusRow {
     pub language: Option<String>,
     pub local: bool,
     pub edited_at: Option<DateTime<Utc>>,
+    /// When the author pinned the post to their profile; `None` means unpinned.
+    pub pinned_at: Option<DateTime<Utc>>,
     /// Set when moderation quarantines the post; the row stays readable to moderation
     /// but not to the public surfaces.
     pub quarantined_at: Option<DateTime<Utc>>,
@@ -60,7 +62,7 @@ pub struct StatusRow {
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
-     s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.created_at, \
+     s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count, \
      s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
      s.remote_counts_at, s.remote_counts_failed, s.remote_reactions";
@@ -700,8 +702,9 @@ pub async fn account_page(
 
 /// The optional narrowing on a profile page.
 ///
-/// The flags come from the Mastodon account-statuses surface. `pinned` is not here:
-/// there is no pinned-status table, so a handler cannot honour it without inventing one.
+/// The flags come from the Mastodon account-statuses surface. `pinned` restricts the page
+/// to statuses the author pinned to their profile; the other flags are the ordinary
+/// profile filters.
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ProfileFilters {
@@ -709,13 +712,18 @@ pub struct ProfileFilters {
     pub exclude_reblogs: bool,
     pub only_media: bool,
     pub only_replies: bool,
+    pub pinned: bool,
 }
 
 impl ProfileFilters {
     /// True when any filter narrows the profile status list.
     #[must_use]
     pub const fn any_active(self) -> bool {
-        self.exclude_replies || self.exclude_reblogs || self.only_media || self.only_replies
+        self.exclude_replies
+            || self.exclude_reblogs
+            || self.only_media
+            || self.only_replies
+            || self.pinned
     }
 }
 
@@ -800,6 +808,7 @@ pub async fn account_statuses_page(
                AND (NOT $7 OR s.reblog_of_id IS NULL) \
                AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m \
                                WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
+               AND (NOT $9 OR s.pinned_at IS NOT NULL) \
              ORDER BY s.id {order} LIMIT $4"
         );
         let rows = sqlx::query_as::<_, StatusRow>(&sql)
@@ -811,6 +820,7 @@ pub async fn account_statuses_page(
             .bind(filters.only_replies)
             .bind(filters.exclude_reblogs)
             .bind(filters.only_media)
+            .bind(filters.pinned)
             .fetch_all(pool)
             .await?;
         let page = finish(rows, size);
@@ -852,6 +862,7 @@ pub async fn account_statuses_page(
            AND (NOT $6 OR s.reblog_of_id IS NULL) \
            AND (NOT $7 OR EXISTS (SELECT 1 FROM media_attachment m \
                            WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
+           AND (NOT $8 OR s.pinned_at IS NOT NULL) \
          ORDER BY {order_by} LIMIT $2 OFFSET $3"
     );
     let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
@@ -862,6 +873,7 @@ pub async fn account_statuses_page(
         .bind(filters.only_replies)
         .bind(filters.exclude_reblogs)
         .bind(filters.only_media)
+        .bind(filters.pinned)
         .fetch_all(pool)
         .await?;
     let next_offset = if rows.len() > limit {
@@ -960,6 +972,7 @@ async fn profile_rows<'e>(
            AND (NOT $7 OR s.reblog_of_id IS NULL) \
            AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m WHERE m.status_id = s.id)) \
            AND (NOT $9 OR s.in_reply_to_id IS NOT NULL) \
+           AND (NOT $10 OR s.pinned_at IS NOT NULL) \
            AND ($2::text IS NULL OR s.id < $2) \
            AND ($3::text IS NULL OR s.id > $3) \
          ORDER BY s.id {order} LIMIT $4"
@@ -974,6 +987,7 @@ async fn profile_rows<'e>(
         .bind(filters.exclude_reblogs)
         .bind(filters.only_media)
         .bind(filters.only_replies)
+        .bind(filters.pinned)
         .fetch_all(executor)
         .await?;
     Ok(finish(rows, size))
@@ -1410,6 +1424,100 @@ pub async fn release_quarantine(pool: &PgPool, status_id: &str) -> Result<bool, 
     Ok(updated > 0)
 }
 
+/// The maximum number of statuses one account may pin to its profile.
+pub const MAX_PINNED_STATUSES: i64 = 5;
+
+/// What pinning a status did.
+#[derive(Debug, Clone)]
+pub enum PinOutcome {
+    /// The status belongs to the account and was pinned, or was already pinned.
+    Updated(Box<StatusRow>),
+    /// No live status with that id belongs to the account.
+    NotFound,
+    /// The account already has [`MAX_PINNED_STATUSES`] pinned statuses.
+    LimitReached,
+}
+
+/// Pins a status owned by `account_id`.
+///
+/// The account row is locked for the transaction so two concurrent pins cannot both pass
+/// the count check and leave the account with more than [`MAX_PINNED_STATUSES`] pinned
+/// statuses. Pinning an already-pinned status is idempotent and does not consume another
+/// slot.
+pub async fn pin_owned(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<PinOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM account WHERE id = $1 FOR UPDATE")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    let select = format!(
+        "SELECT {STATUS_COLUMNS} FROM status s \
+          WHERE s.id = $1 AND s.account_id = $2 AND s.deleted_at IS NULL \
+          FOR UPDATE"
+    );
+    let Some(row) = sqlx::query_as::<_, StatusRow>(&select)
+        .bind(status_id)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        tx.commit().await?;
+        return Ok(PinOutcome::NotFound);
+    };
+    if row.pinned_at.is_some() {
+        tx.commit().await?;
+        return Ok(PinOutcome::Updated(Box::new(row)));
+    }
+    let pinned_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM status \
+          WHERE account_id = $1 AND pinned_at IS NOT NULL AND deleted_at IS NULL",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pinned_count >= MAX_PINNED_STATUSES {
+        tx.commit().await?;
+        return Ok(PinOutcome::LimitReached);
+    }
+    let update = format!(
+        "UPDATE status SET pinned_at = now() \
+          WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL \
+          RETURNING {STATUS_COLUMNS_SIMPLE}"
+    );
+    let updated = sqlx::query_as::<_, StatusRow>(&update)
+        .bind(status_id)
+        .bind(account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(PinOutcome::Updated(Box::new(updated)))
+}
+
+/// Removes the pin from a status owned by `account_id`.
+///
+/// `None` means no live status with that id belongs to the account. An already-unpinned
+/// status is returned unchanged.
+pub async fn unpin_owned(
+    pool: &PgPool,
+    status_id: &str,
+    account_id: &str,
+) -> Result<Option<StatusRow>, sqlx::Error> {
+    let update = format!(
+        "UPDATE status SET pinned_at = NULL \
+          WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL \
+          RETURNING {STATUS_COLUMNS_SIMPLE}"
+    );
+    sqlx::query_as::<_, StatusRow>(&update)
+        .bind(status_id)
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Inserts a local status and returns it exactly as a timeline would.
 pub async fn insert(pool: &PgPool, new: &NewStatus<'_>) -> Result<StatusRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1519,7 +1627,7 @@ async fn cleanup_deleted_status(
 /// `RETURNING` cannot carry the `s.` alias the page queries use.
 pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
      content_source, content_format, spoiler_text, visibility, sensitive, in_reply_to_id, in_reply_to_account_id, \
-     reblog_of_id, language, local, edited_at, quarantined_at, created_at, \
+     reblog_of_id, language, local, edited_at, quarantined_at, pinned_at, created_at, \
      favourites_count, reblogs_count, replies_count, \
      remote_favourites_count, remote_reblogs_count, remote_replies_count, \
      remote_counts_at, remote_counts_failed, remote_reactions";

@@ -173,3 +173,34 @@ async fn interaction_lists_refuse_anonymous_callers() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_reply_inherits_its_direct_parents_visibility_when_none_is_sent() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let alice = create_account(pool, "inherit_alice").await;
+        let bob = create_account(pool, "inherit_bob").await;
+        let direct =
+            create_status(pool, &alice, "just for bob", "direct", &[bob.clone()], &[]).await;
+        let token = create_token(pool, &bob, &["read:statuses", "write:statuses"]).await;
+
+        let (status, body) = send(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/statuses",
+            Some(serde_json::json!({
+                "status": "private answer",
+                "in_reply_to_id": direct,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "reply: {body}");
+        assert_eq!(
+            json_of(&body)["visibility"],
+            "direct",
+            "a reply without an explicit visibility inherits the direct parent"
+        );
+    })
+    .await;
+}

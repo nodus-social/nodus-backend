@@ -88,8 +88,7 @@ pub struct ProfileQuery {
     pub exclude_reblogs: bool,
     #[serde(default)]
     pub only_media: bool,
-    /// Accepted so a client can ask, but refused: nodus stores no pinned statuses, and
-    /// silently returning the ordinary page would answer a different question.
+    /// Restricts the page to statuses the profile's author pinned.
     #[serde(default)]
     pub pinned: bool,
 }
@@ -133,21 +132,12 @@ fn profile_target<'a>(segment: &'a str, local_domain: &str) -> ProfileTarget<'a>
     ProfileTarget::Handle { username, domain }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one handler resolves and hydrates the profile page payload"
-)]
 pub async fn profile(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
     Path(segment): Path<String>,
     Query(query): Query<ProfileQuery>,
 ) -> ApiResult<Json<ProfilePageDto>> {
-    if query.pinned {
-        return Err(ApiError::unprocessable(
-            "pinned statuses are not stored on this instance",
-        ));
-    }
     let params = query.params()?;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let filters = ProfileFilters {
@@ -155,6 +145,7 @@ pub async fn profile(
         exclude_reblogs: query.exclude_reblogs,
         only_media: query.only_media,
         only_replies: false,
+        pinned: query.pinned,
     };
     let (account, page) = match profile_target(&segment, &state.instance().domain) {
         ProfileTarget::Id(id) => {
@@ -180,7 +171,7 @@ pub async fn profile(
                 viewer,
             )
             .await?;
-            finish_profile_page(&state, account, page, params).await?
+            finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
         ProfileTarget::Handle { username, domain } => {
             // A local handle needs no remote refresh: the snapshot below is the whole read.
@@ -226,7 +217,7 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 )));
             }
-            finish_profile_page(&state, account, page, params).await?
+            finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
     };
     let id = account.id.clone();
@@ -265,7 +256,13 @@ async fn finish_profile_page(
     account: AccountRow,
     page: StatusPage,
     params: PageParams,
+    pinned: bool,
 ) -> ApiResult<(AccountRow, StatusPage)> {
+    // Pinning is local state, not part of the remote outbox walk: an empty pinned page
+    // must stay empty instead of being replaced by the profile's history cursor.
+    if pinned {
+        return Ok((account, page));
+    }
     let page = crate::backfill::finish_page(state, &account, params, page).await?;
     Ok((account, page))
 }
