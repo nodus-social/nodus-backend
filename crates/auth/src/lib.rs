@@ -35,6 +35,7 @@ use crate::store::{
 };
 
 pub mod domain;
+pub mod oidc;
 pub mod outbox;
 mod password_reset;
 mod password_reset_mail;
@@ -313,6 +314,8 @@ pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
         .route("/oauth/authorize", get(authorize::<S>).post(consent::<S>))
         .route("/oauth/token", post(token::<S>))
         .route("/oauth/revoke", post(revoke::<S>))
+        .route("/auth/oidc/login", get(oidc::login))
+        .route("/auth/oidc/callback", get(oidc::callback))
         .route("/auth/openapi.json", get(auth_openapi_spec))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -54,6 +54,7 @@ pub mod reactions;
 pub mod relay;
 pub mod remote_counts;
 pub mod remote_moderation;
+pub mod invites;
 pub mod remote_thread_backfill;
 pub mod rules;
 pub mod scanners;

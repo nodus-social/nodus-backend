@@ -12,6 +12,7 @@ mod accounts;
 mod appeals;
 /// The block-list transfer surface, which also owns the subscription sweep.
 pub mod blocklist;
+pub mod invites;
 mod escalation;
 mod federation;
 mod forwarded;
@@ -957,6 +958,7 @@ pub fn router() -> Router<AppState> {
         .merge(federation::router())
         .merge(forwarded::router())
         .merge(ip_blocks::router())
+        .merge(invites::router())
         .merge(scanners::router())
         .merge(media::router())
         .merge(rules::router())
