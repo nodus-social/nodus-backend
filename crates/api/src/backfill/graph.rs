@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use nodus_server_store::accounts::{AccountRow, RemoteAccount};
@@ -32,21 +32,95 @@ const SYNC_MAX_PAGES: usize = 2;
 const SYNC_MAX_ITEMS: usize = 40;
 /// Maximum items requested per Misskey `/api/users/{followers,following}` page.
 const MISSKEY_PAGE_LIMIT: usize = 100;
-/// Maximum collection pages walked by a detached background full-collection walker.
-const BG_MAX_PAGES: usize = 100;
+/// Maximum collection pages walked by a detached background full-collection walker per burst.
+const BG_MAX_PAGES: usize = 30;
 /// Maximum actor URIs resolved and linked by the ActivityPub background walker.
 const BG_MAX_ITEMS: usize = 5000;
 /// Wall-clock budget for one background full-collection walk.
 const BG_BUDGET: Duration = Duration::from_secs(300);
-/// Polite pause between consecutive pages during a background walk.
-const BG_PAGE_DELAY: Duration = Duration::from_millis(150);
+/// Polite pause between consecutive pages during a background walk (~0.83 req/s per host).
+const BG_PAGE_DELAY: Duration = Duration::from_millis(1200);
+/// Polite pause between uncached ActivityPub actor fetches.
+const ACTOR_FETCH_DELAY: Duration = Duration::from_millis(250);
 /// Maximum concurrent actor resolutions while linking an ActivityPub page.
-const MAX_CONCURRENCY: usize = 6;
+const MAX_CONCURRENCY: usize = 2;
+/// Minimum host cooldown after receiving HTTP 429 or 503.
+const MIN_COOLDOWN_SECS: u64 = 30;
+/// Maximum host cooldown clamped from a `Retry-After` header.
+const MAX_COOLDOWN_SECS: u64 = 900;
 
 static RECENT: LazyLock<Mutex<HashMap<(String, bool), Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static BG_IN_FLIGHT: LazyLock<Mutex<HashSet<(String, bool)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static HOST_BG_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HOST_COOLDOWN: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn host_bg_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = host.trim().to_ascii_lowercase();
+    let Ok(mut guard) = HOST_BG_LOCKS.lock() else {
+        return Arc::new(tokio::sync::Mutex::new(()));
+    };
+    if guard.len() > 2048 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn is_host_cooling_down(host: &str) -> bool {
+    let key = host.trim().to_ascii_lowercase();
+    let Ok(mut guard) = HOST_COOLDOWN.lock() else {
+        return false;
+    };
+    match guard.get(&key).copied() {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            guard.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_host_cooldown(host: &str, duration: Duration) {
+    let key = host.trim().to_ascii_lowercase();
+    let Ok(mut guard) = HOST_COOLDOWN.lock() else {
+        return;
+    };
+    if guard.len() > 2048 {
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+    }
+    let until = Instant::now() + duration;
+    guard
+        .entry(key)
+        .and_modify(|existing| {
+            if until > *existing {
+                *existing = until;
+            }
+        })
+        .or_insert(until);
+}
+
+fn parse_retry_after(header: Option<&str>, default_secs: u64) -> Duration {
+    let secs = header
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(default_secs)
+        .clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
+    Duration::from_secs(secs)
+}
+
+enum MisskeyPage {
+    Items(Vec<Value>),
+    RateLimited,
+    Unavailable,
+}
 
 struct BgGuard {
     key: (String, bool),
@@ -250,18 +324,22 @@ async fn fetch_misskey_page(
     until_id: Option<&str>,
     signer: Option<&Signer>,
     budget: &Budget,
-) -> Option<Vec<Value>> {
+) -> MisskeyPage {
     let path = if followers {
         "/api/users/followers"
     } else {
         "/api/users/following"
     };
-    let url = url::Url::parse(&format!("https://{host}{path}")).ok()?;
+    let Ok(url) = url::Url::parse(&format!("https://{host}{path}")) else {
+        return MisskeyPage::Unavailable;
+    };
     let Some(_permit) = state.remote_budget().acquire(host).await else {
         budget.refuse();
-        return None;
+        return MisskeyPage::Unavailable;
     };
-    let client = remote::client_for(&url).await.ok()?;
+    let Ok(client) = remote::client_for(&url).await else {
+        return MisskeyPage::Unavailable;
+    };
     let mut payload = serde_json::json!({
         "userId": user_id,
         "limit": MISSKEY_PAGE_LIMIT,
@@ -283,18 +361,48 @@ async fn fetch_misskey_page(
             }
         }
     }
-    let response = tokio::time::timeout(budget.left()?, request.body(body).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+    let Some(left) = budget.left() else {
+        return MisskeyPage::Unavailable;
+    };
+    let Ok(Ok(response)) = tokio::time::timeout(left, request.body(body).send()).await else {
+        return MisskeyPage::Unavailable;
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+    {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok());
+        let default_secs = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            120
+        } else {
+            60
+        };
+        let wait = parse_retry_after(retry_after, default_secs);
+        record_host_cooldown(host, wait);
+        tracing::warn!(
+            host = %host,
+            status = %status.as_u16(),
+            cooldown_secs = wait.as_secs(),
+            "remote graph backfill hit rate limit; cooling down host"
+        );
+        return MisskeyPage::RateLimited;
     }
-    let answer: Value = tokio::time::timeout(budget.left()?, response.json())
-        .await
-        .ok()?
-        .ok()?;
-    answer.as_array().cloned()
+    if !status.is_success() {
+        return MisskeyPage::Unavailable;
+    }
+    let Some(left) = budget.left() else {
+        return MisskeyPage::Unavailable;
+    };
+    let Ok(Ok(answer)) = tokio::time::timeout(left, response.json::<Value>()).await else {
+        return MisskeyPage::Unavailable;
+    };
+    match answer.as_array() {
+        Some(items) => MisskeyPage::Items(items.clone()),
+        None => MisskeyPage::Unavailable,
+    }
 }
 
 async fn ingest_misskey_page(
@@ -401,6 +509,15 @@ async fn walk_misskey_background(
     start_cursor: String,
     completed_before: bool,
 ) {
+    let Ok(_host_guard) = host_bg_lock(&host).try_lock_owned() else {
+        tracing::debug!(
+            account = %account_id,
+            host = %host,
+            followers,
+            "background misskey graph backfill deferred: host walk already active"
+        );
+        return;
+    };
     let Some(permit) = super::try_background_permit() else {
         tracing::debug!(
             account = %account_id,
@@ -418,7 +535,7 @@ async fn walk_misskey_background(
     let mut total_processed = 0usize;
 
     for _ in 0..BG_MAX_PAGES {
-        if budget.left().is_none() {
+        if budget.left().is_none() || is_host_cooling_down(&host) {
             break;
         }
         let Some(until_id) = cursor.take() else {
@@ -426,7 +543,10 @@ async fn walk_misskey_background(
             break;
         };
         tokio::time::sleep(BG_PAGE_DELAY).await;
-        let Some(items) = fetch_misskey_page(
+        if is_host_cooling_down(&host) {
+            break;
+        }
+        let items = match fetch_misskey_page(
             &state,
             &host,
             &user_id,
@@ -436,8 +556,9 @@ async fn walk_misskey_background(
             &budget,
         )
         .await
-        else {
-            break;
+        {
+            MisskeyPage::Items(items) => items,
+            MisskeyPage::RateLimited | MisskeyPage::Unavailable => break,
         };
         if items.is_empty() {
             mark_completed(pool, &account_id, kind).await;
@@ -487,6 +608,9 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
     let Some(domain) = account.domain.as_deref() else {
         return;
     };
+    if is_host_cooling_down(domain) {
+        return;
+    }
     let kind = if followers { "followers" } else { "following" };
     let pool = state.store().pool();
     let saved = load_state(pool, &account.id, kind).await;
@@ -522,7 +646,7 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
 
     // Fast path: Misskey native `/api/users/{followers,following}` (100 full user records/POST).
     if let Some(mk_user_id) = misskey_user_id_from_uri(actor_uri, domain) {
-        if let Some(items) = fetch_misskey_page(
+        match fetch_misskey_page(
             state,
             domain,
             &mk_user_id,
@@ -533,42 +657,46 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
         )
         .await
         {
-            let page_len = items.len();
-            let (first_new, last_id) =
-                ingest_misskey_page(state, &account.id, domain, followers, &items).await;
-            let resume_cursor = if !saved.completed && saved.next_cursor.is_some() {
-                saved.next_cursor.clone()
-            } else if page_len < MISSKEY_PAGE_LIMIT || last_id.is_none() {
-                mark_completed(pool, &account.id, kind).await;
-                None
-            } else {
-                save_cursor(pool, &account.id, kind, last_id.as_deref()).await;
-                last_id
-            };
-            if let Some(start_cursor) = resume_cursor {
-                if !saved.completed || first_new > 0 {
-                    if let Some(bg_guard) = try_acquire_bg(&account.id, followers) {
-                        let bg_state = state.clone();
-                        let bg_account_id = account.id.clone();
-                        let bg_host = domain.to_owned();
-                        let completed_before = saved.completed;
-                        tokio::spawn(async move {
-                            let _guard = bg_guard;
-                            walk_misskey_background(
-                                bg_state,
-                                bg_account_id,
-                                bg_host,
-                                mk_user_id,
-                                followers,
-                                start_cursor,
-                                completed_before,
-                            )
-                            .await;
-                        });
+            MisskeyPage::RateLimited => return,
+            MisskeyPage::Unavailable => {}
+            MisskeyPage::Items(items) => {
+                let page_len = items.len();
+                let (first_new, last_id) =
+                    ingest_misskey_page(state, &account.id, domain, followers, &items).await;
+                let resume_cursor = if !saved.completed && saved.next_cursor.is_some() {
+                    saved.next_cursor.clone()
+                } else if page_len < MISSKEY_PAGE_LIMIT || last_id.is_none() {
+                    mark_completed(pool, &account.id, kind).await;
+                    None
+                } else {
+                    save_cursor(pool, &account.id, kind, last_id.as_deref()).await;
+                    last_id
+                };
+                if let Some(start_cursor) = resume_cursor {
+                    if !saved.completed || first_new > 0 {
+                        if let Some(bg_guard) = try_acquire_bg(&account.id, followers) {
+                            let bg_state = state.clone();
+                            let bg_account_id = account.id.clone();
+                            let bg_host = domain.to_owned();
+                            let completed_before = saved.completed;
+                            tokio::spawn(async move {
+                                let _guard = bg_guard;
+                                walk_misskey_background(
+                                    bg_state,
+                                    bg_account_id,
+                                    bg_host,
+                                    mk_user_id,
+                                    followers,
+                                    start_cursor,
+                                    completed_before,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
     }
 
@@ -657,6 +785,19 @@ async fn walk_remaining_background(
     start_url: String,
     completed_before: bool,
 ) {
+    let host = url::Url::parse(&actor_uri)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .unwrap_or_default();
+    let Ok(_host_guard) = host_bg_lock(&host).try_lock_owned() else {
+        tracing::debug!(
+            account = %account_id,
+            host = %host,
+            followers,
+            "background graph backfill deferred: host walk already active"
+        );
+        return;
+    };
     let Some(permit) = super::try_background_permit() else {
         tracing::debug!(
             account = %account_id,
@@ -675,7 +816,7 @@ async fn walk_remaining_background(
     let mut total_linked = 0usize;
 
     for _ in 0..BG_MAX_PAGES {
-        if total_linked >= BG_MAX_ITEMS || budget.left().is_none() {
+        if total_linked >= BG_MAX_ITEMS || budget.left().is_none() || is_host_cooling_down(&host) {
             break;
         }
         let Some(url) = next_url.take() else {
@@ -686,6 +827,9 @@ async fn walk_remaining_background(
             break;
         }
         tokio::time::sleep(BG_PAGE_DELAY).await;
+        if is_host_cooling_down(&host) {
+            break;
+        }
         let Some(page) = fetch_json(&state, &url, instance_signer.as_ref(), &budget).await else {
             break;
         };
@@ -753,6 +897,7 @@ async fn link_actor_uris(
             {
                 existing
             } else {
+                tokio::time::sleep(ACTOR_FETCH_DELAY).await;
                 let resolved = tokio::time::timeout(
                     remaining,
                     crate::activitypub::ensure_remote_actor_guarded(&state, &uri),
@@ -808,14 +953,32 @@ async fn fetch_json(
 ) -> Option<Value> {
     let parsed = fetchable_url(url)?;
     let host = parsed.host_str()?;
+    if is_host_cooling_down(host) {
+        return None;
+    }
     let left = budget.left()?;
-    tokio::time::timeout(
+    match tokio::time::timeout(
         left,
         remote::get(state, &parsed, host, DOCUMENT_ACCEPT, signer),
     )
     .await
-    .ok()?
-    .ok()
+    {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(err)) => {
+            let msg = err.message();
+            if msg.contains("429") || msg.contains("503") {
+                let wait = Duration::from_secs(60);
+                record_host_cooldown(host, wait);
+                tracing::warn!(
+                    host = %host,
+                    cooldown_secs = wait.as_secs(),
+                    "remote ActivityPub graph backfill hit rate limit; cooling down host"
+                );
+            }
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 fn collection_field(doc: &Value, key: &str) -> Option<String> {
@@ -988,5 +1151,32 @@ mod tests {
             misskey_user_id_from_uri("https://misskey.io/users/a/b", "misskey.io"),
             None
         );
+    }
+
+    #[test]
+    fn retry_after_header_is_parsed_and_clamped() {
+        assert_eq!(parse_retry_after(Some("10"), 120), Duration::from_secs(30));
+        assert_eq!(
+            parse_retry_after(Some("180"), 120),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            parse_retry_after(Some("99999"), 120),
+            Duration::from_secs(900)
+        );
+        assert_eq!(parse_retry_after(None, 120), Duration::from_secs(120));
+        assert_eq!(
+            parse_retry_after(Some("invalid"), 60),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn host_cooldown_blocks_until_expiry() {
+        let host = "cooldown-unit-test.example";
+        assert!(!is_host_cooling_down(host));
+        record_host_cooldown(host, Duration::from_secs(30));
+        assert!(is_host_cooling_down(host));
+        assert!(!is_host_cooling_down("unrelated-unit-test.example"));
     }
 }

@@ -20,6 +20,7 @@ Instance server backend (Rust **edition 2021**). Owns HTTP/ActivityPub API, auth
   - **Never** diff-stop until `completed_at IS NOT NULL`.
   - Resolve local-domain users via `accounts::by_handle(pool, username, None)` instead of `upsert_remote`.
   - Emit `x-nodus-backfill: pending` header while a background graph walk is active.
+  - Serialize background walks per remote host (max 1 active walk/host, `1.2s` between pages, `30` pages/burst, `2` concurrent ActivityPub actor fetches with `250ms` delay) and honor `429`/`503` + `Retry-After` host cooldowns (clamped `30s..=900s`).
 
 ## Local Checks
 
