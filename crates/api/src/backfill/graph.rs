@@ -22,11 +22,11 @@ use crate::state::AppState;
 /// How long a remote graph walk is cached before asking the peer again.
 const GRAPH_TTL: Duration = Duration::from_secs(5 * 60);
 /// Maximum time spent fetching a remote followers/following collection per request.
-const GRAPH_BUDGET: Duration = Duration::from_secs(5);
+const GRAPH_BUDGET: Duration = Duration::from_secs(10);
 /// Maximum collection pages walked per request.
-const MAX_PAGES: usize = 2;
+const MAX_PAGES: usize = 8;
 /// Maximum actor URIs resolved and linked per walk.
-const MAX_ITEMS: usize = 40;
+const MAX_ITEMS: usize = 160;
 
 static RECENT: LazyLock<Mutex<HashMap<(String, bool), Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
