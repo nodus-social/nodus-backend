@@ -750,8 +750,16 @@ pub async fn context(
             false
         }
     };
-    let ancestors =
+    let mut ancestors =
         nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, i64::MAX).await?;
+    // Some Fediverse servers (e.g. Misskey/Mastodon quote-compat) set `inReplyTo` to the
+    // quoted post's URI. Drop the quoted post from `ancestors` so a quote does not appear
+    // as a reply to the post it already embeds as a quote card.
+    if let Ok(resolved) = crate::quote::single(&state, &id, viewer).await {
+        if let Some(target) = resolved.target {
+            ancestors.retain(|a| a.id != target.id);
+        }
+    }
     let descendants =
         nodus_server_store::statuses::descendants_page(state.store().pool(), &id, params).await?;
     let next = descendants.next_max_id;
