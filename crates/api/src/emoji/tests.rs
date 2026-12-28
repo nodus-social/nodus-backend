@@ -112,3 +112,16 @@ fn the_stored_shape_contains_only_shortcode_and_url() {
         json!([{"shortcode": "nsfw", "url": "https://remote.test/emoji/nsfw.png"}])
     );
 }
+
+#[test]
+fn a_misskey_origin_placeholder_resolves_to_the_origin_host() {
+    assert_eq!(
+        super::qualified("blob@.", Some("misskey.test")),
+        "blob@misskey.test"
+    );
+    assert_eq!(super::qualified("blob@.", None), "blob@.");
+    assert_eq!(
+        super::qualified("blob@other.test", Some("misskey.test")),
+        "blob@other.test"
+    );
+}

@@ -79,19 +79,32 @@ async fn notes_show(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     peer.notes_calls.fetch_add(1, Ordering::SeqCst);
-    if body.get("noteId").and_then(Value::as_str) != Some("9abc") {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })));
+    match body.get("noteId").and_then(Value::as_str) {
+        Some("9abc") => (
+            StatusCode::OK,
+            Json(json!({
+                "id": "9abc",
+                "repliesCount": 4,
+                "renoteCount": 15,
+                "reactionCount": 28,
+                "reactions": { "👍": 28 }
+            })),
+        ),
+        Some("feed-emoji") => (
+            StatusCode::OK,
+            Json(json!({
+                "id": "feed-emoji",
+                "repliesCount": 1,
+                "renoteCount": 2,
+                "reactionCount": 3,
+                "reactions": { ":blob@.:": 3 },
+                "reactionEmojis": {
+                    "blob@.": "https://cdn.remote.test/emoji/blob.webp"
+                }
+            })),
+        ),
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))),
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "id": "9abc",
-            "repliesCount": 4,
-            "renoteCount": 15,
-            "reactionCount": 28,
-            "reactions": { "👍": 28 }
-        })),
-    )
 }
 
 async fn misskey_note(State(peer): State<Peer>, Path(id): Path<String>) -> Json<Value> {
@@ -531,6 +544,87 @@ async fn a_full_outbound_budget_truncates_the_thread_without_peer_failure() {
             "a denied count refresh must not mark the reply failed"
         );
         drop(held);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_timeline_page_loads_misskey_reactions_and_reaction_emojis_without_opening() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/feed-emoji"), None).await;
+
+        let (code, body) = send_anon(&app, "GET", "/api/v1/timelines/public").await;
+        assert_eq!(code.as_u16(), 200, "timeline: {body}");
+        let timeline = json_of(&body);
+        let row = timeline
+            .as_array()
+            .expect("timeline array")
+            .iter()
+            .find(|item| item["id"] == status)
+            .expect("seeded status on the timeline");
+        assert_eq!(
+            row["reactions"],
+            json!([{ "reaction": ":blob@localhost.localdomain:", "count": 3 }]),
+            "the timeline carries the Misskey reaction map: {row}"
+        );
+        assert!(
+            row["emojis"].as_array().is_some_and(|emojis| {
+                emojis.iter().any(|emoji| {
+                    emoji["shortcode"] == "blob@localhost.localdomain"
+                        && emoji["url"] == "https://cdn.remote.test/emoji/blob.webp"
+                })
+            }),
+            "the timeline carries the reaction emoji picture: {row}"
+        );
+        assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_quoted_misskey_status_loads_its_reactions_without_opening_the_quote() {
+    allow_peer();
+    let (base, notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let uri = format!("{base}/notes/feed-emoji");
+        let target = seed_note(pool, &alice, &uri, None).await;
+        let author = create_account(pool, "quoter").await;
+        let source = create_status(pool, &author, "quoting", "public", &[], &[]).await;
+        nodus_server_store::quotes::save(pool, &source, Some(&target), &uri)
+            .await
+            .expect("store quote relation");
+
+        let (code, body) =
+            send_anon(&app, "GET", &format!("/api/v1/accounts/{author}/statuses")).await;
+        assert_eq!(code.as_u16(), 200, "profile statuses: {body}");
+        let profile = json_of(&body);
+        let row = profile
+            .as_array()
+            .expect("profile array")
+            .iter()
+            .find(|item| item["id"] == source)
+            .expect("quoting status on the profile");
+        assert_eq!(
+            row["quote"]["reactions"],
+            json!([{ "reaction": ":blob@localhost.localdomain:", "count": 3 }]),
+            "the quoted card carries the Misskey reaction map: {row}"
+        );
+        assert!(
+            row["quote"]["emojis"].as_array().is_some_and(|emojis| {
+                emojis.iter().any(|emoji| {
+                    emoji["shortcode"] == "blob@localhost.localdomain"
+                        && emoji["url"] == "https://cdn.remote.test/emoji/blob.webp"
+                })
+            }),
+            "the quoted card carries the reaction emoji picture: {row}"
+        );
+        assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
     })
     .await;
 }

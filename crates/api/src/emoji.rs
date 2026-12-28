@@ -138,12 +138,22 @@ pub(crate) fn dto_list(stored: &Value, host: Option<&str>) -> Vec<Value> {
 }
 
 /// Qualifies a shortcode with the server that hosts it, unless it already carries one.
+///
+/// Misskey spells an emoji hosted on the note's own origin as `name@.`; resolving the
+/// placeholder to the origin host makes it match the translated reaction key and the
+/// status's own custom emoji list.
 pub(crate) fn qualified(shortcode: &str, host: Option<&str>) -> String {
     let shortcode = shortcode.trim();
+    let host = host.map(str::trim).filter(|host| !host.is_empty());
+    if let Some((name, ".")) = shortcode.split_once('@') {
+        if let Some(host) = host {
+            return format!("{name}@{host}");
+        }
+    }
     if shortcode.contains('@') {
         return shortcode.to_owned();
     }
-    match host.map(str::trim).filter(|host| !host.is_empty()) {
+    match host {
         Some(host) => format!("{shortcode}@{host}"),
         None => shortcode.to_owned(),
     }

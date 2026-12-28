@@ -458,8 +458,8 @@ async fn hydrate_statuses_with(
     let mut originals =
         nodus_server_store::statuses::by_ids(state.store().pool(), &reblog_ids).await?;
     originals.retain(|row| !hidden.contains(&row.id));
-    let visible_originals = visible_rows(state, originals, viewer).await?;
-    let visible_rows = visible_rows(state, rows, viewer).await?;
+    let mut visible_originals = visible_rows(state, originals, viewer).await?;
+    let mut visible_rows = visible_rows(state, rows, viewer).await?;
 
     let mut quote_source_ids: Vec<String> = visible_rows
         .iter()
@@ -474,13 +474,40 @@ async fn hydrate_statuses_with(
     );
     quote_source_ids.sort_unstable();
     quote_source_ids.dedup();
-    let quotes = crate::quote::batch(
+    let mut quotes = crate::quote::batch(
         state,
         &quote_source_ids,
         viewer,
         matches!(gate, HydrationGate::PublicListing),
     )
     .await?;
+
+    // Misskey's reaction map and its custom emoji URLs live behind `notes/show`, so a
+    // page read asks the due origins here before the DTOs are built. Refreshing the quote
+    // targets too makes a quoted card in a feed or thread carry the same reaction chips
+    // as the post it quotes, without opening that post.
+    let mut refresh_rows: Vec<StatusRow> = visible_rows
+        .iter()
+        .chain(visible_originals.iter())
+        .chain(quotes.rows.iter())
+        .cloned()
+        .collect();
+    refresh_rows.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    refresh_rows.dedup_by(|left, right| left.id == right.id);
+    crate::remote_counts::refresh_page(state, &mut refresh_rows).await;
+    let refreshed: HashMap<String, StatusRow> = refresh_rows
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    for row in visible_rows
+        .iter_mut()
+        .chain(visible_originals.iter_mut())
+        .chain(quotes.rows.iter_mut())
+    {
+        if let Some(fresh) = refreshed.get(&row.id) {
+            *row = fresh.clone();
+        }
+    }
 
     let mut status_ids: Vec<String> = visible_rows.iter().map(|row| row.id.clone()).collect();
     status_ids.extend(visible_originals.iter().map(|row| row.id.clone()));

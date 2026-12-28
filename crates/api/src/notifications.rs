@@ -335,6 +335,14 @@ async fn page_parts(
     for row in quotes.rows {
         statuses.insert(row.id.clone(), row);
     }
+    // A reply or quoted card in a notification draws the same reaction chips as the post
+    // itself, so the due Misskey origins are asked before the page's decorations are read.
+    let mut refresh_rows: Vec<StatusRow> = statuses.values().cloned().collect();
+    refresh_rows.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    crate::remote_counts::refresh_page(state, &mut refresh_rows).await;
+    for row in refresh_rows {
+        statuses.insert(row.id.clone(), row);
+    }
     page_ids.extend(originals);
     page_ids.extend(quote_ids);
     page_ids.sort_unstable();
