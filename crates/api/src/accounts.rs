@@ -686,6 +686,12 @@ async fn follow_list(
     let pictures = state.store().batch().profile_pictures(&ids).run().await?;
     let items = accounts_with_pictures(&filtered_rows, &pictures, state.instance());
     let mut response = Json(items).into_response();
+    if crate::backfill::is_follow_list_backfilling(&id, followers) {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-nodus-backfill"),
+            HeaderValue::from_static("pending"),
+        );
+    }
     if let Some(next) = page.next_max_id {
         let path = format!(
             "/api/v1/accounts/{id}/{}",

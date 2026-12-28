@@ -19,7 +19,7 @@ mod outbox;
 mod tests;
 mod thread;
 
-pub(crate) use graph::refresh_follow_list;
+pub(crate) use graph::{is_backfill_in_flight as is_follow_list_backfilling, refresh_follow_list};
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
 pub(crate) use thread::prepare_thread;
 
