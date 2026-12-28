@@ -1,12 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Nodus">
   <title>Nodus</title>
   <rect width="512" height="512" rx="128" fill="#0f172a"/>
-  <path
-    d="M188 224V344M188 292A 68 68 0 0 1 324 292V344"
-    fill="none"
-    stroke="#ffffff"
-    stroke-width="48"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
+  <text
+    x="256"
+    y="368"
+    font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+    font-size="320"
+    font-weight="700"
+    text-anchor="middle"
+    fill="#ffffff"
+  >n</text>
 </svg>
