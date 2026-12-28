@@ -334,7 +334,7 @@ fn caller_peer(
     if !trusted.contains(socket.ip()) {
         return Some(socket);
     }
-    Some(forwarded_peer(request).unwrap_or(socket))
+    Some(forwarded_peer(request, Some(trusted)).unwrap_or(socket))
 }
 
 /// Take the caller's address from the ingress that dialled this socket.
@@ -347,17 +347,34 @@ async fn peer_from_ingress(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if let Some(peer) = forwarded_peer(&request) {
+    if let Some(peer) = forwarded_peer(&request, None) {
         request.extensions_mut().insert(ConnectInfo(peer));
     }
     next.run(request).await
 }
 
-fn forwarded_peer(request: &axum::extract::Request) -> Option<SocketAddr> {
-    let value = request.headers().get("x-forwarded-for")?.to_str().ok()?;
-    let rightmost = value.rsplit(',').next()?.trim();
-    let ip: IpAddr = rightmost.parse().ok()?;
-    Some(SocketAddr::new(ip, 0))
+fn forwarded_peer(
+    request: &axum::extract::Request,
+    trusted: Option<&TrustedProxies>,
+) -> Option<SocketAddr> {
+    let mut rightmost_valid = None;
+    for value in request.headers().get_all("x-forwarded-for").iter().rev() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for part in value.rsplit(',') {
+            let Ok(ip) = part.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            if rightmost_valid.is_none() {
+                rightmost_valid = Some(ip);
+            }
+            if trusted.is_none_or(|t| !t.contains(ip)) {
+                return Some(SocketAddr::new(ip, 0));
+            }
+        }
+    }
+    rightmost_valid.map(|ip| SocketAddr::new(ip, 0))
 }
 
 #[cfg(test)]
@@ -405,7 +422,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("request");
         assert_eq!(
-            forwarded_peer(&request),
+            forwarded_peer(&request, None),
             Some(SocketAddr::new("203.0.113.7".parse().expect("ip"), 0))
         );
     }
@@ -417,7 +434,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .expect("request");
         assert_eq!(
-            forwarded_peer(&request),
+            forwarded_peer(&request, None),
             Some(SocketAddr::new("203.0.113.7".parse().expect("ip"), 0))
         );
     }
@@ -427,7 +444,7 @@ mod tests {
         let request = axum::extract::Request::builder()
             .body(axum::body::Body::empty())
             .expect("request");
-        assert_eq!(forwarded_peer(&request), None);
+        assert_eq!(forwarded_peer(&request, None), None);
     }
 
     #[test]
@@ -511,6 +528,20 @@ mod tests {
         let trusted = TrustedProxies::parse("127.0.0.0/8").expect("trusted proxies");
         let peer = tcp_peer_seen(trusted, Some("198.51.100.1, 203.0.113.7")).await;
         assert_eq!(peer, "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_chain_skips_internal_hops_from_the_right() {
+        let trusted = TrustedProxies::parse("10.0.1.2/32,127.0.0.1/32").expect("trusted proxies");
+        let peer = tcp_peer_seen(trusted, Some("198.51.100.1, 203.0.113.7, 10.0.1.2")).await;
+        assert_eq!(peer, "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn an_all_trusted_chain_falls_back_to_the_rightmost_valid_hop() {
+        let trusted = TrustedProxies::parse("10.0.1.2/32,127.0.0.1/32").expect("trusted proxies");
+        let peer = tcp_peer_seen(trusted, Some("127.0.0.1, 10.0.1.2")).await;
+        assert_eq!(peer, "10.0.1.2");
     }
 
     #[tokio::test]

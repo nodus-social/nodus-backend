@@ -31,7 +31,8 @@ use crate::domain::{
 };
 use crate::outbox::Confirmation;
 use crate::store::{
-    AuthStore, Credential, IpBlockVerdict, PgAuthStore, RegisterError, SessionAccount, TotpState,
+    AccountOverview, AuthStore, Credential, IpBlockVerdict, PgAuthStore, RegisterError,
+    SessionAccount, TotpState,
 };
 
 pub mod domain;
@@ -295,6 +296,8 @@ pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
             get(password_reset::form_page::<S>).post(password_reset::form_submit::<S>),
         )
         .route("/auth/confirm/{token}", get(confirm_page::<S>))
+        .route("/auth/account", get(account_page::<S>))
+        .route("/auth/account/password", post(change_password_submit::<S>))
         .route(
             "/auth/2fa",
             get(two_factor_entry::<S>).post(two_factor_submit::<S>),
@@ -304,7 +307,7 @@ pub fn router<S: AuthStore>(state: AppState<S>) -> Router {
             get(enrol_page::<S>).post(enrol_submit::<S>),
         )
         .route("/auth/2fa/enable", post(enable_json::<S>))
-        .route("/auth/2fa/disable", post(disable_json::<S>))
+        .route("/auth/2fa/disable", post(disable_entry::<S>))
         .route("/auth/2fa/recovery", post(regenerate_recovery::<S>))
         .route("/auth/session", get(session::<S>))
         .route(
@@ -888,24 +891,28 @@ fn registration_error<S: AuthStore>(
         .into_response()
 }
 
-async fn logout<S: AuthStore>(State(state): State<AppState<S>>, jar: CookieJar) -> Response {
+async fn logout<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    jar: CookieJar,
+    body: axum::body::Bytes,
+) -> Response {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         let _ = state
             .store
             .delete_session(&token_hash(cookie.value()))
             .await;
     }
+    let return_to = url::form_urlencoded::parse(&body)
+        .find(|(key, _)| key == "return_to")
+        .map(|(_, value)| value.into_owned());
+    let target = with_return("/auth/login", return_to.as_deref());
     let mut removal = Cookie::new(SESSION_COOKIE, "");
     removal.set_path("/");
     removal.set_max_age(Some(time::Duration::ZERO));
     let mut csrf_removal = Cookie::new(CSRF_COOKIE, "");
     csrf_removal.set_path("/");
     csrf_removal.set_max_age(Some(time::Duration::ZERO));
-    (
-        jar.remove(removal).remove(csrf_removal),
-        Redirect::to("/auth/login"),
-    )
-        .into_response()
+    (jar.remove(removal).remove(csrf_removal), Redirect::to(&target)).into_response()
 }
 
 async fn session<S: AuthStore>(
@@ -1071,7 +1078,11 @@ async fn two_factor_page<S: AuthStore>(
     Query(query): Query<LoginQuery>,
 ) -> Response {
     let Some(challenge) = jar.get(TWO_FACTOR_COOKIE).map(Cookie::value) else {
-        return Redirect::to("/auth/login").into_response();
+        return if current_account(&state, &jar).await.is_some() {
+            Redirect::to("/auth/2fa/enroll").into_response()
+        } else {
+            Redirect::to(&with_return("/auth/login", Some("/auth/2fa/enroll"))).into_response()
+        };
     };
     if state
         .store
@@ -1387,7 +1398,7 @@ async fn refuse_two_factor<S: AuthStore>(
 
 async fn enrol_page<S: AuthStore>(State(state): State<AppState<S>>, jar: CookieJar) -> Response {
     let Some(account) = current_account(&state, &jar).await else {
-        return Redirect::to("/auth/login").into_response();
+        return Redirect::to(&with_return("/auth/login", Some("/auth/2fa/enroll"))).into_response();
     };
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     let totp_state = state
@@ -1596,6 +1607,95 @@ async fn enable_json<S: AuthStore>(
     }
 }
 
+async fn disable_entry<S: AuthStore>(
+    state: State<AppState<S>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    if is_json_content(&headers) {
+        match Json::<TwoFactorJson>::from_request(request, &state.0).await {
+            Ok(Json(body)) => disable_json(state, jar, Json(body)).await,
+            Err(rejection) => rejection.into_response(),
+        }
+    } else {
+        match Form::<TwoFactorForm>::from_request(request, &state.0).await {
+            Ok(Form(form)) => disable_form(state, jar, form).await,
+            Err(rejection) => rejection.into_response(),
+        }
+    }
+}
+
+async fn disable_form<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    jar: CookieJar,
+    form: TwoFactorForm,
+) -> Response {
+    let Some(account) = current_account(&state, &jar).await else {
+        return Redirect::to(&with_return("/auth/login", Some("/auth/2fa/enroll"))).into_response();
+    };
+    let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+    if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
+        return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
+    }
+    let Some(totp_state) = state
+        .store
+        .totp_state(&account.account_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|state| state.confirmed)
+    else {
+        return Redirect::to("/auth/account?notice=two_factor_disabled").into_response();
+    };
+    let code = form.code.trim();
+    if code.is_empty() {
+        return (
+            jar,
+            (
+                StatusCode::BAD_REQUEST,
+                Html(render_enrolled(
+                    &csrf_token,
+                    Some("Enter a code from your authenticator app or a recovery code."),
+                )),
+            ),
+        )
+            .into_response();
+    }
+    match spend_factor_attempt(&state, &account.account_id, &totp_state, code, true).await {
+        FactorCodeAttempt::Accepted => {}
+        FactorCodeAttempt::Wrong => {
+            return (
+                jar,
+                (
+                    StatusCode::BAD_REQUEST,
+                    Html(render_enrolled(
+                        &csrf_token,
+                        Some("That code did not match. Try again, or use a recovery code."),
+                    )),
+                ),
+            )
+                .into_response();
+        }
+        FactorCodeAttempt::Locked(locked_until) => return too_many_codes(locked_until),
+        FactorCodeAttempt::Unavailable => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attempt budget unavailable",
+            )
+                .into_response();
+        }
+    }
+    if state.store.disable_totp(&account.account_id).await.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "two-factor could not be disabled",
+        )
+            .into_response();
+    }
+    (jar, Redirect::to("/auth/account?notice=two_factor_disabled")).into_response()
+}
+
 /// Disables the factor after a current TOTP code or an unused recovery code.
 ///
 /// The account-scoped attempt budget (five misses, then a fifteen-minute lock) is what
@@ -1746,7 +1846,7 @@ async fn enrol_submit_form<S: AuthStore>(
     form: TwoFactorForm,
 ) -> Response {
     let Some(account) = current_account(&state, &jar).await else {
-        return Redirect::to("/auth/login").into_response();
+        return Redirect::to(&with_return("/auth/login", Some("/auth/2fa/enroll"))).into_response();
     };
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
@@ -1808,7 +1908,7 @@ async fn regenerate_recovery<S: AuthStore>(
     Form(form): Form<TwoFactorForm>,
 ) -> Response {
     let Some(account) = current_account(&state, &jar).await else {
-        return Redirect::to("/auth/login").into_response();
+        return Redirect::to(&with_return("/auth/login", Some("/auth/2fa/enroll"))).into_response();
     };
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
@@ -1889,6 +1989,315 @@ async fn regenerate_recovery<S: AuthStore>(
     (jar, Html(render_recovery_codes(&codes))).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AccountQuery {
+    notice: Option<String>,
+    account: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangePasswordForm {
+    current_password: String,
+    password: String,
+    password_confirmation: String,
+    #[serde(default)]
+    csrf_token: String,
+}
+
+fn local_username_hint(hint: &str) -> &str {
+    let trimmed = hint.trim().trim_start_matches('@');
+    trimmed.split('@').next().unwrap_or(trimmed)
+}
+
+async fn load_account_view_data<S: AuthStore>(
+    state: &AppState<S>,
+    account: &SessionAccount,
+) -> (AccountOverview, bool, u32) {
+    let overview = state
+        .store
+        .account_overview(&account.account_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| AccountOverview {
+            account_id: account.account_id.clone(),
+            username: account.username.clone(),
+            display_name: account.display_name.clone(),
+            email: None,
+            confirmed: false,
+            admin: account.admin,
+        });
+    let two_factor_enabled = state
+        .store
+        .totp_state(&account.account_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|totp| totp.confirmed);
+    let recovery_codes_remaining = if two_factor_enabled {
+        state
+            .store
+            .unspent_recovery_codes(&account.account_id)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (overview, two_factor_enabled, recovery_codes_remaining)
+}
+
+async fn account_page<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    Query(query): Query<AccountQuery>,
+    jar: CookieJar,
+) -> Response {
+    let Some(account) = current_account(&state, &jar).await else {
+        return Redirect::to(&with_return("/auth/login", Some("/auth/account"))).into_response();
+    };
+    let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+    let (overview, two_factor_enabled, recovery_codes_remaining) =
+        load_account_view_data(&state, &account).await;
+    let notice = match query.notice.as_deref() {
+        Some("password_changed") => Some("Password updated."),
+        Some("two_factor_disabled") => Some("Two-factor authentication turned off."),
+        _ => None,
+    };
+    let account_mismatch = query.account.as_deref().and_then(|hint| {
+        let expected = local_username_hint(hint);
+        (!expected.is_empty() && !overview.username.eq_ignore_ascii_case(expected))
+            .then_some(expected)
+    });
+    (
+        jar,
+        Html(render_account(AccountView {
+            domain: &state.config.domain,
+            overview: &overview,
+            two_factor_enabled,
+            recovery_codes_remaining,
+            notice,
+            error: None,
+            account_mismatch,
+            csrf_token: &csrf_token,
+        })),
+    )
+        .into_response()
+}
+
+async fn change_password_submit<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    jar: CookieJar,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let Some(account) = current_account(&state, &jar).await else {
+        return Redirect::to(&with_return("/auth/login", Some("/auth/account"))).into_response();
+    };
+    if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
+        return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
+    }
+    let credential = state
+        .store
+        .credential_by_account(&account.account_id)
+        .await
+        .ok()
+        .flatten();
+    if !verify_login_password(credential.as_ref(), &form.current_password) {
+        let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+        let (overview, two_factor_enabled, recovery_codes_remaining) =
+            load_account_view_data(&state, &account).await;
+        return (
+            jar,
+            (
+                StatusCode::BAD_REQUEST,
+                Html(render_account(AccountView {
+                    domain: &state.config.domain,
+                    overview: &overview,
+                    two_factor_enabled,
+                    recovery_codes_remaining,
+                    notice: None,
+                    error: Some("Your current password is incorrect."),
+                    account_mismatch: None,
+                    csrf_token: &csrf_token,
+                })),
+            ),
+        )
+            .into_response();
+    }
+    if let Err(message) = validated_password(&form.password, &form.password_confirmation) {
+        let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+        let (overview, two_factor_enabled, recovery_codes_remaining) =
+            load_account_view_data(&state, &account).await;
+        return (
+            jar,
+            (
+                StatusCode::BAD_REQUEST,
+                Html(render_account(AccountView {
+                    domain: &state.config.domain,
+                    overview: &overview,
+                    two_factor_enabled,
+                    recovery_codes_remaining,
+                    notice: None,
+                    error: Some(message),
+                    account_mismatch: None,
+                    csrf_token: &csrf_token,
+                })),
+            ),
+        )
+            .into_response();
+    }
+    let Ok(password_hash) = hash_password(&form.password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "password could not be hashed",
+        )
+            .into_response();
+    };
+    if state
+        .store
+        .update_password(&account.account_id, &password_hash)
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "password could not be updated",
+        )
+            .into_response();
+    }
+    let rotated_csrf = csrf_cookie(opaque_token(), state.config.secure_cookies);
+    (
+        jar.add(rotated_csrf),
+        Redirect::to("/auth/account?notice=password_changed"),
+    )
+        .into_response()
+}
+
+struct AccountView<'a> {
+    domain: &'a str,
+    overview: &'a AccountOverview,
+    two_factor_enabled: bool,
+    recovery_codes_remaining: u32,
+    notice: Option<&'a str>,
+    error: Option<&'a str>,
+    account_mismatch: Option<&'a str>,
+    csrf_token: &'a str,
+}
+
+fn render_account(view: AccountView<'_>) -> String {
+    let handle = format!("@{}@{}", view.overview.username, view.domain);
+    let email_line = match &view.overview.email {
+        Some(email) if view.overview.confirmed => format!("{email} (confirmed)"),
+        Some(email) => format!("{email} (unconfirmed)"),
+        None => "No password login configured for this account.".to_owned(),
+    };
+    let has_password = view.overview.email.is_some();
+    let admin = view.overview.admin;
+    let notice = view.notice.map(str::to_owned);
+    let error = view.error.map(str::to_owned);
+    let mismatch = view
+        .account_mismatch
+        .map(|expected| format!("You asked for @{expected}, but this browser is signed in as @{}.", view.overview.username));
+    let switch_href = with_return("/auth/login", Some("/auth/account"));
+    let mismatch_switch_href = switch_href.clone();
+    let two_factor_summary = if view.two_factor_enabled {
+        format!(
+            "On ({} recovery codes remaining).",
+            view.recovery_codes_remaining
+        )
+    } else {
+        "Off.".to_owned()
+    };
+    let two_factor_label = if view.two_factor_enabled {
+        "Manage two-factor"
+    } else {
+        "Set up two-factor"
+    };
+    let csrf_token = view.csrf_token.to_owned();
+    shell(
+        "Account · Nodus",
+        Some(("/home".to_owned(), "Back to Nodus".to_owned())),
+        view! {
+            <h1>"Account"</h1>
+            <p class="muted">
+                <strong>{handle}</strong>
+                {admin.then(|| view! { <span>" · Administrator"</span> })}
+            </p>
+            <p class="muted">{email_line}</p>
+            {mismatch.map(|message| {
+                view! {
+                    <div class="alert" role="status">
+                        {message}
+                        " "
+                        <a href=mismatch_switch_href>"Switch account"</a>
+                    </div>
+                }
+            })}
+            {notice.map(|message| view! { <p role="status"><strong>{message}</strong></p> })}
+            {error.map(|message| view! { <div class="alert" role="alert">{message}</div> })}
+            {has_password.then(|| {
+                view! {
+                    <section>
+                        <h2>"Password"</h2>
+                        <form method="post" action="/auth/account/password">
+                            <input type="hidden" name="csrf_token" value=csrf_token/>
+                            <div class="field">
+                                <label for="current_password">"Current password"</label>
+                                <input
+                                    id="current_password"
+                                    name="current_password"
+                                    type="password"
+                                    autocomplete="current-password"
+                                    required
+                                />
+                            </div>
+                            <div class="field">
+                                <label for="password">"New password"</label>
+                                <input
+                                    id="password"
+                                    name="password"
+                                    type="password"
+                                    autocomplete="new-password"
+                                    minlength="8"
+                                    required
+                                />
+                            </div>
+                            <div class="field">
+                                <label for="password_confirmation">"Repeat new password"</label>
+                                <input
+                                    id="password_confirmation"
+                                    name="password_confirmation"
+                                    type="password"
+                                    autocomplete="new-password"
+                                    minlength="8"
+                                    required
+                                />
+                            </div>
+                            <button type="submit">"Update password"</button>
+                        </form>
+                        <p class="hint">
+                            <a href="/auth/password/reset">"Forgot password?"</a>
+                        </p>
+                    </section>
+                }
+            })}
+            <section>
+                <h2>"Two-factor authentication"</h2>
+                <p class="muted">{two_factor_summary}</p>
+                <p><a href="/auth/2fa/enroll">{two_factor_label}</a></p>
+            </section>
+            <section>
+                <h2>"Sessions and connected apps"</h2>
+                <p><a href="/settings/sessions">"Manage sessions and authorizations in Nodus"</a></p>
+            </section>
+            <footer>
+                <p><a href=switch_href>"Switch account"</a></p>
+                <form method="post" action="/auth/logout">
+                    <button class="secondary" type="submit">"Sign out"</button>
+                </form>
+            </footer>
+        },
+    )
+}
+
 fn render_two_factor(return_to: Option<&str>, error: Option<&str>, csrf_token: &str) -> String {
     let return_to = return_to.unwrap_or_default().to_owned();
     let csrf_token = csrf_token.to_owned();
@@ -1930,7 +2339,7 @@ fn render_enrolment(
     let error = error.map(str::to_owned);
     shell(
         "Set up two-factor · Nodus",
-        None,
+        Some(("/auth/account".to_owned(), "Account".to_owned())),
         view! {
             <h1>"Set up two-factor authentication"</h1>
             <p class="muted">
@@ -1951,31 +2360,44 @@ fn render_enrolment(
                     <button type="submit">"Turn on two-factor"</button>
                 </div>
             </form>
+            <footer>
+                <a href="/settings/two-factor">"Back to Nodus"</a>
+            </footer>
         },
     )
 }
 
 fn render_enrolled(csrf_token: &str, error: Option<&str>) -> String {
-    let csrf_token = csrf_token.to_owned();
+    let recovery_csrf = csrf_token.to_owned();
+    let disable_csrf = csrf_token.to_owned();
     let error = error.map(str::to_owned);
     shell(
         "Two-factor · Nodus",
-        None,
+        Some(("/auth/account".to_owned(), "Account".to_owned())),
         view! {
             <h1>"Two-factor authentication is on"</h1>
             <p class="muted">
                 "Signing in now asks for a code after your password. Keep the recovery codes "
                 "somewhere you can reach without your phone."
             </p>
-            {error.map(|message| view! { <p class="error">{message}</p> })}
+            {error.map(|message| view! { <div class="alert" role="alert">{message}</div> })}
             <form method="post" action="/auth/2fa/recovery">
-                <input type="hidden" name="csrf_token" value=csrf_token/>
+                <input type="hidden" name="csrf_token" value=recovery_csrf/>
                 <label for="code">"Code from the app"</label>
                 <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code"
                     autofocus required/>
                 <button type="submit" class="secondary">"Replace recovery codes"</button>
             </form>
             <p class="muted">"Replacing them invalidates every code shown before."</p>
+            <footer>
+                <form method="post" action="/auth/2fa/disable">
+                    <input type="hidden" name="csrf_token" value=disable_csrf/>
+                    <label for="disable_code">"Authenticator or recovery code"</label>
+                    <input id="disable_code" name="code" autocomplete="one-time-code" required/>
+                    <button type="submit" class="secondary">"Disable two-factor"</button>
+                </form>
+                <p><a href="/settings/two-factor">"Back to Nodus"</a></p>
+            </footer>
         },
     )
 }
@@ -1984,7 +2406,7 @@ fn render_recovery_codes(codes: &[String]) -> String {
     let codes: Vec<String> = codes.to_vec();
     shell(
         "Recovery codes · Nodus",
-        None,
+        Some(("/auth/account".to_owned(), "Account".to_owned())),
         view! {
             <h1>"Save your recovery codes"</h1>
             <p class="error">
@@ -1996,9 +2418,19 @@ fn render_recovery_codes(codes: &[String]) -> String {
                     .map(|code| view! { <li><code>{code}</code></li> })
                     .collect_view()}
             </ul>
-            <p><a href="/">"Continue"</a></p>
+            <p><a href="/settings/two-factor">"Back to Nodus"</a></p>
         },
     )
+}
+
+fn query_without_param(pairs: &[(String, String)], dropped: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in pairs {
+        if key != dropped {
+            serializer.append_pair(key, value);
+        }
+    }
+    serializer.finish()
 }
 
 async fn authorize<S: AuthStore>(
@@ -2029,20 +2461,65 @@ async fn authorize<S: AuthStore>(
         )
             .into_response();
     }
+    if request.prompt.as_deref() == Some("login") {
+        let stripped = query_without_param(&pairs, "prompt");
+        let return_to = format!("/oauth/authorize?{stripped}");
+        return Redirect::to(&with_return("/auth/login", Some(&return_to))).into_response();
+    }
     let Some(account) = current_account(&state, &jar).await else {
         let return_to = format!("/oauth/authorize?{raw}");
-        let url = format!(
-            "/auth/login?return_to={}",
-            url::form_urlencoded::byte_serialize(return_to.as_bytes()).collect::<String>()
-        );
-        return Redirect::to(&url).into_response();
+        return Redirect::to(&with_return("/auth/login", Some(&return_to))).into_response();
     };
+    if let Some(hint) = request.login_hint.as_deref() {
+        let expected = local_username_hint(hint);
+        if !expected.is_empty() && !account.username.eq_ignore_ascii_case(expected) {
+            let stripped = query_without_param(&pairs, "login_hint");
+            let return_to = format!("/oauth/authorize?{stripped}");
+            return Redirect::to(&with_return("/auth/login", Some(&return_to))).into_response();
+        }
+    }
     if !account.admin && request.scopes.iter().any(|scope| is_admin_scope(scope)) {
         return (
             StatusCode::FORBIDDEN,
             "admin scope requires an administrator account",
         )
             .into_response();
+    }
+    let first_party = domain::is_first_party_callback(
+        &request.redirect_uri,
+        &state.config.domain,
+        state.config.secure_cookies,
+    );
+    if first_party
+        && !request.scopes.iter().any(|scope| is_admin_scope(scope))
+        && request.prompt.as_deref() != Some("consent")
+    {
+        let code = opaque_token();
+        let expires = Utc::now() + Duration::minutes(CODE_MINUTES);
+        if state
+            .store
+            .create_code(
+                &token_hash(&code),
+                &app.id,
+                &account.account_id,
+                &request.redirect_uri,
+                &request.scopes,
+                &request.code_challenge,
+                expires,
+            )
+            .await
+            .is_err()
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "code could not be stored",
+            )
+                .into_response();
+        }
+        return match redirect_with(&request.redirect_uri, &code, request.state.as_deref()) {
+            Ok(url) => Redirect::to(&url).into_response(),
+            Err(_) => (StatusCode::BAD_REQUEST, "bad redirect_uri").into_response(),
+        };
     }
     let session_secret = jar
         .get(SESSION_COOKIE)
@@ -2052,7 +2529,13 @@ async fn authorize<S: AuthStore>(
         ensure_csrf(jar, session_secret.as_deref(), state.config.secure_cookies);
     (
         jar,
-        Html(render_consent(&app.name, &request, &account, &csrf_token)),
+        Html(render_consent(
+            &app.name,
+            &request,
+            &account,
+            &csrf_token,
+            &raw,
+        )),
     )
         .into_response()
 }
@@ -2446,6 +2929,12 @@ fn render_login(view: LoginView<'_>) -> String {
     let error = view.error.map(str::to_owned);
     let signed_in = view.signed_in;
     let register_href = with_return("/auth/register", view.return_to);
+    let oidc_link = oidc::OidcConfig::from_env().map(|cfg| {
+        (
+            with_return("/auth/oidc/login", view.return_to),
+            format!("Sign in with {}", cfg.provider_name),
+        )
+    });
     let nav = view
         .registrations_open
         .then(|| (register_href.clone(), "Create account".to_owned()));
@@ -2456,7 +2945,16 @@ fn render_login(view: LoginView<'_>) -> String {
         view! {
             <h1>"Sign in"</h1>
             <p class="muted">{format!("Use your {domain} account to continue.")}</p>
-            {signed_in.then(|| view! { <p class="muted">"You are already signed in."</p> })}
+            {signed_in.then(|| {
+                view! {
+                    <p class="muted">
+                        "You are already signed in. "
+                        <a href="/auth/account">"Manage account"</a>
+                        " · "
+                        <a href="/home">"Back to Nodus"</a>
+                    </p>
+                }
+            })}
             {error.map(|message| view! { <div class="alert" role="alert">{message}</div> })}
             <form method="post" action="/auth/login">
                 <input type="hidden" name="return_to" value=return_to/>
@@ -2484,6 +2982,10 @@ fn render_login(view: LoginView<'_>) -> String {
                 </div>
                 <button type="submit">"Sign in"</button>
             </form>
+            <p class="hint"><a href="/auth/password/reset">"Forgot password?"</a></p>
+            {oidc_link.map(|(href, label)| {
+                view! { <p><a href=href>{label}</a></p> }
+            })}
             {open
                 .then(|| {
                     view! {
@@ -2619,6 +3121,7 @@ fn render_consent(
     request: &AuthorizeRequest,
     account: &SessionAccount,
     csrf_token: &str,
+    raw_query: &str,
 ) -> String {
     let scopes = request.scopes.join(" ");
     let state = request.state.clone().unwrap_or_default();
@@ -2626,6 +3129,8 @@ fn render_consent(
     let heading = format!("Authorize {app_name}");
     let signed_in = format!("Signed in as @{}.", account.username);
     let asks = format!("{app_name} is asking for:");
+    let return_to = format!("/oauth/authorize?{raw_query}");
+    let switch_href = with_return("/auth/login", Some(&return_to));
     let rows: Vec<(String, &'static str)> = request
         .scopes
         .iter()
@@ -2659,7 +3164,9 @@ fn render_consent(
                 </div>
             </form>
             <footer>
+                <p><a href=switch_href>"Switch account"</a></p>
                 <form method="post" action="/auth/logout">
+                    <input type="hidden" name="return_to" value=return_to/>
                     <button class="secondary" type="submit">"Not you? Sign out"</button>
                 </form>
             </footer>
@@ -2791,5 +3298,75 @@ mod tests {
             crate::domain::Error::Pkce.to_string(),
             "code_verifier does not match the challenge"
         );
+    }
+
+    #[test]
+    fn render_account_links_password_2fa_sessions_and_switch() {
+        let overview = AccountOverview {
+            account_id: "acct-1".to_owned(),
+            username: "alice".to_owned(),
+            display_name: "Alice".to_owned(),
+            email: Some("alice@social.test".to_owned()),
+            confirmed: true,
+            admin: false,
+        };
+        let html = render_account(AccountView {
+            domain: "social.test",
+            overview: &overview,
+            two_factor_enabled: true,
+            recovery_codes_remaining: 4,
+            notice: Some("Password updated."),
+            error: None,
+            account_mismatch: Some("bob"),
+            csrf_token: "csrf-1",
+        });
+        assert!(html.contains("@alice@social.test"));
+        assert!(html.contains("alice@social.test (confirmed)"));
+        assert!(html.contains("action=\"/auth/account/password\""));
+        assert!(html.contains("href=\"/auth/2fa/enroll\""));
+        assert!(html.contains("href=\"/settings/sessions\""));
+        assert!(html.contains("href=\"/auth/login?return_to=%2Fauth%2Faccount\""));
+        assert!(html.contains("4 recovery codes remaining"));
+        assert!(html.contains("Password updated."));
+    }
+
+    #[test]
+    fn render_login_shows_reset_and_signed_in_links() {
+        let html = render_login(LoginView {
+            domain: "social.test",
+            registrations_open: true,
+            return_to: Some("/home"),
+            signed_in: true,
+            error: None,
+            filled: None,
+            csrf_token: "csrf-2",
+        });
+        assert!(html.contains("href=\"/auth/password/reset\""));
+        assert!(html.contains("href=\"/auth/account\""));
+        assert!(html.contains("href=\"/home\""));
+    }
+
+    #[test]
+    fn render_consent_preserves_return_to_for_switch_and_logout() {
+        let request = AuthorizeRequest {
+            client_id: "cid".to_owned(),
+            redirect_uri: "https://client.test/cb".to_owned(),
+            response_type: "code".to_owned(),
+            scopes: vec!["read".to_owned()],
+            state: Some("st".to_owned()),
+            code_challenge: "chal".to_owned(),
+            prompt: None,
+            login_hint: None,
+        };
+        let account = SessionAccount {
+            account_id: "a1".to_owned(),
+            username: "alice".to_owned(),
+            display_name: "Alice".to_owned(),
+            admin: false,
+        };
+        let html = render_consent("App", &request, &account, "csrf-3", "client_id=cid&state=st");
+        assert!(html.contains("Switch account"));
+        assert!(html.contains("return_to=%2Foauth%2Fauthorize%3Fclient_id%3Dcid%26state%3Dst"));
+        assert!(html.contains("name=\"return_to\" value=\"/oauth/authorize?client_id=cid&amp;state=st\""));
     }
 }

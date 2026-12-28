@@ -110,6 +110,16 @@ pub struct SessionAccount {
 }
 
 #[derive(Debug, Clone)]
+pub struct AccountOverview {
+    pub account_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub confirmed: bool,
+    pub admin: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct AuthorizationCode {
     pub id: String,
     pub app_id: String,
@@ -125,6 +135,22 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         &self,
         email: &str,
     ) -> impl Future<Output = Result<Option<Credential>, Error>> + Send;
+
+    fn credential_by_account(
+        &self,
+        account_id: &str,
+    ) -> impl Future<Output = Result<Option<Credential>, Error>> + Send;
+
+    fn account_overview(
+        &self,
+        account_id: &str,
+    ) -> impl Future<Output = Result<Option<AccountOverview>, Error>> + Send;
+
+    fn update_password(
+        &self,
+        account_id: &str,
+        password_hash: &str,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn client_app(
         &self,
@@ -576,6 +602,60 @@ impl AuthStore for PgAuthStore {
         ))
     }
 
+    async fn credential_by_account(&self, account_id: &str) -> Result<Option<Credential>, Error> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String)>(
+            "SELECT c.account_id, a.username::text, a.display_name, c.email::text, c.password_hash \
+             FROM account_credential c JOIN account a ON a.id = c.account_id \
+             WHERE c.account_id = $1 AND a.suspended_at IS NULL AND a.deleted_at IS NULL",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(account_id, username, display_name, email, password_hash)| Credential {
+                account_id,
+                username,
+                display_name,
+                email,
+                password_hash,
+            },
+        ))
+    }
+
+    async fn account_overview(&self, account_id: &str) -> Result<Option<AccountOverview>, Error> {
+        let row = sqlx::query_as::<_, (String, String, String, Option<String>, bool, bool)>(
+            "SELECT a.id, a.username::text, a.display_name, c.email::text, \
+                    COALESCE(c.confirmed_at IS NOT NULL, false), a.admin \
+             FROM account a LEFT JOIN account_credential c ON c.account_id = a.id \
+             WHERE a.id = $1 AND a.suspended_at IS NULL AND a.deleted_at IS NULL",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(account_id, username, display_name, email, confirmed, admin)| AccountOverview {
+                account_id,
+                username,
+                display_name,
+                email,
+                confirmed,
+                admin,
+            },
+        ))
+    }
+
+    async fn update_password(&self, account_id: &str, password_hash: &str) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE account_credential SET password_hash = $2, updated_at = now() \
+             WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .bind(password_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn register_local(
         &self,
         username: &str,
@@ -685,8 +765,11 @@ impl AuthStore for PgAuthStore {
         // minute. The conditional UPDATE matches nothing until the stored value is stale,
         // so two requests in the same minute cost one write, not two.
         let _ = sqlx::query(
-            "UPDATE auth_session SET last_used_at = now() \
+            "UPDATE auth_session \
+             SET last_used_at = now(), \
+                 expires_at = GREATEST(expires_at, now() + interval '30 days') \
              WHERE token_hash = $1 \
+               AND expires_at > now() \
                AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')",
         )
         .bind(token_hash)

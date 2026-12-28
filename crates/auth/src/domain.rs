@@ -42,6 +42,8 @@ pub struct AuthorizeRequest {
     pub scopes: Vec<String>,
     pub state: Option<String>,
     pub code_challenge: String,
+    pub prompt: Option<String>,
+    pub login_hint: Option<String>,
 }
 
 impl AuthorizeRequest {
@@ -72,8 +74,24 @@ impl AuthorizeRequest {
             ),
             state: get("state"),
             code_challenge,
+            prompt: get("prompt").filter(|value| !value.trim().is_empty()),
+            login_hint: get("login_hint").filter(|value| !value.trim().is_empty()),
         })
     }
+}
+
+/// Whether `redirect_uri` is this instance's own web OAuth callback.
+#[must_use]
+pub fn is_first_party_callback(redirect_uri: &str, domain: &str, secure_cookies: bool) -> bool {
+    let Ok(url) = Url::parse(redirect_uri) else {
+        return false;
+    };
+    let scheme_ok = url.scheme() == "https" || (!secure_cookies && url.scheme() == "http");
+    scheme_ok
+        && url.path() == "/oauth/callback"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(domain))
 }
 
 /// Checks a registered redirect against the exact URI the client asked for.
@@ -322,5 +340,58 @@ mod tests {
         let redirect = redirect_with("https://client.test/cb", "abc123", None)
             .expect("an https redirect is allowed");
         assert_eq!(redirect, "https://client.test/cb?code=abc123");
+    }
+
+    #[test]
+    fn authorize_request_parses_prompt_and_login_hint() {
+        let query = vec![
+            ("client_id".to_owned(), "app".to_owned()),
+            (
+                "redirect_uri".to_owned(),
+                "https://nodus.example/oauth/callback".to_owned(),
+            ),
+            ("response_type".to_owned(), "code".to_owned()),
+            ("code_challenge".to_owned(), "chal".to_owned()),
+            ("code_challenge_method".to_owned(), "S256".to_owned()),
+            ("prompt".to_owned(), "login".to_owned()),
+            ("login_hint".to_owned(), "alice".to_owned()),
+        ];
+        let parsed = AuthorizeRequest::parse(&query).expect("valid authorize request");
+        assert_eq!(parsed.prompt.as_deref(), Some("login"));
+        assert_eq!(parsed.login_hint.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn first_party_callback_matches_same_origin_callback_only() {
+        assert!(is_first_party_callback(
+            "https://nodus.example/oauth/callback",
+            "nodus.example",
+            true
+        ));
+        assert!(is_first_party_callback(
+            "https://NODUS.EXAMPLE/oauth/callback",
+            "nodus.example",
+            true
+        ));
+        assert!(!is_first_party_callback(
+            "http://nodus.example/oauth/callback",
+            "nodus.example",
+            true
+        ));
+        assert!(is_first_party_callback(
+            "http://localhost/oauth/callback",
+            "localhost",
+            false
+        ));
+        assert!(!is_first_party_callback(
+            "https://other.example/oauth/callback",
+            "nodus.example",
+            true
+        ));
+        assert!(!is_first_party_callback(
+            "https://nodus.example/other",
+            "nodus.example",
+            true
+        ));
     }
 }
