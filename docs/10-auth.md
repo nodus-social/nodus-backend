@@ -1,6 +1,6 @@
 # 10 — Authentication and identity
 
-Status: design · Last revised: 2026-11-13
+Status: shipped · Last revised: 2026-12-28
 
 There are two different jobs called "auth" here, and mixing them is how a
 Mastodon-compatible server ends up with a login flow no Mastodon app can use:
@@ -110,3 +110,18 @@ not rotate the other.
 
 The OIDC discovery document is served by the provider, not by Nodus. Nodus exposes
 its own `/.well-known/oauth-authorization-server` only for the built-in mode.
+
+## Shipped extensions: invites, custom OIDC & session security
+
+- **Invitations & approvals** (`0086_invites_and_oidc.sql`): administrators can issue
+  invite tokens and approve pending registrations without switching away from the
+  built-in/OIDC account flow.
+- **Custom OIDC provider support** (`crates/auth/src/oidc.rs`, `0086_invites_and_oidc.sql`):
+  instances can configure custom OIDC issuers and link external identities to local
+  accounts via stable `sub` claims.
+- **Trusted reverse-proxy IP extraction**: real client IPs are read from forwarded
+  headers only when the peer matches `NODUS_TRUSTED_PROXIES`, preventing reverse-proxy
+  addresses from bleeding into session records or logs.
+- **Privacy-preserving session IP security** (`crates/auth/src/security.rs`,
+  `0088_session_security.sql`): sessions track privacy-preserving IP profiles to flag
+  anomalous IP/network changes and guard against suspicious session revocations.

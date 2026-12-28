@@ -4,8 +4,7 @@ A Mastodon-compatible server written in Rust: async, multi-threaded, with
 Kubernetes workers. It speaks the Mastodon client API so existing apps work, and
 serves its own server-rendered frontend from `nodus-web`.
 
-Status: **pre-alpha, milestone M0**. Nothing here is deployable yet; the repository
-starts with the design it intends to hit.
+Status: **shipped and deployed** (running behind Caddy with split role containers).
 
 Nodus backend is not affiliated with, endorsed by, or sponsored by Mastodon GmbH.
 "Mastodon" is a trademark of Mastodon GmbH and is used here only to describe
@@ -35,14 +34,26 @@ per-tenant schema, no admin API for provisioning instances.
 
 ```text
 nodus-backend/
-├── docs/                  design, kept ahead of the code
+├── docs/                  design, architecture, auth, deployment
 ├── crates/
 │   ├── core/              ids, visibility, sanitisation, pure logic (no I/O)
-│   ├── store/             sqlx, migrations, queries
-│   ├── api/               axum router: Mastodon client API + streaming
+│   ├── store/             sqlx, migrations (through 0089), queries
+│   ├── api/               axum router: Mastodon/Misskey/Nodus API, streaming, backfill
+│   ├── auth/              OAuth 2.1, custom OIDC, invites, session IP security
+│   ├── media/             media serving, processing, cluster replication
+│   ├── proto/             internal gRPC service definitions
 │   ├── federation/        ActivityPub: WebFinger, actors, inbox/outbox, delivery
-│   ├── worker/            the job runner (Kubernetes Deployment)
-│   └── server/            the binary: migrations, API, SSR mount, shutdown
+│   └── {calc,feed,mail,prune,runtime,scan,storage,telemetry,transport}/
+├── services/
+│   ├── api/               API role binary (`nodus-api`)
+│   ├── calc/              calculator role binary (`nodus-calc`)
+│   ├── docs/              OpenAPI & API documentation service (`nodus-docs`)
+│   ├── feed/              feed role binary (`nodus-feed`)
+│   ├── media/             media role binary (`nodus-media`)
+│   ├── nodus/             all-in-one umbrella binary (`nodus`)
+│   ├── propagator/        internal gRPC update propagation service (`nodus-propagator`)
+│   ├── prune/             prune role binary (`nodus-prune`)
+│   └── scan/              scan role binary (`nodus-scan`)
 └── Cargo.toml
 ```
 
@@ -55,8 +66,22 @@ remain local to the replica the client connected to.
 
 ```bash
 export DATABASE_URL=postgres://nodus:nodus@localhost:5432/nodus
-cargo run -p nodus-server          # API on :3001
-cargo run -p nodus-server-worker   # job runner, one process per replica
+cargo run -p nodus-nodus           # monolith umbrella binary
+cargo run -p nodus-api             # split API role on :3001
+```
+
+Key shipped subsystems:
+- **Auth, invites, custom OIDC & session security**: `0086_invites_and_oidc.sql`, `0088_session_security.sql`, real client IP extraction via `NODUS_TRUSTED_PROXIES`, and privacy-preserving session IP anomaly checks (`docs/10-auth.md`).
+- **Cached translations**: prunable Postgres translation cache (`0087_translations.sql`).
+- **Remote graph backfill**: persisted cursor/completion state (`0089_account_graph_backfill.sql`) with Misskey native `POST /api/users/{followers,following}` fast path (100 full user records/page), ActivityPub `OrderedCollection` fallback, diff-stop gated on initial completion, and `x-nodus-backfill: pending` header while active.
+- **Internal update propagation**: `services/propagator` and `services/docs` (OpenAPI/API docs).
+
+Verification (CI enforces `warnings = "deny"` and `RUSTFLAGS=-D warnings`; Rust edition **2021** — no `let` chains):
+
+```bash
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --lib --bins -- -D warnings
+cargo test -p nodus-server-api --lib
 ```
 
 ## Docs
