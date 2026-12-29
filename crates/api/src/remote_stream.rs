@@ -104,9 +104,15 @@ impl MisskeyChannel {
     }
 }
 
+#[derive(Clone, Debug)]
+enum StreamEvent {
+    Update(String),
+    Delete(String),
+}
+
 struct ChannelSlot {
     subscribers: usize,
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<StreamEvent>,
 }
 
 struct HostStream {
@@ -151,11 +157,25 @@ impl HostStream {
             .unwrap_or(0)
     }
 
-    fn send_status_id(&self, channel: MisskeyChannel, status_id: String) {
+    fn send_event(&self, channel: MisskeyChannel, event: StreamEvent) {
         if let Ok(guard) = self.channels.lock() {
             if let Some(slot) = guard.get(&channel) {
                 if slot.subscribers > 0 {
-                    let _ = slot.tx.send(status_id);
+                    let _ = slot.tx.send(event);
+                }
+            }
+        }
+    }
+
+    fn send_status_id(&self, channel: MisskeyChannel, status_id: String) {
+        self.send_event(channel, StreamEvent::Update(status_id));
+    }
+
+    fn broadcast_delete(&self, status_id: &str) {
+        if let Ok(guard) = self.channels.lock() {
+            for slot in guard.values() {
+                if slot.subscribers > 0 {
+                    let _ = slot.tx.send(StreamEvent::Delete(status_id.to_owned()));
                 }
             }
         }
@@ -188,7 +208,7 @@ struct StreamSubscription {
     host: String,
     channel: MisskeyChannel,
     hub: Arc<HostStream>,
-    rx: broadcast::Receiver<String>,
+    rx: broadcast::Receiver<StreamEvent>,
 }
 
 impl Drop for StreamSubscription {
@@ -353,6 +373,31 @@ fn parse_note_frame(raw: &str) -> Option<(MisskeyChannel, Value)> {
     note.is_object().then_some((channel, note))
 }
 
+/// Parses an inbound Misskey note deletion event (`noteUpdated/deleted` or
+/// `channel/noteDeleted`) into the remote note id.
+fn parse_delete_frame(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let body = value.get("body")?;
+    match value.get("type").and_then(Value::as_str)? {
+        "noteUpdated" => {
+            if body.get("type").and_then(Value::as_str) != Some("deleted") {
+                return None;
+            }
+            non_empty_str(body, "id").map(str::to_owned)
+        }
+        "channel" => {
+            if body.get("type").and_then(Value::as_str) != Some("noteDeleted") {
+                return None;
+            }
+            let inner = body.get("body")?;
+            non_empty_str(inner, "noteId")
+                .or_else(|| non_empty_str(inner, "id"))
+                .map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
 async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
     match rx {
         Some(rx) => {
@@ -499,6 +544,12 @@ async fn run_host_stream(state: AppState, host: String, hub: Arc<HostStream>) {
                                 ingest_stream_note(&state, &host, &origin, &note).await
                             {
                                 hub.send_status_id(channel, status_id);
+                            }
+                        } else if let Some(note_id) = parse_delete_frame(&text) {
+                            if let Some(deleted_id) =
+                                delete_stream_note(&state, &origin, &note_id).await
+                            {
+                                hub.broadcast_delete(&deleted_id);
                             }
                         }
                     }
@@ -763,6 +814,22 @@ async fn ingest_stream_note(
         .map(|row| row.id)
 }
 
+async fn delete_stream_note(state: &AppState, origin: &str, note_id: &str) -> Option<String> {
+    let note_uri = crate::backfill::misskey_note_uri_for_id(note_id, origin)?;
+    let pool = state.store().pool();
+    let row = statuses::by_uri(pool, &note_uri).await.ok().flatten()?;
+    if row.local {
+        return None;
+    }
+    match statuses::delete_remote(pool, &note_uri, &row.account_id).await {
+        Ok(true) => {
+            live::status_deleted(&row.account_id, &row.id, &[]);
+            Some(row.id)
+        }
+        _ => None,
+    }
+}
+
 fn seed_allowed(host: &str, channel: MisskeyChannel) -> bool {
     let Ok(mut cache) = SEED_CACHE.lock() else {
         return true;
@@ -927,7 +994,7 @@ async fn next_sse_frame(
             biased;
             () = wait_shutdown(&mut ctx.shutdown) => return None,
             recv = ctx.sub.rx.recv() => match recv {
-                Ok(status_id) => {
+                Ok(StreamEvent::Update(status_id)) => {
                     if let Ok(Some(row)) = statuses::by_id(ctx.state.store().pool(), &status_id).await {
                         if let Ok((mut items, _, _)) = crate::pages::hydrate_statuses(
                             &ctx.state,
@@ -944,6 +1011,10 @@ async fn next_sse_frame(
                             }
                         }
                     }
+                }
+                Ok(StreamEvent::Delete(status_id)) => {
+                    let frame = format!("event: delete\ndata: {status_id}\n\n");
+                    return Some((Ok(Bytes::from(frame)), ctx));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -1100,5 +1171,28 @@ mod tests {
         })
         .to_string();
         assert!(parse_note_frame(&other).is_none());
+        assert_eq!(parse_delete_frame(&other).as_deref(), Some("abc123"));
+
+        let note_updated = json!({
+            "type": "noteUpdated",
+            "body": {
+                "id": "xyz789",
+                "type": "deleted",
+                "body": { "deletedAt": "2026-12-29T20:00:00Z" }
+            }
+        })
+        .to_string();
+        assert_eq!(parse_delete_frame(&note_updated).as_deref(), Some("xyz789"));
+
+        let reacted = json!({
+            "type": "noteUpdated",
+            "body": {
+                "id": "xyz789",
+                "type": "reacted",
+                "body": { "reaction": "👍" }
+            }
+        })
+        .to_string();
+        assert!(parse_delete_frame(&reacted).is_none());
     }
 }

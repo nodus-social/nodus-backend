@@ -622,6 +622,32 @@ async fn actor_document(
     .await
 }
 
+/// Outcome of fetching a remote ActivityPub document when callers need to distinguish
+/// confirmed deletion (`404`, `410`, or `Tombstone`) from transient or policy failures.
+pub(crate) enum FetchDocument {
+    Found(Value),
+    Gone,
+    Unavailable,
+}
+
+/// Whether an ActivityPub JSON-LD document represents a deleted `Tombstone`.
+pub(crate) fn is_tombstone_document(document: &Value) -> bool {
+    document.get("type").and_then(Value::as_str) == Some("Tombstone")
+}
+
+/// Classifies a `get()` response, mapping `404`, `410`, or `Tombstone` to
+/// [`FetchDocument::Gone`] and all other failures to [`FetchDocument::Unavailable`].
+pub(crate) fn classify_document(result: ApiResult<Value>) -> FetchDocument {
+    match result {
+        Ok(document) if is_tombstone_document(&document) => FetchDocument::Gone,
+        Ok(document) => FetchDocument::Found(document),
+        Err(error) if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::GONE) => {
+            FetchDocument::Gone
+        }
+        Err(_) => FetchDocument::Unavailable,
+    }
+}
+
 /// One signed `GET` through the guard, as JSON.
 ///
 /// `host` is the host the URL must belong to; it is what the signature covers and what a
@@ -664,6 +690,12 @@ pub(crate) async fn get(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(ApiError::not_found(
             "That account was not found on its instance.",
+        ));
+    }
+    if response.status() == reqwest::StatusCode::GONE {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "That record is no longer available on its instance.",
         ));
     }
     if !response.status().is_success() {
@@ -989,5 +1021,17 @@ mod tests {
         assert!(actor_from_document(&anonymous, "alice", "remote.test").is_err());
         let plain = serde_json::json!({ "id": "http://remote.test/users/a", "type": "Person" });
         assert!(actor_from_document(&plain, "alice", "remote.test").is_err());
+    }
+
+    #[test]
+    fn tombstone_document_is_detected() {
+        assert!(is_tombstone_document(&serde_json::json!({
+            "id": "https://remote.test/notes/1",
+            "type": "Tombstone"
+        })));
+        assert!(!is_tombstone_document(&serde_json::json!({
+            "id": "https://remote.test/notes/1",
+            "type": "Note"
+        })));
     }
 }

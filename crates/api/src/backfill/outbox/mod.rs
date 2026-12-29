@@ -134,6 +134,7 @@ pub(super) async fn walk_within(
         {
             walked += 1;
             cursor = next_page(&document, actor_uri);
+            let is_first_page = walked == 1 && stored_next.is_none();
             let page_ids = ingest_page(
                 state,
                 account,
@@ -141,6 +142,7 @@ pub(super) async fn walk_within(
                 signer.as_ref(),
                 budget,
                 &mut fetches,
+                is_first_page,
             )
             .await?;
             stored += page_ids.len();

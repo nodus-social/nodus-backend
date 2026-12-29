@@ -6,7 +6,7 @@
 
 use std::time::Duration as StdDuration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use nodus_server_core::Id;
@@ -52,6 +52,35 @@ struct BoostParts<'a> {
     published: Option<&'a str>,
 }
 
+/// Safety margin before `now` when reconciling the first outbox page, preventing a race
+/// against an inbound ActivityPub delivery that has not appeared in the peer's outbox yet.
+const RECONCILE_FIRST_PAGE_GRACE_SECS: i64 = 60;
+
+/// Computes the `(after, before)` timestamp bounds for reconciling a complete outbox page
+/// against locally cached remote notes.
+pub(super) fn reconcile_window(
+    is_first_page: bool,
+    dated_notes: usize,
+    min_at: Option<DateTime<Utc>>,
+    max_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let min_at = min_at?;
+    if is_first_page {
+        let before = now - chrono::Duration::seconds(RECONCILE_FIRST_PAGE_GRACE_SECS);
+        return (min_at < before).then_some((min_at, before));
+    }
+    let max_at = max_at?;
+    (dated_notes >= 2 && min_at < max_at).then_some((min_at, max_at))
+}
+
+fn note_published_at(note: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let raw = note.get("published").and_then(Value::as_str)?;
+    let parsed = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    let max_allowed = now + chrono::Duration::days(1);
+    (parsed <= max_allowed).then_some(parsed)
+}
+
 /// Stores every item of one page, ignoring the items that fail, and returns the ids of
 /// the rows that were new.
 ///
@@ -66,17 +95,35 @@ pub(super) async fn ingest_page(
     signer: Option<&Signer>,
     budget: &Budget,
     fetches: &mut Fetches,
+    is_first_page: bool,
 ) -> ApiResult<Vec<String>> {
     // Inline notes are stored regardless; only boost targets and reply parents leave this
     // instance, and that optional work runs inside a small share of what the page left.
     let enrichment = budget.optional(ENRICHMENT_BUDGET, ENRICHMENT_RESERVE);
+    let now = Utc::now();
     let mut new_status_ids = Vec::new();
+    let mut seen_note_uris = Vec::new();
+    let mut min_published: Option<DateTime<Utc>> = None;
+    let mut max_published: Option<DateTime<Utc>> = None;
+    let mut dated_notes = 0usize;
+    let mut completed = true;
     for item in page_items(document) {
         if budget.left().is_none() {
+            completed = false;
             break;
         }
         let row = match &item {
             OutboxItem::Note(note) => {
+                if let Some(uri) = note.get("id").and_then(Value::as_str) {
+                    if !uri.is_empty() {
+                        seen_note_uris.push(uri.to_owned());
+                    }
+                }
+                if let Some(at) = note_published_at(note, now) {
+                    dated_notes += 1;
+                    min_published = Some(min_published.map_or(at, |cur| cur.min(at)));
+                    max_published = Some(max_published.map_or(at, |cur| cur.max(at)));
+                }
                 store_note(state, account, note, signer, &enrichment, fetches).await?
             }
             OutboxItem::Boost {
@@ -96,6 +143,38 @@ pub(super) async fn ingest_page(
         };
         if let Some(row) = row {
             new_status_ids.push(row.id);
+        }
+    }
+    if completed && !seen_note_uris.is_empty() {
+        if let Some((after, before)) = reconcile_window(
+            is_first_page,
+            dated_notes,
+            min_published,
+            max_published,
+            now,
+        ) {
+            match statuses::reconcile_remote_outbox_window(
+                state.store().pool(),
+                &account.id,
+                after,
+                before,
+                &seen_note_uris,
+            )
+            .await
+            {
+                Ok(deleted_ids) => {
+                    for deleted_id in deleted_ids {
+                        nodus_server_store::live::status_deleted(&account.id, &deleted_id, &[]);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        account = %account.id,
+                        %error,
+                        "outbox window reconciliation failed"
+                    );
+                }
+            }
         }
     }
     Ok(new_status_ids)
@@ -403,5 +482,51 @@ fn attributed_to(document: &Value) -> Option<&str> {
     match document.get("attributedTo")? {
         Value::String(uri) => Some(uri.as_str()),
         object => object.get("id").and_then(Value::as_str),
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_window_respects_first_page_grace_and_non_first_bounds() {
+        let now = DateTime::parse_from_rfc3339("2026-12-29T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        let t_old = DateTime::parse_from_rfc3339("2026-12-29T11:00:00Z")
+            .expect("old")
+            .with_timezone(&Utc);
+        let t_recent = DateTime::parse_from_rfc3339("2026-12-29T11:59:30Z")
+            .expect("recent")
+            .with_timezone(&Utc);
+        let t_mid = DateTime::parse_from_rfc3339("2026-12-29T11:30:00Z")
+            .expect("mid")
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            reconcile_window(true, 1, Some(t_old), Some(t_old), now),
+            Some((t_old, now - chrono::Duration::seconds(60)))
+        );
+        assert_eq!(
+            reconcile_window(true, 1, Some(t_recent), Some(t_recent), now),
+            None,
+            "first page note inside the 60s grace must not reconcile"
+        );
+        assert_eq!(reconcile_window(true, 0, None, None, now), None);
+        assert_eq!(
+            reconcile_window(false, 1, Some(t_old), Some(t_old), now),
+            None,
+            "non-first page needs at least 2 dated notes"
+        );
+        assert_eq!(
+            reconcile_window(false, 2, Some(t_old), Some(t_old), now),
+            None,
+            "identical timestamps yield an empty open window"
+        );
+        assert_eq!(
+            reconcile_window(false, 2, Some(t_old), Some(t_mid), now),
+            Some((t_old, t_mid))
+        );
     }
 }

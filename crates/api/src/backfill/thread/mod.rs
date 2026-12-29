@@ -158,12 +158,12 @@ async fn focal_status(state: &AppState, row: &StatusRow) -> ApiResult<StatusRow>
 }
 
 async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
-    let document = match parse::validated_url(focal_uri) {
-        Some(url) => crawl.fetch_json(&url).await,
-        None => None,
+    let outcome = match parse::validated_url(focal_uri) {
+        Some(url) => crawl.fetch_document(&url).await,
+        None => crate::remote::FetchDocument::Unavailable,
     };
-    match document {
-        Some(document) => {
+    match outcome {
+        crate::remote::FetchDocument::Found(document) => {
             if let Ok(Some(row)) = statuses::by_uri(crawl.state.store().pool(), focal_uri).await {
                 if let Ok(Some(author)) = crawl.state.store().account(&row.account_id).await {
                     let quote_fetch = crate::quote::QuoteFetch::Follow {
@@ -192,7 +192,33 @@ async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
             }
             walk_replies(crawl, Some(document), focal_uri).await;
         }
-        None => {
+        crate::remote::FetchDocument::Gone => {
+            let pool = crawl.state.store().pool();
+            if let Ok(Some(row)) = statuses::by_uri(pool, focal_uri).await {
+                if !row.local {
+                    match statuses::delete_remote(pool, focal_uri, &row.account_id).await {
+                        Ok(true) => {
+                            nodus_server_store::live::status_deleted(&row.account_id, &row.id, &[]);
+                            tracing::info!(
+                                status = %row.id,
+                                uri = %focal_uri,
+                                "removed remote status after origin reported gone/tombstone"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                status = %row.id,
+                                uri = %focal_uri,
+                                %error,
+                                "could not delete remote status reported gone"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        crate::remote::FetchDocument::Unavailable => {
             if misskey::parse::note_route(focal_uri).is_some() {
                 misskey::store_ancestors(crawl, focal_uri).await;
                 walk_replies(crawl, None, focal_uri).await;

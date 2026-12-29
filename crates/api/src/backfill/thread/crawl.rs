@@ -127,6 +127,39 @@ impl<'a> Crawl<'a> {
         true
     }
 
+    pub(super) async fn fetch_document(&mut self, url: &url::Url) -> remote::FetchDocument {
+        if parse::validated_url(url.as_str()).is_none() {
+            return remote::FetchDocument::Unavailable;
+        }
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return remote::FetchDocument::Unavailable;
+        };
+        if !self.begin_request() {
+            return remote::FetchDocument::Unavailable;
+        }
+        let Some(left) = self.left() else {
+            return remote::FetchDocument::Unavailable;
+        };
+        if let Ok(result) = tokio::time::timeout(
+            left,
+            remote::get(self.state, url, &host, DOCUMENT_ACCEPT, self.signer),
+        )
+        .await
+        {
+            if let Err(ref error) = result {
+                if error.is_local_refusal() {
+                    self.budget.refuse();
+                    self.truncate();
+                }
+            }
+            remote::classify_document(result)
+        } else {
+            self.budget.refuse();
+            self.truncate();
+            remote::FetchDocument::Unavailable
+        }
+    }
+
     pub(super) async fn fetch_json(&mut self, url: &url::Url) -> Option<Value> {
         parse::validated_url(url.as_str())?;
         let host = url.host_str()?.to_ascii_lowercase();

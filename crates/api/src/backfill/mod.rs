@@ -24,8 +24,8 @@ pub(crate) use boosts::{is_backfill_in_flight as is_boost_graph_backfilling, ref
 pub(crate) use graph::{is_backfill_in_flight as is_follow_list_backfilling, refresh_follow_list};
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
 pub(crate) use thread::{
-    misskey_note_document, misskey_note_uri, misskey_reply_parent_uri, prepare_thread,
-    resolve_local_emoji_url, resolve_missing_local_emojis,
+    misskey_note_document, misskey_note_uri, misskey_note_uri_for_id, misskey_reply_parent_uri,
+    prepare_thread, resolve_local_emoji_url, resolve_missing_local_emojis,
 };
 
 pub(crate) use actor::{

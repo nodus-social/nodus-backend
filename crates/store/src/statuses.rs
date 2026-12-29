@@ -715,6 +715,169 @@ pub async fn delete_remote_actor(pool: &PgPool, account_id: &str) -> Result<u64,
     Ok(u64::try_from(rows.len()).unwrap_or_default())
 }
 
+/// Soft-deletes remote public/unlisted notes of `account_id` whose `created_at` falls
+/// strictly inside `(after, before)` and whose URI is absent from `seen_uris`.
+///
+/// Used when reconciling a complete outbox page against cached rows so deleted posts on
+/// unfollowed accounts vanish without extra HTTP requests.
+pub async fn reconcile_remote_outbox_window(
+    pool: &PgPool,
+    account_id: &str,
+    after: DateTime<Utc>,
+    before: DateTime<Utc>,
+    seen_uris: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    if after >= before || seen_uris.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "UPDATE status SET deleted_at = now() \
+          WHERE account_id = $1 \
+            AND NOT local \
+            AND deleted_at IS NULL \
+            AND reblog_of_id IS NULL \
+            AND visibility IN ('public', 'unlisted') \
+            AND uri IS NOT NULL \
+            AND created_at > $2 \
+            AND created_at < $3 \
+            AND NOT (uri = ANY($4)) \
+          RETURNING id, in_reply_to_id, reblog_of_id",
+    )
+    .bind(account_id)
+    .bind(after)
+    .bind(before)
+    .bind(seen_uris)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut deleted_ids = Vec::with_capacity(rows.len());
+    for (status_id, in_reply_to_id, reblog_of_id) in &rows {
+        cleanup_deleted_status(
+            &mut tx,
+            status_id,
+            in_reply_to_id.as_deref(),
+            reblog_of_id.as_deref(),
+        )
+        .await?;
+        crate::link_previews::purge_for_status(&mut tx, status_id).await?;
+        deleted_ids.push(status_id.clone());
+    }
+    if !deleted_ids.is_empty() {
+        sqlx::query(
+            "UPDATE account SET statuses_count = GREATEST(0, statuses_count - $2) WHERE id = $1",
+        )
+        .bind(account_id)
+        .bind(i64::try_from(deleted_ids.len()).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(deleted_ids)
+}
+
+/// Soft-deletes up to `batch_limit` cached remote statuses older than `retention_days`
+/// that have no local follower, interaction, reply, boost, quote, library, attendance,
+/// mention, or notification tie.
+///
+/// Remote `account.statuses_count` is deliberately untouched because it reflects the peer's
+/// published total rather than local cache retention.
+pub async fn prune_unreferenced_remote(
+    pool: &PgPool,
+    retention_days: i64,
+    batch_limit: i64,
+) -> Result<u64, sqlx::Error> {
+    if retention_days <= 0 || batch_limit <= 0 {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "WITH stale AS ( \
+             SELECT s.id FROM status s \
+              WHERE NOT s.local \
+                AND s.deleted_at IS NULL \
+                AND s.pinned_at IS NULL \
+                AND s.created_at < now() - make_interval(days => $1::int) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM follow f \
+                      JOIN account follower ON follower.id = f.account_id \
+                     WHERE f.target_account_id = s.account_id \
+                       AND follower.local \
+                       AND f.state = 'accepted' \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM favourite fav \
+                      JOIN account a ON a.id = fav.account_id \
+                     WHERE fav.status_id = s.id AND a.local \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM bookmark b WHERE b.status_id = s.id \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status_reaction sr \
+                      JOIN account a ON a.id = sr.account_id \
+                     WHERE sr.status_id = s.id AND a.local \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status child \
+                     WHERE child.in_reply_to_id = s.id \
+                       AND child.local \
+                       AND child.deleted_at IS NULL \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status boost \
+                     WHERE boost.reblog_of_id = s.id \
+                       AND boost.local \
+                       AND boost.deleted_at IS NULL \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM library_item li WHERE li.status_id = s.id \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status_quote sq \
+                      JOIN status qs ON qs.id = sq.status_id \
+                     WHERE sq.quoted_status_id = s.id \
+                       AND qs.local \
+                       AND qs.deleted_at IS NULL \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status_attendance sa \
+                      JOIN account a ON a.id = sa.account_id \
+                     WHERE sa.status_id = s.id AND a.local \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM status_mention sm \
+                      JOIN account a ON a.id = sm.account_id \
+                     WHERE sm.status_id = s.id AND a.local \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM notification n WHERE n.status_id = s.id \
+                ) \
+              ORDER BY s.created_at ASC, s.id ASC \
+              LIMIT $2 \
+         ) \
+         UPDATE status s SET deleted_at = now() \
+           FROM stale \
+          WHERE s.id = stale.id \
+         RETURNING s.id, s.in_reply_to_id, s.reblog_of_id",
+    )
+    .bind(i32::try_from(retention_days).unwrap_or(i32::MAX))
+    .bind(batch_limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (status_id, in_reply_to_id, reblog_of_id) in &rows {
+        cleanup_deleted_status(
+            &mut tx,
+            status_id,
+            in_reply_to_id.as_deref(),
+            reblog_of_id.as_deref(),
+        )
+        .await?;
+        crate::link_previews::purge_for_status(&mut tx, status_id).await?;
+    }
+    tx.commit().await?;
+    Ok(u64::try_from(rows.len()).unwrap_or_default())
+}
+
 fn page_bounds(params: PageParams) -> (Option<String>, Option<String>, &'static str) {
     let max_id = params.max_id.map(|id| id.to_string());
     let lower_id = params.lower_bound().map(|id| id.to_string());
