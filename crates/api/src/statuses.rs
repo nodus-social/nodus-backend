@@ -45,6 +45,10 @@ pub struct CreateStatus {
     pub in_reply_to_id: Option<String>,
     #[serde(default)]
     pub media_ids: Vec<String>,
+    /// Optional group to post into; membership is required and private groups stay
+    /// visible only to their members.
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub content_type: Option<String>,
     /// Set to queue the post instead of publishing it.
@@ -164,6 +168,29 @@ pub async fn create(
     auth.require_scope("write:statuses")?;
     crate::auth::require_confirmed_email(&state, &auth.0.account.id).await?;
     let request = parse_create_request(&headers, &body)?;
+    respond_to_create(&state, &auth, request).await
+}
+
+/// The same compose path with the group fixed by the route.
+pub(crate) async fn create_in_group(
+    state: &AppState,
+    auth: &Auth,
+    headers: &HeaderMap,
+    body: &Bytes,
+    group_id: &str,
+) -> ApiResult<Response> {
+    auth.require_scope("write:statuses")?;
+    crate::auth::require_confirmed_email(state, &auth.0.account.id).await?;
+    let mut request = parse_create_request(headers, body)?;
+    request.group_id = Some(group_id.to_owned());
+    respond_to_create(state, auth, request).await
+}
+
+async fn respond_to_create(
+    state: &AppState,
+    auth: &Auth,
+    request: CreateStatus,
+) -> ApiResult<Response> {
     if let Some(at) = request.scheduled_at.as_deref() {
         let at = chrono::DateTime::parse_from_rfc3339(at.trim())
             .map_err(|_| ApiError::unprocessable("scheduled_at must be an ISO 8601 timestamp"))?
@@ -178,11 +205,35 @@ pub async fn create(
         validated(&request)?;
         validated_place(&request)?;
         validated_event(&request)?;
-        let queued = crate::schedules::store(&state, &auth.0.account.id, at, &request).await?;
+        if let Some(group_id) = request.group_id.as_deref().filter(|id| !id.is_empty()) {
+            let _ = validate_group_posting(state, &auth.0.account.id, group_id).await?;
+        }
+        let queued = crate::schedules::store(state, &auth.0.account.id, at, &request).await?;
         return Ok(Json(queued).into_response());
     }
-    let row = publish(&state, &auth.0.account.id, request).await?;
-    Ok(Json(dto(&state, &row, Some(&auth)).await?).into_response())
+    let row = publish(state, &auth.0.account.id, request).await?;
+    Ok(Json(dto(state, &row, Some(auth)).await?).into_response())
+}
+
+/// Confirms the author may post into the group, answering whether non-group followers
+/// should receive the post through federation.
+async fn validate_group_posting(
+    state: &AppState,
+    account_id: &str,
+    group_id: &str,
+) -> ApiResult<bool> {
+    let group = nodus_server_store::groups::by_id(state.store().pool(), Some(account_id), group_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    if group.viewer_role.is_none() {
+        if group.visibility == "private" {
+            return Err(ApiError::not_found("Record not found"));
+        }
+        return Err(ApiError::forbidden(
+            "You must be a member of this group to post",
+        ));
+    }
+    Ok(group.visibility == "public")
 }
 
 /// Reads a compose request from JSON or Mastodon's bracket form encoding.
@@ -275,6 +326,10 @@ fn truthy(value: &str) -> bool {
 ///
 /// Kept apart from [`create`] because the scheduler publishes posts that no request asked
 /// for, and both paths must apply exactly the same rules.
+#[expect(
+    clippy::too_many_lines,
+    reason = "assembles a post from optional fields and writes it in one path"
+)]
 pub(crate) async fn publish(
     state: &AppState,
     account_id: &str,
@@ -284,7 +339,20 @@ pub(crate) async fn publish(
     let poll = validated_poll(&request)?;
     let place = validated_place(&request)?;
     let event = validated_event(&request)?;
-    let details = StatusDetails { place, event };
+    let group_id = request
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let deliver_create = match group_id {
+        Some(group_id) => validate_group_posting(state, account_id, group_id).await?,
+        None => true,
+    };
+    let details = StatusDetails {
+        place,
+        event,
+        group_id: group_id.map(ToOwned::to_owned),
+    };
     let text = request.status.trim();
     let media_ids = validate_media(state, account_id, &request.media_ids).await?;
     let requested_sensitive = request.sensitive.unwrap_or(false);
@@ -383,7 +451,9 @@ pub(crate) async fn publish(
     // The post exists and is visible here; telling the peers is somebody else's job, so a
     // peer that is down cannot fail the post itself.
     crate::link_preview::schedule_for_row(state, &row);
-    crate::outbox::deliver_create(state, account_id, &row).await;
+    if deliver_create {
+        crate::outbox::deliver_create(state, account_id, &row).await;
+    }
     Ok(row)
 }
 
@@ -874,6 +944,13 @@ pub async fn reblog(
 ) -> ApiResult<Json<StatusDto>> {
     auth.require_scope("write:statuses")?;
     let original = visible_status(&state, Some(&auth), &id).await?;
+    if let Some(group_id) = original.group_id.as_deref() {
+        if !nodus_server_store::groups::group_visible_to(state.store().pool(), group_id, None)
+            .await?
+        {
+            return Err(ApiError::unprocessable("This status cannot be boosted"));
+        }
+    }
     let (row, created) =
         nodus_server_store::statuses::reblog_status(state.store().pool(), &auth.0.account.id, &id)
             .await?
@@ -1190,6 +1267,7 @@ pub async fn account_statuses(
         filters,
         sort,
         query.offset,
+        viewer,
     )
     .await?;
     let (items_rows, next_max_id, next_offset) = if !filters.any_active()
@@ -1676,6 +1754,13 @@ pub(crate) async fn can_view_for_viewer(
     // as a timeline row; a local row's author is checked by the store predicate above.
     if crate::visibility::status_domain_blocked(state, row, viewer_id).await? {
         return Ok(false);
+    }
+    if let Some(group_id) = row.group_id.as_deref() {
+        if !nodus_server_store::groups::group_visible_to(state.store().pool(), group_id, viewer_id)
+            .await?
+        {
+            return Ok(false);
+        }
     }
     if row.visibility == "public" || row.visibility == "unlisted" {
         return Ok(true);

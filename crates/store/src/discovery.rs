@@ -99,6 +99,7 @@ pub async fn search_statuses(
     let bare = trimmed.trim_start_matches('#');
     let tag_pattern =
         (!bare.is_empty() && !bare.contains(char::is_whitespace)).then(|| format!("%{bare}%"));
+    let group_visible = crate::groups::status_group_visible_clause("s", "$2::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -106,6 +107,7 @@ pub async fn search_statuses(
             AND (s.content ILIKE $1 OR ($4::text IS NOT NULL AND EXISTS ( \
                   SELECT 1 FROM status_tag t \
                    WHERE t.status_id = s.id AND t.tag::text ILIKE $4))) \
+            AND {group_visible} \
             AND (s.visibility IN ('public', 'unlisted') OR s.account_id = $2) \
           ORDER BY ($4::text IS NOT NULL AND EXISTS ( \
                       SELECT 1 FROM status_tag t \
@@ -147,17 +149,20 @@ pub async fn search_tags(
     limit: i64,
 ) -> Result<Vec<TagCount>, sqlx::Error> {
     let pattern = format!("%{}%", term.trim_start_matches('#'));
-    sqlx::query_as::<_, TagCount>(
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let sql = format!(
         "SELECT t.tag::text AS name, COUNT(*)::bigint AS uses, \
                 COUNT(DISTINCT s.account_id)::bigint AS accounts \
            FROM status_tag t JOIN status s ON s.id = t.status_id \
           WHERE s.deleted_at IS NULL AND t.tag::text ILIKE $1 \
-          GROUP BY t.tag ORDER BY uses DESC, name ASC LIMIT $2",
-    )
-    .bind(pattern)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+            AND {group_visible} \
+          GROUP BY t.tag ORDER BY uses DESC, name ASC LIMIT $2"
+    );
+    sqlx::query_as::<_, TagCount>(&sql)
+        .bind(pattern)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 /// The tags trending right now, by distinct authors rather than raw uses.
@@ -165,27 +170,33 @@ pub async fn search_tags(
 /// Distinct authors is the difference between "trending" and "one person posting the
 /// same tag forty times", so it is also the sort key.
 pub async fn trending_tags(pool: &PgPool, limit: i64) -> Result<Vec<TagCount>, sqlx::Error> {
-    sqlx::query_as::<_, TagCount>(
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let sql = format!(
         "SELECT t.tag::text AS name, COUNT(*)::bigint AS uses, \
                 COUNT(DISTINCT s.account_id)::bigint AS accounts \
            FROM status_tag t JOIN status s ON s.id = t.status_id \
           WHERE s.deleted_at IS NULL AND s.visibility = 'public' \
+            AND {group_visible} \
             AND s.created_at > now() - interval '7 days' \
           GROUP BY t.tag \
          HAVING COUNT(DISTINCT s.account_id) > 1 \
-          ORDER BY accounts DESC, uses DESC, name ASC LIMIT $1",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+          ORDER BY accounts DESC, uses DESC, name ASC LIMIT $1"
+    );
+    sqlx::query_as::<_, TagCount>(&sql)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 /// The statuses trending right now, by engagement in the last week.
 pub async fn trending_statuses(pool: &PgPool, limit: i64) -> Result<Vec<StatusRow>, sqlx::Error> {
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
           WHERE s.deleted_at IS NULL AND s.reblog_of_id IS NULL \
-            AND s.visibility = 'public' AND s.created_at > now() - interval '7 days' \
+            AND s.visibility = 'public' \
+            AND {group_visible} \
+            AND s.created_at > now() - interval '7 days' \
           ORDER BY (s.favourites_count * 2 + s.reblogs_count * 3 + s.replies_count) DESC, s.id DESC \
           LIMIT $1"
     );

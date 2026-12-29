@@ -36,6 +36,8 @@ pub struct ScheduledParams {
     #[serde(default)]
     pub in_reply_to_id: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub language: Option<String>,
     /// Kept as the nested shape so a scheduled poll round-trips through the queue.
     #[serde(default)]
@@ -66,6 +68,7 @@ impl ScheduledStatusDto {
                 spoiler_text: String::new(),
                 media_ids: Vec::new(),
                 in_reply_to_id: None,
+                group_id: None,
                 language: None,
                 poll: None,
                 place: None,
@@ -128,6 +131,7 @@ pub(crate) async fn store(
         spoiler_text: request.spoiler_text.clone().unwrap_or_default(),
         media_ids: request.media_ids.clone(),
         in_reply_to_id: request.in_reply_to_id.clone(),
+        group_id: request.group_id.clone().filter(|value| !value.is_empty()),
         language: request.language.clone().filter(|value| !value.is_empty()),
         poll: request.poll.clone(),
         place: request.place.clone(),
@@ -176,6 +180,7 @@ pub async fn publish_due(state: &AppState) -> ApiResult<usize> {
             language: params.language,
             in_reply_to_id: params.in_reply_to_id,
             media_ids: params.media_ids,
+            group_id: params.group_id,
             content_type: None,
             scheduled_at: None,
             poll: params.poll,

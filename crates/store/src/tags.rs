@@ -11,16 +11,16 @@ use crate::discovery::TagCount;
 
 /// One tag with its use counts, or `None` when no live post carries it.
 pub async fn tag(pool: &PgPool, name: &str) -> Result<Option<TagCount>, sqlx::Error> {
-    sqlx::query_as(
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let sql = format!(
         "SELECT t.tag::text AS name, COUNT(*)::bigint AS uses, \
                 COUNT(DISTINCT s.account_id)::bigint AS accounts \
            FROM status_tag t JOIN status s ON s.id = t.status_id \
           WHERE s.deleted_at IS NULL AND t.tag = $1::citext \
-          GROUP BY t.tag",
-    )
-    .bind(name)
-    .fetch_optional(pool)
-    .await
+            AND {group_visible} \
+          GROUP BY t.tag"
+    );
+    sqlx::query_as(&sql).bind(name).fetch_optional(pool).await
 }
 
 /// Whether `account_id` follows `name`.

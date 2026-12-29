@@ -668,6 +668,9 @@ async fn visible_rows(
 /// need the audience check, and paying its two reads for a public thread would make the
 /// page's cost grow with its length.
 async fn row_visible(state: &AppState, viewer: Option<&str>, row: &StatusRow) -> ApiResult<bool> {
+    if row.group_id.is_some() {
+        return crate::statuses::can_view_for_viewer(state, viewer, row).await;
+    }
     if row.visibility == "public" || row.visibility == "unlisted" {
         return Ok(true);
     }

@@ -461,6 +461,8 @@ pub struct StatusDto {
     pub sensitive: bool,
     pub spoiler_text: String,
     pub visibility: String,
+    /// The feed group this status was posted into, or `null` for an ordinary post.
+    pub group_id: Option<String>,
     pub language: Option<String>,
     pub uri: String,
     pub url: Option<String>,
@@ -736,6 +738,7 @@ impl StatusDto {
             sensitive: effective_sensitive(row.sensitive, account, !media.is_empty()),
             spoiler_text: row.spoiler_text.clone(),
             visibility: row.visibility.clone(),
+            group_id: row.group_id.clone(),
             language: row.language.clone(),
             uri,
             url: Some(url),

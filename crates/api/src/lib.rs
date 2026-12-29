@@ -28,6 +28,7 @@ mod emoji;
 pub mod error;
 pub mod filters;
 pub mod follow_requests;
+pub mod groups;
 pub mod guard;
 pub mod highlights;
 pub mod home;
@@ -218,6 +219,7 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(suggestions::router())
         .merge(libraries::router())
         .merge(lists::router())
+        .merge(groups::router())
         .merge(highlights::router())
         .merge(schedules::router())
         .merge(sessions::router())

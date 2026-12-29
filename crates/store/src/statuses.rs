@@ -32,11 +32,12 @@ pub struct EventWindow {
     pub end_time: Option<DateTime<Utc>>,
 }
 
-/// The optional place and event metadata a status is written with.
+/// The optional place, event and group metadata a status is written with.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatusDetails {
     pub place: Option<StatusPlace>,
     pub event: Option<EventWindow>,
+    pub group_id: Option<String>,
 }
 
 /// What one account answered about an event.
@@ -93,6 +94,8 @@ pub struct StatusRow {
     pub in_reply_to_id: Option<String>,
     pub in_reply_to_account_id: Option<String>,
     pub reblog_of_id: Option<String>,
+    /// The group this status belongs to, when it was posted into one.
+    pub group_id: Option<String>,
     pub language: Option<String>,
     pub local: bool,
     pub edited_at: Option<DateTime<Utc>>,
@@ -129,7 +132,7 @@ pub struct StatusRow {
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
-     s.reblog_of_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.created_at, \
+     s.reblog_of_id, s.group_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count, \
      s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
      s.remote_counts_at, s.remote_counts_failed, s.remote_reactions, \
@@ -743,6 +746,7 @@ pub async fn public_page(
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -757,6 +761,7 @@ pub async fn public_page(
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                            AND m.action IN ('silence', 'suspend') \
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           AND {group_visible} \
            AND ($5::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_block d \
                            WHERE d.account_id = $5 AND d.host = a.domain)) \
            AND ($1::text IS NULL OR s.id < $1) \
@@ -787,6 +792,7 @@ pub async fn account_page(
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -794,6 +800,7 @@ pub async fn account_page(
            AND s.quarantined_at IS NULL \
            AND a.deleted_at IS NULL \
            AND s.visibility IN ('public', 'unlisted') \
+           AND {group_visible} \
            AND NOT EXISTS (SELECT 1 FROM domain_pause p JOIN account a ON a.id = s.account_id \
                             WHERE p.domain = a.domain \
                               AND (p.expires_at IS NULL OR p.expires_at > now())) \
@@ -898,6 +905,7 @@ pub async fn account_statuses_page(
     filters: ProfileFilters,
     sort: ProfileSort,
     offset: Option<u32>,
+    viewer: Option<&str>,
 ) -> Result<FilteredStatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
@@ -905,6 +913,7 @@ pub async fn account_statuses_page(
 
     if !use_offset {
         let (max_id, lower_id, order) = page_bounds(params);
+        let group_visible = crate::groups::status_group_visible_clause("s", "$10::text");
         let sql = format!(
             "SELECT {STATUS_COLUMNS} FROM status s \
                JOIN account a ON a.id = s.account_id \
@@ -912,6 +921,7 @@ pub async fn account_statuses_page(
                AND s.quarantined_at IS NULL \
                AND a.deleted_at IS NULL \
                AND s.visibility IN ('public', 'unlisted') \
+               AND {group_visible} \
                AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                                AND (p.expires_at IS NULL OR p.expires_at > now())) \
                AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -937,6 +947,7 @@ pub async fn account_statuses_page(
             .bind(filters.exclude_reblogs)
             .bind(filters.only_media)
             .bind(filters.pinned)
+            .bind(viewer)
             .fetch_all(pool)
             .await?;
         let page = finish(rows, size);
@@ -960,6 +971,7 @@ pub async fn account_statuses_page(
                       s.remote_reblogs_count, s.reblogs_count) DESC, s.id DESC"
         }
     };
+    let group_visible = crate::groups::status_group_visible_clause("s", "$9::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -968,6 +980,7 @@ pub async fn account_statuses_page(
            AND s.quarantined_at IS NULL \
            AND a.deleted_at IS NULL \
            AND s.visibility IN ('public', 'unlisted') \
+           AND {group_visible} \
            AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                            AND (p.expires_at IS NULL OR p.expires_at > now())) \
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -990,6 +1003,7 @@ pub async fn account_statuses_page(
         .bind(filters.exclude_reblogs)
         .bind(filters.only_media)
         .bind(filters.pinned)
+        .bind(viewer)
         .fetch_all(pool)
         .await?;
     let next_offset = if rows.len() > limit {
@@ -1067,6 +1081,7 @@ async fn profile_rows<'e>(
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1075,6 +1090,7 @@ async fn profile_rows<'e>(
            AND s.quarantined_at IS NULL \
            AND a.suspended_at IS NULL \
            AND a.deleted_at IS NULL \
+           AND {group_visible} \
            AND NOT EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
                            AND b.severity = 'suspend') \
            AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
@@ -1157,6 +1173,7 @@ pub async fn home_page(
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "$1");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM timeline_entry e \
            JOIN status s ON s.id = e.status_id \
@@ -1164,6 +1181,7 @@ pub async fn home_page(
           WHERE e.account_id = $1 AND e.kind = 'home' AND s.deleted_at IS NULL \
             AND s.quarantined_at IS NULL \
             AND s.visibility <> 'direct' \
+            AND {group_visible} \
             AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
             AND a.deleted_at IS NULL \
             AND NOT EXISTS (SELECT 1 FROM account_domain_block d \
@@ -1188,6 +1206,7 @@ pub async fn home_page(
                      AND a2.followers_count >= $5) \
             AND s.deleted_at IS NULL AND s.quarantined_at IS NULL \
             AND s.visibility <> 'direct' \
+            AND {group_visible} \
             AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
             AND a.deleted_at IS NULL \
             AND NOT EXISTS (SELECT 1 FROM account_domain_block d \
@@ -1237,6 +1256,7 @@ pub async fn list_page(
     }
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "$1");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1244,6 +1264,7 @@ pub async fn list_page(
          WHERE s.deleted_at IS NULL \
            AND s.quarantined_at IS NULL \
            AND s.visibility <> 'direct' \
+           AND {group_visible} \
            AND (s.visibility IN ('public', 'unlisted') \
                 OR EXISTS (SELECT 1 FROM follow f WHERE f.account_id = $1 \
                             AND f.target_account_id = s.account_id \
@@ -1285,12 +1306,14 @@ pub async fn tag_page(
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
            JOIN status_tag t ON t.status_id = s.id \
          WHERE t.tag = $1::citext AND s.deleted_at IS NULL \
            AND s.visibility = 'public' \
+           AND {group_visible} \
            AND s.quarantined_at IS NULL \
            AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
            AND a.deleted_at IS NULL \
@@ -1380,12 +1403,14 @@ pub async fn home_rows(
     account_id: &str,
     ids: &[String],
 ) -> Result<Vec<StatusRow>, sqlx::Error> {
+    let group_visible = crate::groups::status_group_visible_clause("s", "$1");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
           WHERE s.id = ANY($2) AND s.deleted_at IS NULL \
             AND s.quarantined_at IS NULL \
             AND s.visibility <> 'direct' \
+            AND {group_visible} \
             AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
             AND a.deleted_at IS NULL \
             AND NOT EXISTS (SELECT 1 FROM account_domain_block d \
@@ -1664,8 +1689,8 @@ async fn insert_row_with_details(
         "INSERT INTO status (id, account_id, content, content_html, content_source, \
                              content_format, spoiler_text, visibility, sensitive, \
                              in_reply_to_id, in_reply_to_account_id, reblog_of_id, \
-                             language, local, place, event_start_time, event_end_time) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, $14, $15, $16) \
+                             language, local, place, event_start_time, event_end_time, group_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, $14, $15, $16, $17) \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     sqlx::query_as::<_, StatusRow>(&sql)
@@ -1685,6 +1710,7 @@ async fn insert_row_with_details(
         .bind(details.place.as_ref().map(|place| Json(place.clone())))
         .bind(details.event.map(|event| event.start_time))
         .bind(details.event.and_then(|event| event.end_time))
+        .bind(details.group_id.as_deref())
         .fetch_one(conn)
         .await
 }
@@ -1754,7 +1780,7 @@ async fn cleanup_deleted_status(
 /// `RETURNING` cannot carry the `s.` alias the page queries use.
 pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
      content_source, content_format, spoiler_text, visibility, sensitive, in_reply_to_id, in_reply_to_account_id, \
-     reblog_of_id, language, local, edited_at, quarantined_at, pinned_at, created_at, \
+     reblog_of_id, group_id, language, local, edited_at, quarantined_at, pinned_at, created_at, \
      favourites_count, reblogs_count, replies_count, \
      remote_favourites_count, remote_reblogs_count, remote_replies_count, \
      remote_counts_at, remote_counts_failed, remote_reactions, \
@@ -2362,14 +2388,17 @@ pub async fn public_status_ids(
     if status_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM status \
-          WHERE id = ANY($1) AND deleted_at IS NULL AND quarantined_at IS NULL \
-            AND visibility IN ('public', 'unlisted')",
-    )
-    .bind(status_ids)
-    .fetch_all(pool)
-    .await?;
+    let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let sql = format!(
+        "SELECT s.id FROM status s \
+          WHERE s.id = ANY($1) AND s.deleted_at IS NULL AND s.quarantined_at IS NULL \
+            AND s.visibility IN ('public', 'unlisted') \
+            AND {group_visible}"
+    );
+    let rows: Vec<(String,)> = sqlx::query_as(&sql)
+        .bind(status_ids)
+        .fetch_all(pool)
+        .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -2382,7 +2411,8 @@ async fn hidden_status_ids_with(
     if status_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows: Vec<(String,)> = sqlx::query_as(
+    let group_visible = crate::groups::status_group_visible_clause("s", "$2::text");
+    let sql = format!(
         "SELECT s.id FROM status s JOIN account a ON a.id = s.account_id \
           WHERE s.id = ANY($1) AND ( \
                 s.deleted_at IS NOT NULL OR s.quarantined_at IS NOT NULL \
@@ -2405,13 +2435,15 @@ async fn hidden_status_ids_with(
                           AND m.action = 'silence' \
                           AND (m.expires_at IS NULL OR m.expires_at > now())) \
              )) \
-          )",
-    )
-    .bind(status_ids)
-    .bind(viewer)
-    .bind(include_silenced)
-    .fetch_all(pool)
-    .await?;
+             OR NOT {group_visible} \
+          )"
+    );
+    let rows: Vec<(String,)> = sqlx::query_as(&sql)
+        .bind(status_ids)
+        .bind(viewer)
+        .bind(include_silenced)
+        .fetch_all(pool)
+        .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 

@@ -429,6 +429,13 @@ async fn note(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
     {
         return Err(ApiError::not_found("Record not found"));
     }
+    if let Some(group_id) = row.group_id.as_deref() {
+        if !nodus_server_store::groups::group_visible_to(state.store().pool(), group_id, None)
+            .await?
+        {
+            return Err(ApiError::not_found("Record not found"));
+        }
+    }
     let account = state
         .store()
         .account(&row.account_id)
@@ -2539,6 +2546,7 @@ fn note_details(note: &Note) -> StatusDetails {
     StatusDetails {
         place: note.extra.get("location").and_then(place_from_value),
         event: event_from_extra(note.extra.get("startTime"), note.extra.get("endTime")),
+        group_id: None,
     }
 }
 
@@ -4891,6 +4899,7 @@ mod tests {
                     start_time,
                     end_time: Some(end_time),
                 }),
+                group_id: None,
             };
             let row = statuses::create_with_details(
                 store.pool(),

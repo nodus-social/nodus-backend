@@ -212,6 +212,7 @@ async fn pinned_filter_narrows_profile_and_account_status_pages(pool: PgPool) {
         pinned_filters,
         ProfileSort::Newest,
         None,
+        None,
     )
     .await
     .expect("pinned account statuses page");
