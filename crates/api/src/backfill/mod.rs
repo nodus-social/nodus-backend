@@ -12,6 +12,7 @@
 //! account read twice is never stored twice.
 
 mod actor;
+mod boosts;
 mod graph;
 mod misskey;
 mod outbox;
@@ -19,9 +20,13 @@ mod outbox;
 mod tests;
 mod thread;
 
+pub(crate) use boosts::{is_backfill_in_flight as is_boost_graph_backfilling, refresh_boost_graph};
 pub(crate) use graph::{is_backfill_in_flight as is_follow_list_backfilling, refresh_follow_list};
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
-pub(crate) use thread::prepare_thread;
+pub(crate) use thread::{
+    misskey_note_document, misskey_note_uri, misskey_reply_parent_uri, prepare_thread,
+    resolve_local_emoji_url, resolve_missing_local_emojis,
+};
 
 pub(crate) use actor::{
     actor_extra_details, actor_profile_details, changed_profile_details, collection_total,
@@ -79,7 +84,11 @@ pub(crate) async fn refresh_metadata(
     // A profile already backfilled once answers from storage while a stale copy is
     // revalidated in the background; a profile never read still waits for the peer so the
     // first view is not an empty shell.
-    if account.domain.is_some() && account.remote_backfill_at.is_some() && profile_due(&account) {
+    if account.domain.is_some()
+        && account.remote_backfill_at.is_some()
+        && profile_due(&account)
+        && !crate::roles::roles_need_upgrade(&account.roles)
+    {
         let state = state.clone();
         let stale_account = account.clone();
         tokio::spawn(async move {
@@ -306,6 +315,45 @@ pub(crate) async fn publish_backfilled_statuses(
     }
 }
 
+/// Walks one bounded synchronous outbox step when a reader paginates past stored rows
+/// while the remote outbox still has a next cursor.
+pub(crate) async fn walk_outbox_step(
+    state: &AppState,
+    account: &AccountRow,
+    want: u32,
+) -> ApiResult<AccountRow> {
+    if !outbox_pending(account) {
+        return Ok(account.clone());
+    }
+    let gate = state
+        .remote_budget()
+        .single_flight(&format!("outbox:{}", account.id));
+    let budget = Budget::start(StdDuration::from_secs(3));
+    let Some(left) = budget.left() else {
+        return Ok(account.clone());
+    };
+    let Ok(_flight) = tokio::time::timeout(left, gate.lock_owned()).await else {
+        return Ok(account.clone());
+    };
+    let Some(current) = state.store().account(&account.id).await? else {
+        return Ok(account.clone());
+    };
+    if !outbox_pending(&current) {
+        return Ok(current);
+    }
+    match outbox::walk_within(state, &current, want, &budget).await {
+        Ok(outcome) => Ok(outcome.account),
+        Err(error) => {
+            tracing::warn!(
+                account = %current.id,
+                message = error.message(),
+                "synchronous outbox step failed"
+            );
+            Ok(current)
+        }
+    }
+}
+
 /// Finishes a profile page: adds the remote cursor when the local page has none, and
 /// refuses an empty first page for an account whose posts could not be fetched.
 ///
@@ -339,6 +387,12 @@ pub(crate) async fn finish_page(
     }
     if is_first_page(&params) && !hidden_by_moderation(state, account).await {
         missing_posts_error(account)?;
+    }
+    if page.items.is_empty() && params.max_id.is_some() && account.remote_outbox_next.is_some() {
+        return Ok(StatusPage {
+            items: page.items,
+            next_max_id: params.max_id.map(|id| id.to_string()),
+        });
     }
     Ok(page)
 }
@@ -454,14 +508,15 @@ pub(crate) async fn signer(state: &AppState) -> Option<Signer> {
         .map(|(username, uri, key)| Signer::new(state.instance(), &username, uri.as_deref(), &key))
 }
 
-/// Reads the roles/tags a Misskey account publishes in `users/show`.
+/// Reads the roles/tags and avatar decorations a Misskey account publishes in `users/show`.
 ///
 /// Used by refresh paths outside the full profile backfill. `None` when the peer did not
-/// answer or the answer carried neither role list, so the caller preserves what is stored.
+/// answer; each inner `Option` is `None` when the answer omitted that list so the caller
+/// preserves what is stored.
 pub(crate) async fn misskey_roles(
     state: &AppState,
     account: &AccountRow,
-) -> Option<serde_json::Value> {
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
     let actor_uri = account.uri.as_deref()?;
     let actor = same_origin_url(actor_uri, actor_uri)?;
     let host = actor.host_str()?.to_ascii_lowercase();
@@ -471,7 +526,7 @@ pub(crate) async fn misskey_roles(
     let origin = actor.origin().ascii_serialization();
     let signer = signer(state).await;
     let budget = Budget::start(REQUEST_BUDGET);
-    let shown = misskey::show_user(
+    let mut shown = misskey::show_user(
         state,
         &origin,
         &host,
@@ -480,7 +535,15 @@ pub(crate) async fn misskey_roles(
         &budget,
     )
     .await?;
-    shown.roles.as_deref().map(crate::roles::stored)
+    if let Some(ref mut roles) = shown.roles {
+        crate::roles::populate_icon_blurhashes(state, roles, &budget).await;
+    }
+    let roles = shown.roles.as_deref().map(crate::roles::stored);
+    let decorations = shown
+        .avatar_decorations
+        .as_deref()
+        .map(crate::roles::stored_decorations);
+    Some((roles, decorations))
 }
 
 /// The wall-clock budget one request may spend talking to a peer.

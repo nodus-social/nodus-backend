@@ -139,7 +139,7 @@ fn parse_target_with(raw: &str, insecure: &[String]) -> Option<Target> {
             host,
         });
     }
-    let without_prefix = trimmed.trim_start_matches('@');
+    let without_prefix = strip_acct_prefix(trimmed).trim_start_matches('@');
     let (user, host) = without_prefix.rsplit_once('@')?;
     let host = host.to_ascii_lowercase();
     if !valid_user(user) || !valid_host(&host) {
@@ -149,6 +149,29 @@ fn parse_target_with(raw: &str, insecure: &[String]) -> Option<Target> {
         user: user.to_owned(),
         host,
     })
+}
+
+fn strip_acct_prefix(raw: &str) -> &str {
+    if raw
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acct:"))
+    {
+        &raw[5..]
+    } else {
+        raw
+    }
+}
+
+/// Extracts `user` from a profile URL whose path is `/@{user}` (optional trailing `/`,
+/// no extra path segments, query, or fragment).
+fn profile_link_user(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let user = parsed.path().strip_prefix("/@")?;
+    let user = user.strip_suffix('/').unwrap_or(user);
+    valid_user(user).then(|| user.to_owned())
 }
 
 /// A host we are willing to connect to: a name, never an address literal.
@@ -301,6 +324,80 @@ pub(crate) async fn client_for(url: &url::Url) -> ApiResult<reqwest::Client> {
 /// The scheme and port come from `url`, never from a constant: a named plain-http peer is
 /// dialled on the port its target names, and the address pinned for the SSRF guard is the
 /// one resolved for that same port. For an `https` target this is 443 as before.
+/// Resolves `host:port` and returns the first SSRF-safe public address (or an address
+/// on a host explicitly allowlisted in `NODUS_TRUSTED_PRIVATE_HOSTS`).
+pub(crate) async fn resolve_public_addr(host: &str, port: u16) -> ApiResult<std::net::SocketAddr> {
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| unreachable(host))?
+        .collect();
+    let trusted = trusted_private_hosts()
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host));
+    addrs
+        .iter()
+        .find(|addr| {
+            trusted
+                || match addr.ip() {
+                    IpAddr::V4(v4) => !is_disallowed_ipv4(v4),
+                    IpAddr::V6(v6) => !is_disallowed_ipv6(v6),
+                }
+        })
+        .copied()
+        .ok_or_else(|| unreachable(host))
+}
+
+/// Validates a remote instance hostname supplied for live streaming.
+///
+/// Accepts a bare domain or `https://domain/` and rejects IP literals, ports, paths,
+/// credentials, `localhost`, and this instance's own domain.
+pub(crate) fn validate_remote_stream_host(raw: &str, own_domain: &str) -> ApiResult<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    let host = stripped.trim_end_matches('/');
+    if host.is_empty()
+        || host.len() > 253
+        || host.contains('/')
+        || host.contains('@')
+        || host.contains(':')
+        || host.contains('?')
+        || host.contains('#')
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.parse::<IpAddr>().is_ok()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || host.split('.').any(|label| {
+            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+        })
+    {
+        return Err(ApiError::unprocessable("Invalid remote instance host."));
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.eq_ignore_ascii_case("local"))
+    {
+        return Err(ApiError::unprocessable(
+            "Local addresses cannot be streamed.",
+        ));
+    }
+    let own = own_domain.trim().to_ascii_lowercase();
+    if !own.is_empty() && host == own {
+        return Err(ApiError::unprocessable(
+            "Use the local timeline for this instance.",
+        ));
+    }
+    Ok(host.to_owned())
+}
+
 async fn client_for_with(url: &url::Url, timeout: Duration) -> ApiResult<reqwest::Client> {
     let host = url
         .host_str()
@@ -313,24 +410,7 @@ async fn client_for_with(url: &url::Url, timeout: Duration) -> ApiResult<reqwest
         warn_insecure_peer(&host);
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| unreachable(&host))?
-        .collect();
-    let trusted = trusted_private_hosts()
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host));
-    let address = addrs
-        .iter()
-        .find(|addr| {
-            trusted
-                || match addr.ip() {
-                    IpAddr::V4(v4) => !is_disallowed_ipv4(v4),
-                    IpAddr::V6(v6) => !is_disallowed_ipv6(v6),
-                }
-        })
-        .copied()
-        .ok_or_else(|| unreachable(&host))?;
+    let address = resolve_public_addr(&host, port).await?;
     reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(USER_AGENT)
@@ -383,22 +463,38 @@ const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// the target of a redirect was never checked. Every failure is `None`, because a media
 /// host that is down is not a reason to refuse a post; it only means we cannot look.
 pub(crate) async fn fetch_media_bytes(url: &str) -> Option<Vec<u8>> {
-    fetch_media_bytes_inner(None, url).await
+    fetch_media_bytes_inner(None, url, MEDIA_FETCH_MAX, MEDIA_FETCH_TIMEOUT).await
 }
 
 /// The same media read, charged to the request-triggered outbound budget.
 pub(crate) async fn fetch_media_bytes_guarded(state: &AppState, url: &str) -> Option<Vec<u8>> {
-    fetch_media_bytes_inner(Some(state), url).await
+    fetch_media_bytes_inner(Some(state), url, MEDIA_FETCH_MAX, MEDIA_FETCH_TIMEOUT).await
 }
 
-async fn fetch_media_bytes_inner(state: Option<&AppState>, url: &str) -> Option<Vec<u8>> {
+/// Reads a remote attachment with a caller-supplied byte limit and timeout, charged to
+/// the request-triggered outbound budget.
+pub(crate) async fn fetch_media_bytes_capped(
+    state: &AppState,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    fetch_media_bytes_inner(Some(state), url, max_bytes, timeout).await
+}
+
+async fn fetch_media_bytes_inner(
+    state: Option<&AppState>,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let _permit = match state {
         Some(state) => Some(state.remote_budget().acquire(&host).await?),
         None => None,
     };
-    let client = match client_for(&parsed).await {
+    let client = match client_for_with(&parsed, timeout).await {
         Ok(client) => client,
         Err(error) => {
             tracing::debug!(%host, message = error.message(), "refused a media fetch");
@@ -408,7 +504,7 @@ async fn fetch_media_bytes_inner(state: Option<&AppState>, url: &str) -> Option<
     let request = client
         .get(url)
         .header(reqwest::header::ACCEPT, "image/*, video/*, */*;q=0.1");
-    let mut response = match tokio::time::timeout(MEDIA_FETCH_TIMEOUT, request.send()).await {
+    let mut response = match tokio::time::timeout(timeout, request.send()).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::debug!(%url, %error, "media fetch failed");
@@ -423,13 +519,13 @@ async fn fetch_media_bytes_inner(state: Option<&AppState>, url: &str) -> Option<
         tracing::debug!(%url, status = %response.status(), "media host refused the read");
         return None;
     }
-    if response.content_length().unwrap_or(0) > MEDIA_FETCH_MAX as u64 {
+    if response.content_length().unwrap_or(0) > max_bytes as u64 {
         tracing::debug!(%url, "media is larger than the check will read");
         return None;
     }
     let mut bytes: Vec<u8> = Vec::new();
     loop {
-        let chunk = match tokio::time::timeout(MEDIA_FETCH_TIMEOUT, response.chunk()).await {
+        let chunk = match tokio::time::timeout(timeout, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
             Ok(Err(error)) => {
@@ -441,7 +537,7 @@ async fn fetch_media_bytes_inner(state: Option<&AppState>, url: &str) -> Option<
                 return None;
             }
         };
-        if bytes.len() + chunk.len() > MEDIA_FETCH_MAX {
+        if bytes.len() + chunk.len() > max_bytes {
             tracing::debug!(%url, "media grew past the size the check will read");
             return None;
         }
@@ -587,13 +683,25 @@ pub async fn resolve(
 ) -> ApiResult<RemoteActor> {
     let target = parse_target(term)
         .ok_or_else(|| ApiError::unprocessable("That is not a handle or a link to an account."))?;
-    let (document_url, user, host) = match target {
+    let (document, user, host) = match target {
         Target::Handle { user, host } => {
-            (webfinger(state, &user, &host, signer).await?, user, host)
+            let document_url = webfinger(state, &user, &host, signer).await?;
+            let document = actor_document(state, &document_url, &host, signer).await?;
+            (document, user, host)
         }
-        Target::Link { url, host } => (url, String::new(), host),
+        Target::Link { url, host } => match actor_document(state, &url, &host, signer).await {
+            Ok(document) => (document, String::new(), host),
+            Err(error) => {
+                if let Some(user) = profile_link_user(&url) {
+                    let document_url = webfinger(state, &user, &host, signer).await?;
+                    let document = actor_document(state, &document_url, &host, signer).await?;
+                    (document, user, host)
+                } else {
+                    return Err(error);
+                }
+            }
+        },
     };
-    let document = actor_document(state, &document_url, &host, signer).await?;
     actor_from_document(&document, &user, &host)
 }
 
@@ -708,6 +816,52 @@ mod tests {
                 host: "baraag.net".to_owned()
             })
         );
+        assert_eq!(
+            parse_target_with("@123456seven89x@misskey.io", &[]),
+            Some(Target::Handle {
+                user: "123456seven89x".to_owned(),
+                host: "misskey.io".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_target_with("acct:123456seven89x@misskey.io", &[]),
+            Some(Target::Handle {
+                user: "123456seven89x".to_owned(),
+                host: "misskey.io".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_target_with("ACCT:@123456seven89x@Misskey.IO", &[]),
+            Some(Target::Handle {
+                user: "123456seven89x".to_owned(),
+                host: "misskey.io".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn profile_link_user_extracts_bare_profile_paths() {
+        assert_eq!(
+            profile_link_user("https://misskey.io/@123456seven89x").as_deref(),
+            Some("123456seven89x")
+        );
+        assert_eq!(
+            profile_link_user("https://misskey.io/@123456seven89x/").as_deref(),
+            Some("123456seven89x")
+        );
+        assert_eq!(
+            profile_link_user("https://misskey.io/@123456seven89x/notes"),
+            None
+        );
+        assert_eq!(
+            profile_link_user("https://misskey.io/@123456seven89x?tab=notes"),
+            None
+        );
+        assert_eq!(
+            profile_link_user("https://misskey.io/@123456seven89x#bio"),
+            None
+        );
+        assert_eq!(profile_link_user("https://misskey.io/users/9abc"), None);
     }
 
     #[test]

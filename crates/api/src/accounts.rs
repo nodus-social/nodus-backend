@@ -709,6 +709,38 @@ async fn follow_list(
         return Err(ApiError::not_found("Record not found"));
     }
     let params = query.page_query().params()?;
+    let visibility = if followers {
+        target.followers_visibility.as_str()
+    } else {
+        target.following_visibility.as_str()
+    };
+    let hidden = match visibility {
+        "private" => viewer != Some(target.id.as_str()),
+        "followers" => {
+            if viewer == Some(target.id.as_str()) {
+                false
+            } else if let Some(viewer_id) = viewer {
+                !nodus_server_store::social::relationship(
+                    state.store().pool(),
+                    viewer_id,
+                    &target.id,
+                )
+                .await
+                .is_ok_and(|rel| rel.following)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+    if hidden {
+        let mut response = Json(Vec::<AccountDto>::new()).into_response();
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-nodus-collection-hidden"),
+            HeaderValue::from_static("true"),
+        );
+        return Ok(response);
+    }
     if target.domain.is_some() && params.max_id.is_none() && query.offset.unwrap_or(0) == 0 {
         crate::backfill::refresh_follow_list(&state, &target, followers).await;
     }

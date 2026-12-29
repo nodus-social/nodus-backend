@@ -268,6 +268,7 @@ async fn update_remote_metadata_refreshes_fields_without_changing_the_id(pool: P
             width: None,
             height: None,
             blurhash: None,
+            sensitive: false,
         }],
     )
     .await
@@ -287,6 +288,7 @@ async fn update_remote_metadata_refreshes_fields_without_changing_the_id(pool: P
             width: Some(640),
             height: Some(480),
             blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            sensitive: false,
         }],
     )
     .await

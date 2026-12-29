@@ -453,6 +453,16 @@ const CAPABILITIES: &[Capability] = &[
         path: "/api/v1/libraries/{id}/progress",
         owner: Owner::Api,
     },
+    Capability {
+        name: "groups",
+        path: "/api/v1/groups",
+        owner: Owner::Api,
+    },
+    Capability {
+        name: "attendance",
+        path: "/api/v1/statuses/{id}/attendance",
+        owner: Owner::Api,
+    },
 ];
 
 /// One published name whose surface is the shell's own, with no API route behind it.
@@ -797,8 +807,8 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     let advertised_names = advertised(&document("/api/v1/meta").await);
     assert_eq!(
         advertised_names.len(),
-        73,
-        "/api/v1/meta must answer 73 unique names: {advertised_names:?}"
+        75,
+        "/api/v1/meta must answer 75 unique names: {advertised_names:?}"
     );
     let unique: BTreeSet<String> = advertised_names.iter().cloned().collect();
     assert_eq!(
@@ -808,17 +818,18 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     );
     assert_eq!(
         nodus_server_api::meta::FEATURES.len(),
-        73,
-        "the published vocabulary is 73 unique names: 42 before the page split, the 20 page \
+        75,
+        "the published vocabulary is 75 unique names: 42 before the page split, the 20 page \
          names (21 pages, `moderation_rules` already present, so no duplicate), the 2 \
          relationship lists (`mutes`, `blocks`), the personal domain list \
          (`domain_blocks`), the profile's featured tags (`featured_tags`), the \
          backend-assembled pages (`pages`), the notification policy \
          (`notification_settings`), the account export (`exports`), the published profile \
          banners (`style_public`), the ability the shell serves itself (`two_factor`), \
-         Web Push registration (`push`), the media library (`media_library`), and the two \
+         Web Push registration (`push`), the media library (`media_library`), the two \
          library names (`libraries`, `library_progress`; the second is not `library:mark` \
-         because a feature name is a wire token with no colon case in `Feature::as_str`)"
+         because a feature name is a wire token with no colon case in `Feature::as_str`), \
+         groups (`groups`), and event attendance (`attendance`)"
     );
     let published: BTreeSet<String> = unique;
     let tabled: BTreeSet<String> = CAPABILITIES
@@ -1089,6 +1100,7 @@ const ROUTE_SOURCES: &[(&str, &str)] = route_sources![
     "discovery.rs",
     "filters.rs",
     "follow_requests.rs",
+    "groups.rs",
     "highlights.rs",
     "libraries.rs",
     "lists.rs",
@@ -1429,6 +1441,16 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
         prefix: "/api/v1/statuses",
         features: &[],
         reason: "core status lifecycle: create, show, delete, favourite, bookmark, reblog",
+    },
+    SurfaceGroup {
+        prefix: "/api/v1/statuses/{id}/attendance",
+        features: &["attendance"],
+        reason: "",
+    },
+    SurfaceGroup {
+        prefix: "/api/v1/groups",
+        features: &["groups"],
+        reason: "",
     },
     SurfaceGroup {
         prefix: "/api/v1/timelines",

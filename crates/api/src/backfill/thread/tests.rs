@@ -206,7 +206,7 @@ fn misskey_children_payload_maps_to_notes_and_documents() {
     assert_eq!(document["id"], "https://misskey.io/notes/av1");
     assert_eq!(document["attributedTo"], "https://misskey.io/users/u1");
     assert_eq!(document["inReplyTo"], "https://misskey.io/notes/root");
-    assert_eq!(document["content"], "hello &lt;world&gt;");
+    assert_eq!(document["content"], "<p>hello &lt;world&gt;</p>");
     assert_eq!(
         document["to"][0],
         "https://www.w3.org/ns/activitystreams#Public"
@@ -398,5 +398,90 @@ fn a_misskey_fallback_note_keeps_its_emojis_creation_time_and_reply_parent() {
         reply_parent_uri(&remote_reply, "https://misskey.io").as_deref(),
         Some("https://other.test/notes/remote-parent"),
         "an expanded reply keeps the remote canonical parent URI"
+    );
+}
+
+#[test]
+fn misskey_file_sensitivity_propagates_to_note_and_attachment() {
+    let note = json!({
+        "id": "sens1",
+        "text": "check this",
+        "isSensitive": false,
+        "user": { "id": "u1", "host": null },
+        "files": [
+            {
+                "url": "https://misskey.io/files/a.png",
+                "type": "image/png",
+                "isSensitive": true
+            },
+            {
+                "url": "https://misskey.io/files/b.png?sensitive=true",
+                "type": "image/png"
+            }
+        ]
+    });
+    let doc = note_document(&note, "https://misskey.io", None).expect("note document");
+    assert_eq!(doc["sensitive"], true);
+    assert_eq!(doc["attachment"][0]["sensitive"], true);
+    assert_eq!(doc["attachment"][1]["sensitive"], true);
+    assert!(super::misskey::parse::file_is_sensitive(&json!({
+        "url": "https://misskey.io/files/c.png",
+        "sensitive": true
+    })));
+    assert!(!super::misskey::parse::file_is_sensitive(&json!({
+        "url": "https://misskey.io/files/d.png",
+        "isSensitive": false
+    })));
+
+    let mixed = json!({
+        "id": "sens-mixed",
+        "text": "mixed",
+        "isSensitive": false,
+        "user": { "id": "u1", "host": null },
+        "files": [
+            {
+                "url": "https://misskey.io/files/safe.png",
+                "type": "image/png",
+                "isSensitive": false
+            },
+            {
+                "url": "https://misskey.io/files/nsfw.png",
+                "type": "image/png",
+                "isSensitive": true
+            }
+        ]
+    });
+    let mixed_doc = note_document(&mixed, "https://misskey.io", None).expect("mixed document");
+    assert_eq!(mixed_doc["sensitive"], false);
+    assert!(mixed_doc["attachment"][0].get("sensitive").is_none());
+    assert_eq!(mixed_doc["attachment"][1]["sensitive"], true);
+}
+
+#[test]
+fn misskey_plain_text_formats_paragraphs_breaks_and_links() {
+    let note = json!({
+        "id": "fmt1",
+        "text": "line 1\nsee https://example.test/path?a=1&b=2.\n\npara 2 <tag>",
+        "user": { "id": "u1", "host": null }
+    });
+    let doc = note_document(&note, "https://misskey.io", None).expect("note document");
+    assert_eq!(
+        doc["content"],
+        r#"<p>line 1<br />see <a href="https://example.test/path?a=1&amp;b=2" target="_blank" rel="nofollow noopener noreferrer">https://example.test/path?a=1&amp;b=2</a>.</p><p>para 2 &lt;tag&gt;</p>"#
+    );
+}
+
+#[test]
+fn missing_emoji_shortcodes_ignores_existing_html_and_remote_mentions() {
+    let doc = json!({
+        "content": r#"<p>hi :blob: :known: :remote@other.test: <a href="https://example.test/:notemoji:">link</a> at 12:34:56</p>"#,
+        "summary": "cw :alert_1:",
+        "emojis": {
+            "known": "https://misskey.io/emoji/known.png"
+        }
+    });
+    assert_eq!(
+        super::misskey::missing_emoji_shortcodes(&doc),
+        vec!["blob".to_owned(), "alert_1".to_owned()]
     );
 }

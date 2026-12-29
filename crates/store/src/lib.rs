@@ -17,6 +17,7 @@ pub mod appeals;
 pub mod apps;
 pub mod blocklist;
 pub mod blocks;
+pub mod boosts;
 pub mod collections;
 pub mod conversations;
 pub mod delivery;

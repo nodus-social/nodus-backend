@@ -274,8 +274,11 @@ async fn run_once(
         };
         publish_backfilled_statuses(state, viewer, &outcome.new_status_ids).await;
         pages += outcome.pages;
-        if outcome.pages == 0 || outcome.failed || outcome.truncated {
+        if outcome.pages == 0 || outcome.failed {
             return false;
+        }
+        if outcome.truncated {
+            return outcome.account.remote_outbox_next.is_some();
         }
         if outcome.account.remote_outbox_next.is_none() {
             return false;

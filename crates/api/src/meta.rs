@@ -33,7 +33,7 @@ use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 /// have without losing the area's door — and a peer that serves them all must draw every
 /// one. New names are appended rather than sorted: clients compare the array, so a reorder
 /// is churn with no meaning.
-pub const FEATURES: [&str; 73] = [
+pub const FEATURES: [&str; 75] = [
     // Recommender (`nodus-feed`), same origin: `/api/v1/feed/accounts`, `/api/v1/events`,
     // `/api/v1/sync/token`.
     "feed_accounts",
@@ -178,6 +178,10 @@ pub const FEATURES: [&str; 73] = [
     // that spells a colon, so a name with one is not expressible in the SDK vocabulary.
     "libraries",        // GET /api/v1/libraries
     "library_progress", // GET /api/v1/libraries/{id}/progress
+    // Instance-local groups with membership roles, group posts and message channels.
+    "groups", // GET|POST /api/v1/groups
+    // Event attendance responses attached to statuses that carry an event window.
+    "attendance", // POST /api/v1/statuses/{id}/attendance
 ];
 
 /// The capability names this deployment serves, as owned strings.

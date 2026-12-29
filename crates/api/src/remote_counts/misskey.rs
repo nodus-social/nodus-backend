@@ -102,14 +102,76 @@ pub(super) async fn show_note(
     }
     let mut counts = shown_note(&answer);
     if let Some(reactions) = counts.reactions.take() {
-        counts.reactions = Some(
-            reactions
-                .into_iter()
-                .map(|(key, count)| (translate_reaction_key(&key, Some(&target.host)), count))
-                .collect(),
-        );
+        let translated: BTreeMap<String, i64> = reactions
+            .into_iter()
+            .map(|(key, count)| (translate_reaction_key(&key, Some(&target.host)), count))
+            .collect();
+        fill_missing_local_reaction_emojis(state, target, &translated, &mut counts, signer, budget)
+            .await;
+        counts.reactions = Some(translated);
     }
     (!counts.is_empty()).then_some(counts)
+}
+
+/// Maximum uncached local reaction emoji lookups per `notes/show` call.
+const MAX_LOCAL_REACTION_EMOJI_LOOKUPS: usize = 24;
+
+/// Resolves missing local reaction emojis (`:name@origin_host:`) via the cached Misskey
+/// `/api/emoji` lookup so chips render real emoji images instead of guessing `.webp` URLs.
+async fn fill_missing_local_reaction_emojis(
+    state: &AppState,
+    target: &NoteTarget,
+    reactions: &BTreeMap<String, i64>,
+    counts: &mut RemoteStatusCounts,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) {
+    let mut missing = Vec::new();
+    for key in reactions.keys() {
+        let Some(inner) = key
+            .strip_prefix(':')
+            .and_then(|rest| rest.strip_suffix(':'))
+        else {
+            continue;
+        };
+        let Some((name, host)) = inner.split_once('@') else {
+            continue;
+        };
+        if name.is_empty() || !host.eq_ignore_ascii_case(&target.host) {
+            continue;
+        }
+        let already_known = counts
+            .reaction_emojis
+            .as_ref()
+            .is_some_and(|map| map.contains_key(inner) || map.contains_key(name));
+        if !already_known {
+            missing.push((inner.to_owned(), name.to_owned()));
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    for (looked_up, (full_key, name)) in missing.into_iter().enumerate() {
+        if looked_up >= MAX_LOCAL_REACTION_EMOJI_LOOKUPS || budget.left().is_none() {
+            break;
+        }
+        if let Some(url) = crate::backfill::resolve_local_emoji_url(
+            state,
+            &target.origin,
+            &target.host,
+            &name,
+            signer,
+            budget,
+        )
+        .await
+        {
+            counts
+                .reaction_emojis
+                .get_or_insert_with(BTreeMap::new)
+                .entry(full_key)
+                .or_insert(url);
+        }
+    }
 }
 
 /// One `notes/show` answer's counters.

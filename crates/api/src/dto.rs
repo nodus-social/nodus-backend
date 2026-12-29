@@ -221,7 +221,7 @@ pub struct AccountDto {
     pub last_status_at: Option<String>,
     pub noindex: bool,
     pub emojis: Vec<serde_json::Value>,
-    /// Account roles/tags, each shaped `{name, color, icon_url, description, badge}`.
+    /// Roles/tags, each shaped `{name, color, icon_url, icon_blurhash, description, badge}`.
     ///
     /// A remote account carries what its Misskey profile publishes (`roles` and the
     /// `badgeRoles` subset); a local account carries the tags its owner set through
@@ -229,6 +229,18 @@ pub struct AccountDto {
     /// must HTML-escape them before inserting them into a document. This is profile
     /// decoration, distinct from the staff `role`/`staff_role` fields below.
     pub roles: Vec<serde_json::Value>,
+    /// Avatar decorations (e.g. Misskey's `avatarDecorations`), each shaped
+    /// `{id, url, angle, flip_h, offset_x, offset_y, show_below}`. Duplicates by `id` are
+    /// preserved because Misskey allows stacking the same decoration multiple times.
+    pub avatar_decorations: Vec<serde_json::Value>,
+    /// Whether the account displays animated cat ears on its avatar (Misskey `isCat`).
+    pub is_cat: bool,
+    /// Online presence status (`online`, `active`, `offline`, `unknown`), when exposed.
+    pub online_status: Option<String>,
+    /// Visibility of the account's followers list (`public`, `followers`, `private`).
+    pub followers_visibility: String,
+    /// Visibility of the account's following list (`public`, `followers`, `private`).
+    pub following_visibility: String,
     pub fields: Vec<serde_json::Value>,
     pub moved: Option<serde_json::Value>,
     /// The same redirect under the store's spelling.
@@ -306,6 +318,33 @@ pub(crate) fn status_count(remote: Option<i64>, stored: i64) -> i64 {
 /// returning the animation there defeats them. A remote account's URL or an older
 /// `{id}/preview` reference has no still twin: it is returned unchanged and the profile
 /// gets one the next time the picture is set.
+/// Computes the publicly visible online presence status for an account row.
+///
+/// Local accounts derive `online` (<5m), `active` (<30m), or `offline` from
+/// `last_active_at` when `online_status_visibility` is `public`; otherwise `None`.
+/// Remote accounts expose what their origin published (ignoring `unknown`).
+fn public_online_status(row: &AccountRow) -> Option<String> {
+    if row.local {
+        if row.online_status_visibility != "public" {
+            return None;
+        }
+        let last = row.last_active_at?;
+        let elapsed = chrono::Utc::now().signed_duration_since(last);
+        let status = if elapsed < chrono::Duration::minutes(5) {
+            "online"
+        } else if elapsed < chrono::Duration::minutes(30) {
+            "active"
+        } else {
+            "offline"
+        };
+        return Some(status.to_owned());
+    }
+    match row.online_status.trim() {
+        "" | "unknown" => None,
+        other => Some(other.to_owned()),
+    }
+}
+
 fn still_url(url: &str) -> String {
     if let Some(base) = url.strip_suffix("/avatar") {
         return format!("{base}/avatar_static");
@@ -376,6 +415,11 @@ impl AccountDto {
                 Some(row.domain.as_deref().unwrap_or(&instance.domain)),
             ),
             roles: crate::roles::dto_list(&row.roles),
+            avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+            is_cat: row.is_cat,
+            online_status: public_online_status(row),
+            followers_visibility: row.followers_visibility.clone(),
+            following_visibility: row.following_visibility.clone(),
             fields: row.fields.as_array().cloned().unwrap_or_default(),
             moved: row.moved_to.as_deref().map(moved_account),
             moved_to: row.moved_to.as_deref().map(moved_account),

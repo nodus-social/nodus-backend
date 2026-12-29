@@ -409,6 +409,7 @@ async fn remote_attachments_are_recorded_as_urls(pool: PgPool) {
             width: Some(640),
             height: Some(480),
             blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            sensitive: false,
         }],
     )
     .await

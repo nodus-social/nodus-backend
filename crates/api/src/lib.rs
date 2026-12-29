@@ -39,6 +39,7 @@ pub mod lists;
 pub mod markers;
 pub mod mastodon;
 pub mod media;
+mod media_preview;
 pub mod meta;
 pub mod miauth;
 pub mod misskey;
@@ -61,6 +62,7 @@ pub mod reactions;
 pub mod remote;
 pub mod remote_budget;
 mod remote_counts;
+mod remote_stream;
 mod roles;
 pub mod rulewatch;
 pub mod run;
@@ -201,6 +203,10 @@ pub fn router(state: AppState) -> axum::Router {
         .route(
             "/api/v1/accounts/{id}/statuses",
             get(statuses::account_statuses),
+        )
+        .route(
+            "/api/v1/accounts/{id}/boosts",
+            get(statuses::account_boosts),
         )
         .route("/api/v1/statuses/{id}/reactions", get(reactions::list))
         .route("/api/v1/pages/profile/{id}", get(pages::profile))

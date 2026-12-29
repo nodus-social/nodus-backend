@@ -126,6 +126,7 @@ pub(crate) fn to_stored(values: &[String]) -> ApiResult<Value> {
             name,
             color: None,
             icon_url: None,
+            icon_blurhash: None,
             description: String::new(),
             badge: true,
         })

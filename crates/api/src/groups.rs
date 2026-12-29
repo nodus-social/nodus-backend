@@ -165,6 +165,12 @@ pub struct MessagesQuery {
     order: Option<String>,
 }
 
+const MAX_GROUP_NAME_CHARS: usize = 120;
+const MAX_GROUP_DESCRIPTION_CHARS: usize = 2000;
+const MAX_CHANNEL_NAME_CHARS: usize = 100;
+const MAX_CHANNEL_DESCRIPTION_CHARS: usize = 500;
+const MAX_MESSAGE_CONTENT_CHARS: usize = 4000;
+
 fn validate_group_name(raw: &str) -> ApiResult<String> {
     let name = raw.trim();
     if name.is_empty() {
@@ -172,12 +178,62 @@ fn validate_group_name(raw: &str) -> ApiResult<String> {
             "Validation failed: name must not be empty",
         ));
     }
-    if name.chars().count() > 120 {
+    if name.chars().count() > MAX_GROUP_NAME_CHARS {
         return Err(ApiError::unprocessable(
             "Validation failed: name is too long",
         ));
     }
     Ok(name.to_owned())
+}
+
+fn validate_group_description(raw: &str) -> ApiResult<&str> {
+    let description = raw.trim();
+    if description.chars().count() > MAX_GROUP_DESCRIPTION_CHARS {
+        return Err(ApiError::unprocessable(
+            "Validation failed: description is too long",
+        ));
+    }
+    Ok(description)
+}
+
+fn validate_channel_name(raw: &str) -> ApiResult<&str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(ApiError::unprocessable(
+            "Validation failed: channel name must not be empty",
+        ));
+    }
+    if name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+        return Err(ApiError::unprocessable(
+            "Validation failed: channel name is too long",
+        ));
+    }
+    Ok(name)
+}
+
+fn validate_channel_description(raw: &str) -> ApiResult<&str> {
+    let description = raw.trim();
+    if description.chars().count() > MAX_CHANNEL_DESCRIPTION_CHARS {
+        return Err(ApiError::unprocessable(
+            "Validation failed: channel description is too long",
+        ));
+    }
+    Ok(description)
+}
+
+fn validate_message_content(raw: &str) -> ApiResult<&str> {
+    let content = raw.trim();
+    if content.is_empty() {
+        return Err(ApiError::unprocessable(
+            "Validation failed: content must not be empty",
+        ));
+    }
+    if content.chars().count() > MAX_MESSAGE_CONTENT_CHARS {
+        return Err(ApiError::unprocessable(
+            "Validation failed: content is too long",
+        ));
+    }
+    Ok(content)
 }
 
 fn validate_visibility(raw: &str) -> ApiResult<String> {
@@ -366,21 +422,12 @@ pub async fn create(
     let name = validate_group_name(&form.name)?;
     let visibility = validate_visibility(&form.visibility)?;
     let slug = normalize_slug(&name, form.slug.as_deref())?;
-    let description = form
-        .description
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
+    let description = match form.description.as_deref() {
+        Some(raw) => validate_group_description(raw)?,
+        None => "",
+    };
     let channel = match form.channel.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ApiError::unprocessable(
-                    "Validation failed: channel name must not be empty",
-                ));
-            }
-            Some(trimmed)
-        }
+        Some(raw) => Some(validate_channel_name(raw)?),
         None => None,
     };
     if groups::slug_exists(state.store().pool(), &slug).await? {
@@ -439,7 +486,10 @@ pub async fn update(
         Some(raw) => Some(validate_visibility(raw)?),
         None => None,
     };
-    let description = form.description.as_deref().map(str::trim);
+    let description = match form.description.as_deref() {
+        Some(raw) => Some(validate_group_description(raw)?),
+        None => None,
+    };
     let updated = groups::update(
         state.store().pool(),
         &id,
@@ -492,11 +542,6 @@ pub async fn add_member(
 ) -> ApiResult<Json<MemberDto>> {
     auth.require_scope("write:statuses")?;
     let group = visible_group(&state, &id, &auth.0.account.id).await?;
-    require_group_role(
-        &group,
-        &["owner", "admin"],
-        "Only the group owner or an admin can add members",
-    )?;
     let account_id = form.account_id.trim();
     if account_id.is_empty() {
         return Err(ApiError::unprocessable(
@@ -520,10 +565,24 @@ pub async fn add_member(
             "Validation failed: role must be member or admin",
         ));
     }
-    if role == "admin" && group.viewer_role.as_deref() != Some("owner") {
+    let is_self = account_id == auth.0.account.id;
+    if is_self && role == "admin" {
         return Err(ApiError::forbidden(
-            "Only the group owner can grant the admin role",
+            "You cannot grant yourself the admin role",
         ));
+    }
+    let is_public_self_join = is_self && group.visibility == "public" && role == "member";
+    if !is_public_self_join {
+        require_group_role(
+            &group,
+            &["owner", "admin"],
+            "Only the group owner or an admin can add members",
+        )?;
+        if role == "admin" && group.viewer_role.as_deref() != Some("owner") {
+            return Err(ApiError::forbidden(
+                "Only the group owner can grant the admin role",
+            ));
+        }
     }
     if state.store().account(account_id).await?.is_none() {
         return Err(ApiError::not_found("Record not found"));
@@ -587,18 +646,21 @@ pub async fn remove_member(
 ) -> ApiResult<StatusCode> {
     auth.require_scope("write:statuses")?;
     let group = visible_group(&state, &id, &auth.0.account.id).await?;
-    require_group_role(
-        &group,
-        &["owner", "admin"],
-        "Only the group owner or an admin can remove members",
-    )?;
+    let is_self = account_id == auth.0.account.id;
+    if !is_self {
+        require_group_role(
+            &group,
+            &["owner", "admin"],
+            "Only the group owner or an admin can remove members",
+        )?;
+    }
     let target_role = groups::role_of(state.store().pool(), &id, &account_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     if target_role == "owner" || account_id == group.owner_id {
         return Err(ApiError::forbidden("The group owner cannot be removed"));
     }
-    if group.viewer_role.as_deref() == Some("admin") && target_role != "member" {
+    if !is_self && group.viewer_role.as_deref() == Some("admin") && target_role != "member" {
         return Err(ApiError::forbidden("Admins can only remove members"));
     }
     if !groups::remove_member(state.store().pool(), &id, &account_id).await? {
@@ -675,17 +737,11 @@ pub async fn create_channel(
         &["owner", "admin"],
         "Only the group owner or an admin can create channels",
     )?;
-    let name = form.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::unprocessable(
-            "Validation failed: name must not be empty",
-        ));
-    }
-    let description = form
-        .description
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
+    let name = validate_channel_name(&form.name)?;
+    let description = match form.description.as_deref() {
+        Some(raw) => validate_channel_description(raw)?,
+        None => "",
+    };
     let row = groups::create_channel(state.store().pool(), &id, name, description).await?;
     Ok(Json(ChannelDto::from(row)))
 }
@@ -825,12 +881,7 @@ pub async fn create_message(
     {
         return Err(ApiError::not_found("Record not found"));
     }
-    let content = form.content.trim();
-    if content.is_empty() {
-        return Err(ApiError::unprocessable(
-            "Validation failed: content must not be empty",
-        ));
-    }
+    let content = validate_message_content(&form.content)?;
     let row = groups::create_message(
         state.store().pool(),
         &channel_id,
@@ -876,4 +927,60 @@ pub fn router() -> Router<AppState> {
             "/api/v1/groups/{id}/channels/{channel_id}/messages",
             get(list_messages).post(create_message),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_description_length_is_bounded_by_chars() {
+        let ok = "é".repeat(MAX_GROUP_DESCRIPTION_CHARS);
+        assert_eq!(validate_group_description(&ok).unwrap(), ok);
+        let too_long = "é".repeat(MAX_GROUP_DESCRIPTION_CHARS + 1);
+        assert_eq!(
+            validate_group_description(&too_long).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn channel_name_and_description_lengths_are_bounded_by_chars() {
+        assert_eq!(
+            validate_channel_name("   ").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let ok_name = "é".repeat(MAX_CHANNEL_NAME_CHARS);
+        assert_eq!(validate_channel_name(&ok_name).unwrap(), ok_name);
+        let long_name = "é".repeat(MAX_CHANNEL_NAME_CHARS + 1);
+        assert_eq!(
+            validate_channel_name(&long_name).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let ok_desc = "é".repeat(MAX_CHANNEL_DESCRIPTION_CHARS);
+        assert_eq!(validate_channel_description(&ok_desc).unwrap(), ok_desc);
+        let long_desc = "é".repeat(MAX_CHANNEL_DESCRIPTION_CHARS + 1);
+        assert_eq!(
+            validate_channel_description(&long_desc)
+                .unwrap_err()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn message_content_length_is_bounded_by_chars() {
+        assert_eq!(
+            validate_message_content("   ").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let ok = "é".repeat(MAX_MESSAGE_CONTENT_CHARS);
+        assert_eq!(validate_message_content(&ok).unwrap(), ok);
+        let too_long = "é".repeat(MAX_MESSAGE_CONTENT_CHARS + 1);
+        assert_eq!(
+            validate_message_content(&too_long).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 }

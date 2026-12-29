@@ -165,6 +165,8 @@ pub struct RemoteAttachment<'a> {
     pub height: Option<i32>,
     /// The peer's placeholder, when it sent one; the bytes were never decoded here.
     pub blurhash: Option<&'a str>,
+    /// Whether this specific attachment is marked sensitive by the peer.
+    pub sensitive: bool,
 }
 
 /// Replaces the remote attachments of a status.
@@ -212,7 +214,7 @@ pub async fn replace_remote(
         .bind(attachment.height)
         .bind(attachment.blurhash)
         .bind(attachment.description)
-        .bind(sensitive)
+        .bind(sensitive || attachment.sensitive)
         .bind(attachment.url)
         .bind(carried.get(attachment.url).map_or("none", String::as_str))
         .execute(&mut *tx)
@@ -222,11 +224,23 @@ pub async fn replace_remote(
     Ok(())
 }
 
+/// Strips `scheme://host` from an HTTP(S) URL, keeping its path and query string so
+/// peer metadata refreshes still match across CDN host aliases.
+fn url_path_key(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let slash = rest.find('/')?;
+    let path = &rest[slash..];
+    (path.len() > 1).then_some(path)
+}
+
 /// Refreshes the peer-derived fields of existing remote attachments in place.
 ///
 /// Backfill can see an outbox it already stored; deleting and reinserting would mint new
 /// ids and drop moderation state or hashes. Each attachment is matched by its URL within
-/// the status, so only the fields the peer re-published move.
+/// the status, so only the fields the peer re-published move. Missing values from the peer
+/// never overwrite existing dimensions or blurhash.
 pub async fn update_remote_metadata(
     pool: &PgPool,
     status_id: &str,
@@ -237,8 +251,9 @@ pub async fn update_remote_metadata(
     let mut updated = 0u64;
     for attachment in attachments {
         let result = sqlx::query(
-            "UPDATE media_attachment SET content_type = $3, width = $4, height = $5, \
-                 blurhash = $6, description = $7, sensitive = $8 \
+            "UPDATE media_attachment SET content_type = $3, \
+                 width = COALESCE($4, width), height = COALESCE($5, height), \
+                 blurhash = COALESCE($6, blurhash), description = $7, sensitive = $8 \
              WHERE status_id = $1 AND remote AND meta->>'url' = $2",
         )
         .bind(status_id)
@@ -248,10 +263,31 @@ pub async fn update_remote_metadata(
         .bind(attachment.height)
         .bind(attachment.blurhash)
         .bind(attachment.description)
-        .bind(sensitive)
+        .bind(sensitive || attachment.sensitive)
         .execute(&mut *tx)
         .await?;
-        updated += result.rows_affected();
+        if result.rows_affected() > 0 {
+            updated += result.rows_affected();
+        } else if let Some(path_key) = url_path_key(attachment.url) {
+            let fallback = sqlx::query(
+                "UPDATE media_attachment SET content_type = $2, \
+                     width = COALESCE($3, width), height = COALESCE($4, height), \
+                     blurhash = COALESCE($5, blurhash), description = $6, sensitive = $7 \
+                 WHERE status_id = $1 AND remote \
+                   AND regexp_replace(meta->>'url', '^https?://[^/]+', '') = $8",
+            )
+            .bind(status_id)
+            .bind(&attachment.content_type)
+            .bind(attachment.width)
+            .bind(attachment.height)
+            .bind(attachment.blurhash)
+            .bind(attachment.description)
+            .bind(sensitive || attachment.sensitive)
+            .bind(path_key)
+            .execute(&mut *tx)
+            .await?;
+            updated += fallback.rows_affected();
+        }
     }
     tx.commit().await?;
     Ok(updated)
@@ -294,6 +330,83 @@ pub async fn set_preview(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Fills only currently missing placeholder and dimension fields.
+pub async fn fill_preview_missing(
+    pool: &PgPool,
+    id: &str,
+    blurhash: Option<&str>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE media_attachment \
+         SET blurhash = COALESCE(blurhash, $2), \
+             width = COALESCE(width, $3), \
+             height = COALESCE(height, $4) \
+         WHERE id = $1 AND (blurhash IS NULL OR width IS NULL OR height IS NULL)",
+    )
+    .bind(id)
+    .bind(blurhash)
+    .bind(width)
+    .bind(height)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Records the timestamp of the latest background preview fetch attempt.
+pub async fn mark_preview_attempted(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE media_attachment \
+         SET meta = COALESCE(meta, '{}'::jsonb) \
+             || jsonb_build_object('preview_attempted_at', to_jsonb(now())) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Atomically claims up to `limit` remote image or video attachments missing preview
+/// metadata so concurrent workers do not fetch the same remote URL at once.
+pub async fn claim_pending_remote_previews(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<MediaRow>, sqlx::Error> {
+    sqlx::query_as::<_, MediaRow>(
+        "WITH claimed AS ( \
+             SELECT id FROM media_attachment \
+             WHERE remote = true \
+               AND meta->>'url' IS NOT NULL \
+               AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') \
+               AND (blurhash IS NULL OR width IS NULL OR height IS NULL) \
+               AND quarantine_state <> 'quarantined' \
+               AND ( \
+                   meta->>'preview_attempted_at' IS NULL \
+                   OR NULLIF(meta->>'preview_attempted_at', '')::timestamptz < now() - interval '24 hours' \
+               ) \
+             ORDER BY created_at DESC \
+             LIMIT $1 \
+             FOR UPDATE SKIP LOCKED \
+         ) \
+         UPDATE media_attachment m \
+         SET meta = COALESCE(m.meta, '{}'::jsonb) \
+             || jsonb_build_object('preview_attempted_at', to_jsonb(now())) \
+         FROM claimed \
+         WHERE m.id = claimed.id \
+         RETURNING m.id, m.account_id, m.status_id, m.digest, m.content_type, m.size, \
+                   m.width, m.height, m.blurhash, m.description, m.sensitive, m.lossless, \
+                   m.processing_state, m.processing_progress, m.processing_error, \
+                   m.original_pruned, m.remote, NULLIF(m.meta->>'url', '') AS remote_url, \
+                   m.content_hash, m.perceptual_hash, m.quarantine_state, \
+                   m.quarantine_set, m.created_at",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }
 
 /// A produced variant row.
@@ -669,3 +782,24 @@ pub async fn delete(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod url_path_key_tests {
+    use super::url_path_key;
+
+    #[test]
+    fn url_path_key_strips_scheme_and_host_and_keeps_path_and_query() {
+        assert_eq!(
+            url_path_key("https://media.misskeyusercontent.com/misskey/abc.webp?w=100"),
+            Some("/misskey/abc.webp?w=100")
+        );
+        assert_eq!(
+            url_path_key("http://media.misskeyusercontent.jp/misskey/abc.webp"),
+            Some("/misskey/abc.webp")
+        );
+        assert_eq!(url_path_key("https://media.misskeyusercontent.com/"), None);
+        assert_eq!(url_path_key("https://media.misskeyusercontent.com"), None);
+        assert_eq!(url_path_key("ftp://example.com/file.png"), None);
+        assert_eq!(url_path_key("not a url"), None);
+    }
+}

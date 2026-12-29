@@ -60,6 +60,7 @@ async fn attach_remote(pool: &PgPool, status_id: &str, account_id: &str, url: &s
             width: Some(64),
             height: Some(64),
             blurhash: None,
+            sensitive: false,
         }],
     )
     .await

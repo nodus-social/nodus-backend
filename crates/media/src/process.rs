@@ -289,14 +289,21 @@ async fn run_ffmpeg(mut command: Command, output: &Path) -> Result<Vec<u8>, Erro
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let result = command.output().await.map_err(io)?;
+    let result = match command.output().await {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(output).await;
+            return Err(io(error));
+        }
+    };
     if !result.status.success() {
         let _ = tokio::fs::remove_file(output).await;
         let message = String::from_utf8_lossy(&result.stderr);
         return Err(Error::Process(message.trim().to_owned()));
     }
-    let bytes = tokio::fs::read(output).await.map_err(io)?;
+    let bytes = tokio::fs::read(output).await;
     let _ = tokio::fs::remove_file(output).await;
+    let bytes = bytes.map_err(io)?;
     if bytes.is_empty() {
         return Err(Error::Process("encoder produced an empty file".to_owned()));
     }
@@ -452,6 +459,41 @@ pub async fn video_dimensions(source: &Path) -> Option<(u32, u32)> {
     let text = String::from_utf8(output.stdout).ok()?;
     let (width, height) = text.trim().split_once('x')?;
     Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// Extracts one scaled frame from a video (or ffmpeg-decodable image such as AVIF) and
+/// builds a blurhash placeholder paired with the full probed dimensions.
+///
+/// # Errors
+///
+/// Returns [`Error::Process`] when `ffmpeg` fails, [`Error::Io`] when temporary files
+/// cannot be read, or [`Error::Image`] when the extracted PNG cannot be decoded.
+pub async fn video_thumbnail_preview(source: &Path) -> Result<crate::Preview, Error> {
+    let probed = video_dimensions(source).await;
+    let output = std::env::temp_dir().join(format!("nodus-thumb-{}.png", ulid::Ulid::new()));
+    let mut command = Command::new(ffmpeg());
+    command
+        .arg("-v")
+        .arg("error")
+        .arg("-y")
+        .arg("-i")
+        .arg(source)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-vf")
+        .arg("scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease")
+        .arg("-f")
+        .arg("image2")
+        .arg("-vcodec")
+        .arg("png")
+        .arg(&output);
+    let bytes = run_ffmpeg(command, &output).await?;
+    let frame_preview = crate::blurhash(&bytes)?;
+    Ok(crate::Preview {
+        blurhash: frame_preview.blurhash,
+        width: probed.map_or(frame_preview.width, |(w, _)| w),
+        height: probed.map_or(frame_preview.height, |(_, h)| h),
+    })
 }
 
 fn ffprobe() -> PathBuf {
@@ -829,5 +871,17 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
         assert!(res_a.is_ok(), "first concurrent render failed: {res_a:?}");
         assert!(res_b.is_ok(), "second concurrent render failed: {res_b:?}");
+    }
+
+    #[tokio::test]
+    async fn video_thumbnail_preview_extracts_blurhash_and_dimensions() {
+        let Some(source) = synthesised_clip().await else {
+            return;
+        };
+        let preview = video_thumbnail_preview(&source).await;
+        let _ = tokio::fs::remove_file(&source).await;
+        let preview = preview.expect("video_thumbnail_preview");
+        assert!((4..=120).contains(&preview.blurhash.len()));
+        assert_eq!((preview.width, preview.height), (320, 240));
     }
 }

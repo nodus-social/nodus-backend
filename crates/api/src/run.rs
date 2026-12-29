@@ -126,6 +126,7 @@ where
         crate::home::spawn_subscriber(home);
     }
     tokio::spawn(crate::schedules::run(state.clone()));
+    tokio::spawn(crate::media_preview::run(state.clone()));
     // The subscription sweep lives here rather than in the pruning worker: it is an
     // outbound fetch, and the outbound guard, the client and the import path all live in
     // this process. One more loop on a clock, not a third service.

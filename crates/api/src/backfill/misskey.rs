@@ -6,6 +6,9 @@
 //! `_misskey_*` keys and a `@context` naming the Misskey namespace, so asking is one
 //! `POST` to the account's own instance rather than a guess about every peer.
 
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::actor::{blurhash_text, detail_text, plain_row, ProfileRow};
@@ -13,11 +16,13 @@ use super::Budget;
 use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
 use crate::remote::{self, Signer};
-use crate::roles::AccountRole;
+use crate::roles::{AccountRole, AvatarDecoration};
 use crate::state::AppState;
 
 /// The path Misskey answers a user lookup on.
 const SHOW_USER_PATH: &str = "/api/users/show";
+/// The path Misskey answers a user's Skeb link status on.
+const GET_SKEB_STATUS_PATH: &str = "/api/users/get-skeb-status";
 
 /// A Misskey user, reduced to the profile members this instance stores.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -30,6 +35,10 @@ pub(super) struct ShownUser {
     pub emojis: Vec<CustomEmoji>,
     /// Roles/tags from the answer's `roles` and `badgeRoles`, when it carried either list.
     pub roles: Option<Vec<AccountRole>>,
+    /// Avatar decorations from the answer's `avatarDecorations`, when it carried that list.
+    pub avatar_decorations: Option<Vec<AvatarDecoration>>,
+    /// Account creation timestamp from the answer's `createdAt`, when valid RFC3339.
+    pub created_at: Option<DateTime<Utc>>,
     /// The bio as sanitised HTML, when the answer carried one.
     pub note: Option<String>,
     pub avatar_url: Option<String>,
@@ -41,6 +50,10 @@ pub(super) struct ShownUser {
     pub banner_blurhash: Option<String>,
     pub bot: Option<bool>,
     pub locked: Option<bool>,
+    pub is_cat: Option<bool>,
+    pub online_status: Option<String>,
+    pub followers_visibility: Option<String>,
+    pub following_visibility: Option<String>,
     /// Pinned notes from `pinnedNotes` and/or `pinnedNoteIds`. `None` when the answer
     /// named neither, so the caller leaves what was stored alone rather than clearing it.
     pub pinned: Option<Vec<PinnedNote>>,
@@ -102,19 +115,84 @@ pub(super) async fn show_user(
     budget: &Budget,
 ) -> Option<ShownUser> {
     let url = url::Url::parse(&format!("{origin}{SHOW_USER_PATH}")).ok()?;
+    let answer: Value = {
+        let Some(_permit) = state.remote_budget().acquire(host).await else {
+            budget.refuse();
+            return None;
+        };
+        let client = remote::client_for(&url).await.ok()?;
+        let body = serde_json::json!({ "username": username, "host": Value::Null }).to_string();
+        let mut request = client
+            .post(url.as_str())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(signer) = signer {
+            if let Some(headers) =
+                remote::sign_request(signer, "POST", SHOW_USER_PATH, host, body.as_bytes())
+            {
+                for (name, value) in headers.pairs() {
+                    request = request.header(name, value);
+                }
+            }
+        }
+        let response = tokio::time::timeout(budget.left()?, request.body(body).send())
+            .await
+            .ok()?
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        tokio::time::timeout(budget.left()?, response.json())
+            .await
+            .ok()?
+            .ok()?
+    };
+    let mut shown = shown_user(&answer);
+    if has_skeb_badge(&answer)
+        && !has_skeb_link(&shown.fields)
+        && shown.fields.len() < PROFILE_FIELDS_MAX
+    {
+        if let Some(user_id) = answer
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(skeb_url) =
+                fetch_skeb_link(state, origin, host, user_id, signer, budget).await
+            {
+                shown.fields.push(ProfileRow {
+                    name: "Skeb".to_owned(),
+                    value: skeb_url,
+                });
+            }
+        }
+    }
+    Some(shown)
+}
+
+/// Best-effort lookup for a Misskey user's Skeb profile URL.
+async fn fetch_skeb_link(
+    state: &AppState,
+    origin: &str,
+    host: &str,
+    user_id: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> Option<String> {
+    let url = url::Url::parse(&format!("{origin}{GET_SKEB_STATUS_PATH}")).ok()?;
     let Some(_permit) = state.remote_budget().acquire(host).await else {
         budget.refuse();
         return None;
     };
     let client = remote::client_for(&url).await.ok()?;
-    let body = serde_json::json!({ "username": username, "host": Value::Null }).to_string();
+    let body = serde_json::json!({ "userId": user_id }).to_string();
     let mut request = client
         .post(url.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json");
     if let Some(signer) = signer {
         if let Some(headers) =
-            remote::sign_request(signer, "POST", SHOW_USER_PATH, host, body.as_bytes())
+            remote::sign_request(signer, "POST", GET_SKEB_STATUS_PATH, host, body.as_bytes())
         {
             for (name, value) in headers.pairs() {
                 request = request.header(name, value);
@@ -132,7 +210,44 @@ pub(super) async fn show_user(
         .await
         .ok()?
         .ok()?;
-    Some(shown_user(&answer))
+    parse_skeb_profile_url(&answer)
+}
+
+fn has_skeb_badge(answer: &Value) -> bool {
+    answer
+        .get("badgeRoles")
+        .and_then(Value::as_array)
+        .is_some_and(|roles| {
+            roles
+                .iter()
+                .any(|role| role.get("behavior").and_then(Value::as_str) == Some("skeb"))
+        })
+}
+
+fn has_skeb_link(fields: &[ProfileRow]) -> bool {
+    fields.iter().any(|row| {
+        url::Url::parse(&row.value)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .host_str()
+                    .map(|host| host.eq_ignore_ascii_case("skeb.jp"))
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn parse_skeb_profile_url(answer: &Value) -> Option<String> {
+    let screen_name = answer.get("screenName").and_then(Value::as_str)?.trim();
+    if screen_name.is_empty()
+        || screen_name.len() > 64
+        || !screen_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("https://skeb.jp/@{screen_name}"))
 }
 
 /// The profile members one `users/show` answer carries.
@@ -145,9 +260,15 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         followers_count: count(answer, "followersCount"),
         following_count: count(answer, "followingCount"),
         statuses_count: count(answer, "notesCount"),
-        fields: shown_fields(answer.get("fields")),
+        fields: shown_fields(answer),
         emojis: emoji::from_misskey_map(answer.get("emojis")),
         roles: crate::roles::from_misskey_show(answer),
+        avatar_decorations: crate::roles::from_misskey_show_decorations(answer),
+        created_at: answer
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
         note: note_of(answer),
         avatar_url: picture(answer, "avatarUrl"),
         header_url: picture(answer, "bannerUrl"),
@@ -158,8 +279,28 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         banner_blurhash: blurhash(answer, "bannerBlurhash"),
         bot: answer.get("isBot").and_then(Value::as_bool),
         locked: answer.get("isLocked").and_then(Value::as_bool),
+        is_cat: answer.get("isCat").and_then(Value::as_bool),
+        online_status: detail(answer, "onlineStatus"),
+        followers_visibility: collection_visibility(answer, "followersVisibility"),
+        following_visibility: collection_visibility(answer, "followingVisibility"),
         pinned: shown_pins(answer),
     }
+}
+
+fn collection_visibility(answer: &Value, key: &str) -> Option<String> {
+    let raw = answer
+        .get(key)
+        .or_else(|| answer.get("ffVisibility"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let normalized = match raw.as_str() {
+        "public" => "public",
+        "followers" => "followers",
+        "private" | "specified" => "private",
+        _ => return None,
+    };
+    Some(normalized.to_owned())
 }
 
 /// The pinned notes a `users/show` answer carries, or `None` when it carried neither a
@@ -255,22 +396,134 @@ fn count(answer: &Value, key: &str) -> Option<i64> {
 }
 
 /// The profile fields of a `users/show` answer, capped and reduced to plain text.
-fn shown_fields(fields: Option<&Value>) -> Vec<ProfileRow> {
-    let Some(rows) = fields.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter_map(|row| {
+///
+/// Combines `fields`, `verifiedLinks`, and `mutualLinkSections[].mutualLinks[]`,
+/// deduplicating by normalized URL/value while keeping `fields` first.
+fn shown_fields(answer: &Value) -> Vec<ProfileRow> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(rows) = answer.get("fields").and_then(Value::as_array) {
+        for row in rows {
+            if out.len() >= PROFILE_FIELDS_MAX {
+                break;
+            }
             let name = crate::html::plain_text(
                 row.get("name").and_then(Value::as_str).unwrap_or_default(),
             );
             let value = crate::html::plain_text(
                 row.get("value").and_then(Value::as_str).unwrap_or_default(),
             );
-            plain_row(&name, &value)
-        })
-        .take(PROFILE_FIELDS_MAX)
-        .collect()
+            if let Some(profile_row) = plain_row(&name, &value) {
+                if seen.insert(normalize_field_value(&profile_row.value)) {
+                    out.push(profile_row);
+                }
+            }
+        }
+    }
+
+    if let Some(links) = answer.get("verifiedLinks").and_then(Value::as_array) {
+        for link in links {
+            if out.len() >= PROFILE_FIELDS_MAX {
+                break;
+            }
+            let Some(url) = link.as_str().map(str::trim) else {
+                continue;
+            };
+            push_link_row(&mut out, &mut seen, url, None);
+        }
+    }
+
+    if let Some(sections) = answer.get("mutualLinkSections").and_then(Value::as_array) {
+        for section in sections {
+            if out.len() >= PROFILE_FIELDS_MAX {
+                break;
+            }
+            let Some(links) = section.get("mutualLinks").and_then(Value::as_array) else {
+                continue;
+            };
+            for link in links {
+                if out.len() >= PROFILE_FIELDS_MAX {
+                    break;
+                }
+                let Some(url) = link.get("url").and_then(Value::as_str).map(str::trim) else {
+                    continue;
+                };
+                let description = link.get("description").and_then(Value::as_str);
+                push_link_row(&mut out, &mut seen, url, description);
+            }
+        }
+    }
+
+    out
+}
+
+fn push_link_row(
+    out: &mut Vec<ProfileRow>,
+    seen: &mut HashSet<String>,
+    url: &str,
+    description: Option<&str>,
+) {
+    if !super::link_allowed(url) {
+        return;
+    }
+    let normalized = normalize_field_value(url);
+    if seen.contains(&normalized) {
+        return;
+    }
+    let label = link_label(url, description);
+    if let Some(row) = plain_row(&label, url) {
+        seen.insert(normalized);
+        seen.insert(normalize_field_value(&row.value));
+        out.push(row);
+    }
+}
+
+fn normalize_field_value(value: &str) -> String {
+    let trimmed = value.trim().trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let mut normalized = format!(
+                "{}://{}",
+                parsed.scheme().to_ascii_lowercase(),
+                host.to_ascii_lowercase()
+            );
+            if let Some(port) = parsed.port() {
+                normalized.push(':');
+                normalized.push_str(&port.to_string());
+            }
+            normalized.push_str(parsed.path().trim_end_matches('/'));
+            if let Some(query) = parsed.query() {
+                normalized.push('?');
+                normalized.push_str(query);
+            }
+            if let Some(fragment) = parsed.fragment() {
+                normalized.push('#');
+                normalized.push_str(fragment);
+            }
+            return normalized;
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn link_label(url: &str, description: Option<&str>) -> String {
+    if let Some(desc) = description {
+        let trimmed = crate::html::plain_text(desc);
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            if host.eq_ignore_ascii_case("skeb.jp") {
+                return "Skeb".to_owned();
+            }
+            return host.to_owned();
+        }
+    }
+    "Link".to_owned()
 }
 
 /// The bio as escaped HTML: Misskey publishes it as text, so the markup it did not have is
@@ -304,4 +557,114 @@ fn blurhash(answer: &Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(Value::as_str)
         .and_then(blurhash_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn shown_fields_includes_verified_and_mutual_links_with_dedup() {
+        let answer = json!({
+            "fields": [
+                { "name": "FANBOX", "value": "https://example.test/fanbox/" }
+            ],
+            "verifiedLinks": [
+                "https://EXAMPLE.TEST/fanbox",
+                "https://skeb.jp/@artist",
+                "https://portfolio.example.test",
+                "javascript:alert(1)"
+            ],
+            "mutualLinkSections": [
+                {
+                    "title": "Links",
+                    "mutualLinks": [
+                        { "url": "https://skeb.jp/@artist/", "description": "Duplicate Skeb" },
+                        { "url": "https://pixiv.example.test/users/1", "description": "  pixiv  " },
+                        { "url": "https://skeb.jp/@other", "description": "   " },
+                        { "url": "https://other.example.test/page" },
+                        { "url": "data:text/html,bad", "description": "Bad" }
+                    ]
+                }
+            ]
+        });
+
+        let rows = shown_fields(&answer);
+        assert_eq!(
+            rows,
+            vec![
+                ProfileRow {
+                    name: "FANBOX".to_owned(),
+                    value: "https://example.test/fanbox/".to_owned(),
+                },
+                ProfileRow {
+                    name: "Skeb".to_owned(),
+                    value: "https://skeb.jp/@artist".to_owned(),
+                },
+                ProfileRow {
+                    name: "portfolio.example.test".to_owned(),
+                    value: "https://portfolio.example.test".to_owned(),
+                },
+                ProfileRow {
+                    name: "pixiv".to_owned(),
+                    value: "https://pixiv.example.test/users/1".to_owned(),
+                },
+                ProfileRow {
+                    name: "Skeb".to_owned(),
+                    value: "https://skeb.jp/@other".to_owned(),
+                },
+                ProfileRow {
+                    name: "other.example.test".to_owned(),
+                    value: "https://other.example.test/page".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn shown_fields_respects_max_cap_across_sources() {
+        let answer = json!({
+            "fields": [
+                { "name": "1", "value": "https://one.example.test" },
+                { "name": "2", "value": "https://two.example.test" }
+            ],
+            "verifiedLinks": [
+                "https://three.example.test",
+                "https://four.example.test",
+                "https://five.example.test"
+            ],
+            "mutualLinkSections": [
+                {
+                    "mutualLinks": [
+                        { "url": "https://six.example.test", "description": "Six" },
+                        { "url": "https://seven.example.test", "description": "Seven" },
+                        { "url": "https://eight.example.test", "description": "Eight" }
+                    ]
+                }
+            ]
+        });
+
+        let rows = shown_fields(&answer);
+        assert_eq!(rows.len(), PROFILE_FIELDS_MAX);
+    }
+
+    #[test]
+    fn parse_skeb_profile_url_validates_screen_name() {
+        assert_eq!(
+            parse_skeb_profile_url(&json!({ "screenName": "artist_01-jp" })).as_deref(),
+            Some("https://skeb.jp/@artist_01-jp")
+        );
+        assert_eq!(parse_skeb_profile_url(&json!({ "screenName": "" })), None);
+        assert_eq!(
+            parse_skeb_profile_url(&json!({ "screenName": "bad/name" })),
+            None
+        );
+        assert_eq!(
+            parse_skeb_profile_url(&json!({ "screenName": "a".repeat(65) })),
+            None
+        );
+        assert_eq!(parse_skeb_profile_url(&json!({})), None);
+    }
 }

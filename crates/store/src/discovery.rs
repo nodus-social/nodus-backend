@@ -11,6 +11,70 @@ use sqlx::{FromRow, PgPool};
 use crate::accounts::AccountRow;
 use crate::statuses::{StatusRow, STATUS_COLUMNS};
 
+/// Parses an account search term into `(name, optional_host)`.
+///
+/// Handles `@user@host`, `user@host`, `acct:user@host` (case-insensitive `acct:`),
+/// profile links (`https://{host}/@{user}` or `http://{host}/@{user}` with an optional
+/// trailing `/`), and plain terms.
+pub fn parse_account_search_term(term: &str) -> (String, Option<String>) {
+    let trimmed = term.trim();
+    let without_acct = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acct:"))
+    {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+    let without_leading_at = without_acct.trim_start_matches('@');
+    if is_http_url(without_leading_at) {
+        return match parse_profile_url_term(without_leading_at) {
+            Some((user, host)) => (user.to_owned(), Some(host.to_ascii_lowercase())),
+            None => (without_leading_at.to_owned(), None),
+        };
+    }
+    match without_leading_at.rsplit_once('@') {
+        Some((name, host)) if !name.is_empty() && !host.is_empty() => {
+            (name.to_owned(), Some(host.to_ascii_lowercase()))
+        }
+        _ => (without_leading_at.to_owned(), None),
+    }
+}
+
+fn is_http_url(term: &str) -> bool {
+    term.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || term
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
+fn parse_profile_url_term(term: &str) -> Option<(&str, &str)> {
+    let rest = if term
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &term[8..]
+    } else if term
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &term[7..]
+    } else {
+        return None;
+    };
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty() || host.contains('?') || host.contains('#') || host.contains('@') {
+        return None;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let user = path.strip_prefix('@')?;
+    if user.is_empty() || user.contains('/') || user.contains('?') || user.contains('#') {
+        return None;
+    }
+    Some((user, host))
+}
+
 /// An account matching a search term, with the fields the payload needs.
 pub async fn search_accounts(
     pool: &PgPool,
@@ -19,17 +83,12 @@ pub async fn search_accounts(
     viewer: Option<&str>,
     limit: i64,
 ) -> Result<Vec<AccountRow>, sqlx::Error> {
-    // `@user@host`, `user@host` and plain `user` all mean the same thing to someone
-    // typing into a search box. A handle narrows the answer to that one instance —
-    // without the narrowing, `@alice@elsewhere.test` would match every local account,
-    // because "user@anything" contains the pattern rather than equalling it.
-    let trimmed = term.trim().trim_start_matches('@');
-    let (name, host) = match trimmed.rsplit_once('@') {
-        Some((name, host)) if !name.is_empty() && !host.is_empty() => {
-            (name, Some(host.to_ascii_lowercase()))
-        }
-        _ => (trimmed, None),
-    };
+    // `@user@host`, `user@host`, `acct:user@host`, profile URLs and plain `user` all mean
+    // the same thing to someone typing into a search box. A handle narrows the answer to
+    // that one instance — without the narrowing, `@alice@elsewhere.test` would match
+    // every local account, because "user@anything" contains the pattern rather than
+    // equalling it.
+    let (name, host) = parse_account_search_term(term);
     let pattern = format!("%{name}%");
     // Relevance, not reach. Someone typing `ada` means the account called that, not the
     // best-followed account whose name merely contains it, so an exact username wins over
@@ -204,4 +263,56 @@ pub async fn trending_statuses(pool: &PgPool, limit: i64) -> Result<Vec<StatusRo
         .bind(limit)
         .fetch_all(pool)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_account_search_term;
+
+    #[test]
+    fn parses_handles_acct_uris_profile_urls_and_plain_terms() {
+        assert_eq!(
+            parse_account_search_term("@123456seven89x@misskey.io"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("123456seven89x@misskey.io"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("acct:123456seven89x@misskey.io"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("  ACCT:@123456seven89x@Misskey.IO  "),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("https://misskey.io/@123456seven89x"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("https://Misskey.IO/@123456seven89x/"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("http://misskey.io/@123456seven89x"),
+            ("123456seven89x".to_owned(), Some("misskey.io".to_owned()))
+        );
+        assert_eq!(
+            parse_account_search_term("https://misskey.io/@123456seven89x/followers"),
+            (
+                "https://misskey.io/@123456seven89x/followers".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            parse_account_search_term("https://misskey.io/@123456seven89x?tab=notes"),
+            (
+                "https://misskey.io/@123456seven89x?tab=notes".to_owned(),
+                None
+            )
+        );
+        assert_eq!(parse_account_search_term("ada"), ("ada".to_owned(), None));
+    }
 }

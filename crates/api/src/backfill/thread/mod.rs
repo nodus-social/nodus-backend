@@ -22,8 +22,12 @@ mod replies;
 mod tests;
 
 pub(crate) use misskey::parse::{
-    note_document as misskey_note_document, note_uri as misskey_note_uri,
-    note_uri_for_id as misskey_note_uri_for_id, reply_parent_uri as misskey_reply_parent_uri,
+    file_is_sensitive as misskey_file_is_sensitive, note_document as misskey_note_document,
+    note_uri as misskey_note_uri, note_uri_for_id as misskey_note_uri_for_id,
+    reply_parent_uri as misskey_reply_parent_uri,
+};
+pub(crate) use misskey::{
+    missing_emoji_shortcodes, resolve_local_emoji_url, resolve_missing_local_emojis,
 };
 
 use std::collections::VecDeque;
@@ -160,6 +164,28 @@ async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
     };
     match document {
         Some(document) => {
+            if let Ok(Some(row)) = statuses::by_uri(crawl.state.store().pool(), focal_uri).await {
+                if let Ok(Some(author)) = crawl.state.store().account(&row.account_id).await {
+                    let quote_fetch = crate::quote::QuoteFetch::Follow {
+                        signer: crawl.signer,
+                        budget: crawl.budget,
+                    };
+                    if let Err(error) = crate::activitypub::refresh_note(
+                        crawl.state,
+                        &author,
+                        &document,
+                        quote_fetch,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            note = %focal_uri,
+                            message = error.message(),
+                            "could not refresh focal note from canonical document"
+                        );
+                    }
+                }
+            }
             ancestors::store_ancestors(crawl, &document).await;
             if let Some(parent) = parse::in_reply_to(&document) {
                 link_parent(crawl, focal_uri, parent).await;

@@ -3,10 +3,10 @@
 //! Everything here is additive. A Mastodon client never calls it; a client that
 //! negotiated `nodus-1` uses it to replace a timeline refresh with a diff.
 
-use axum::extract::State;
-use axum::routing::{get, post};
+use axum::extract::{Path, State};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use nodus_server_core::id::Id;
 use nodus_server_core::pagination::PageParams;
@@ -28,6 +28,24 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/nodus/sync/root", get(root))
         .route("/api/v1/nodus/sync/diff", post(diff))
         .route("/api/v1/nodus/account/role", get(account_role))
+        .route("/api/v1/nodus/presence", post(presence))
+        .route("/api/v1/nodus/social", get(get_social).patch(update_social))
+        .route(
+            "/api/v1/nodus/emojis",
+            get(list_user_emojis).post(create_user_emoji),
+        )
+        .route(
+            "/api/v1/nodus/emojis/{shortcode}",
+            delete(delete_user_emoji),
+        )
+        .route(
+            "/api/v1/nodus/remote-timeline",
+            get(crate::remote_stream::get_remote_timeline),
+        )
+        .route(
+            "/api/v1/nodus/remote-timeline/stream",
+            get(crate::remote_stream::stream_remote_timeline),
+        )
         .merge(crate::client_metadata::router())
 }
 
@@ -50,6 +68,268 @@ async fn account_role(auth: Auth) -> Json<AccountRoleDto> {
         role: auth.0.account.staff_role.clone(),
         scopes: auth.0.scopes.clone(),
     })
+}
+
+/// Default maximum number of personal custom emojis per local user.
+const DEFAULT_USER_EMOJI_LIMIT: i64 = 20;
+
+fn user_emoji_limit() -> i64 {
+    std::env::var("NODUS_USER_EMOJI_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| (0..=500).contains(v))
+        .unwrap_or(DEFAULT_USER_EMOJI_LIMIT)
+}
+
+fn valid_collection_visibility(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "public" => Some("public"),
+        "followers" => Some("followers"),
+        "private" | "hidden" | "specified" => Some("private"),
+        _ => None,
+    }
+}
+
+/// In-memory 60s throttle for `POST /api/v1/nodus/presence` so heartbeats stay lightweight.
+fn should_touch_presence(account_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    static LAST_TOUCH: LazyLock<Mutex<HashMap<String, Instant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let Ok(mut map) = LAST_TOUCH.lock() else {
+        return true;
+    };
+    if map.len() > 4096 {
+        map.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+    }
+    if let Some(last) = map.get(account_id) {
+        if last.elapsed() < Duration::from_secs(60) {
+            return false;
+        }
+    }
+    map.insert(account_id.to_owned(), Instant::now());
+    true
+}
+
+/// `POST /api/v1/nodus/presence` — refreshes the signed-in user's online presence.
+async fn presence(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<serde_json::Value>> {
+    if auth.0.account.local && should_touch_presence(&auth.0.account.id) {
+        let _ =
+            nodus_server_store::accounts::touch_active(state.store().pool(), &auth.0.account.id)
+                .await?;
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Debug, Serialize)]
+struct SocialPreferencesDto {
+    is_cat: bool,
+    online_status_visibility: String,
+    followers_visibility: String,
+    following_visibility: String,
+    avatar_decorations: Vec<serde_json::Value>,
+}
+
+async fn get_social(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> ApiResult<Json<SocialPreferencesDto>> {
+    let row = state
+        .store()
+        .account(&auth.0.account.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    Ok(Json(SocialPreferencesDto {
+        is_cat: row.is_cat,
+        online_status_visibility: row.online_status_visibility,
+        followers_visibility: row.followers_visibility,
+        following_visibility: row.following_visibility,
+        avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSocialRequest {
+    is_cat: Option<bool>,
+    online_status_visibility: Option<String>,
+    followers_visibility: Option<String>,
+    following_visibility: Option<String>,
+    avatar_decorations: Option<serde_json::Value>,
+}
+
+async fn update_social(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(body): Json<UpdateSocialRequest>,
+) -> ApiResult<Json<SocialPreferencesDto>> {
+    auth.require_scope("write:accounts")?;
+    let online_vis = match body.online_status_visibility.as_deref() {
+        Some(raw) => Some(
+            valid_collection_visibility(raw)
+                .ok_or_else(|| ApiError::unprocessable("invalid online_status_visibility"))?,
+        ),
+        None => None,
+    };
+    let followers_vis = match body.followers_visibility.as_deref() {
+        Some(raw) => Some(
+            valid_collection_visibility(raw)
+                .ok_or_else(|| ApiError::unprocessable("invalid followers_visibility"))?,
+        ),
+        None => None,
+    };
+    let following_vis = match body.following_visibility.as_deref() {
+        Some(raw) => Some(
+            valid_collection_visibility(raw)
+                .ok_or_else(|| ApiError::unprocessable("invalid following_visibility"))?,
+        ),
+        None => None,
+    };
+    let sanitized_decorations = match body.avatar_decorations.as_ref() {
+        Some(raw) => {
+            let wrapper = serde_json::json!({ "avatarDecorations": raw });
+            let parsed = crate::roles::from_misskey_show_decorations(&wrapper).unwrap_or_default();
+            Some(crate::roles::stored_decorations(&parsed))
+        }
+        None => None,
+    };
+    let prefs = nodus_server_store::accounts::SocialPreferences {
+        is_cat: body.is_cat,
+        online_status_visibility: online_vis,
+        followers_visibility: followers_vis,
+        following_visibility: following_vis,
+        avatar_decorations: sanitized_decorations.as_ref(),
+    };
+    let row = nodus_server_store::accounts::update_social_preferences(
+        state.store().pool(),
+        &auth.0.account.id,
+        &prefs,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    Ok(Json(SocialPreferencesDto {
+        is_cat: row.is_cat,
+        online_status_visibility: row.online_status_visibility,
+        followers_visibility: row.followers_visibility,
+        following_visibility: row.following_visibility,
+        avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct UserEmojiListDto {
+    limit: i64,
+    used: usize,
+    emojis: Vec<crate::discovery::EmojiDto>,
+}
+
+async fn list_user_emojis(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> ApiResult<Json<UserEmojiListDto>> {
+    let rows = nodus_server_store::collections::user_custom_emojis(
+        state.store().pool(),
+        &auth.0.account.id,
+    )
+    .await?;
+    let emojis: Vec<crate::discovery::EmojiDto> = rows
+        .into_iter()
+        .map(|row| crate::discovery::EmojiDto {
+            shortcode: row.shortcode,
+            url: row.url,
+            category: row.category,
+            visible_in_picker: row.visible_in_picker,
+        })
+        .collect();
+    let used = emojis.len();
+    Ok(Json(UserEmojiListDto {
+        limit: user_emoji_limit(),
+        used,
+        emojis,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUserEmojiRequest {
+    shortcode: String,
+    url: String,
+    category: Option<String>,
+}
+
+fn valid_shortcode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(':');
+    if trimmed.len() < 2
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+async fn create_user_emoji(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(body): Json<CreateUserEmojiRequest>,
+) -> ApiResult<Json<crate::discovery::EmojiDto>> {
+    auth.require_scope("write:accounts")?;
+    let shortcode = valid_shortcode(&body.shortcode).ok_or_else(|| {
+        ApiError::unprocessable("invalid shortcode (2-64 ASCII letters, digits, _ or -)")
+    })?;
+    let url = crate::emoji::sanitize_url(&body.url)
+        .ok_or_else(|| ApiError::unprocessable("invalid emoji URL (must be http or https)"))?;
+    let category = body
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let limit = user_emoji_limit();
+    match nodus_server_store::collections::create_user_custom_emoji(
+        state.store().pool(),
+        &auth.0.account.id,
+        &shortcode,
+        &url,
+        category.as_deref(),
+        limit,
+    )
+    .await?
+    {
+        Ok(row) => Ok(Json(crate::discovery::EmojiDto {
+            shortcode: row.shortcode,
+            url: row.url,
+            category: row.category,
+            visible_in_picker: row.visible_in_picker,
+        })),
+        Err("emoji_limit_reached") => Err(ApiError::unprocessable(format!(
+            "Personal custom emoji limit reached ({limit})"
+        ))),
+        Err(_) => Err(ApiError::unprocessable(
+            "You already have an emoji with that shortcode",
+        )),
+    }
+}
+
+async fn delete_user_emoji(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(shortcode): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth.require_scope("write:accounts")?;
+    let deleted = nodus_server_store::collections::delete_user_custom_emoji(
+        state.store().pool(),
+        &auth.0.account.id,
+        shortcode.trim().trim_matches(':'),
+    )
+    .await?;
+    if !deleted {
+        return Err(ApiError::not_found("Emoji not found"));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
 /// Rejects a collection the caller may not read, before any row is touched.

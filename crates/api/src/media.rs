@@ -468,10 +468,21 @@ pub(crate) async fn ingest_upload(
             Err(error) => tracing::warn!(%error, "could not build a media placeholder"),
         }
     } else if kind == Kind::Video {
-        if let Some((width, height)) = nodus_server_media::process::video_dimensions(&source).await
-        {
-            row.width = i32::try_from(width).ok();
-            row.height = i32::try_from(height).ok();
+        match nodus_server_media::process::video_thumbnail_preview(&source).await {
+            Ok(preview) => {
+                row.blurhash = Some(preview.blurhash);
+                row.width = i32::try_from(preview.width).ok();
+                row.height = i32::try_from(preview.height).ok();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not build a video media placeholder");
+                if let Some((width, height)) =
+                    nodus_server_media::process::video_dimensions(&source).await
+                {
+                    row.width = i32::try_from(width).ok();
+                    row.height = i32::try_from(height).ok();
+                }
+            }
         }
     }
 
@@ -624,6 +635,34 @@ async fn process_upload_in(
                 let path = variant_dir.join(&digest);
                 if let Err(error) = tokio::fs::write(&path, &rendered.bytes).await {
                     return UploadOutcome::Failed(error.to_string());
+                }
+                if spec.layer == Layer::Preview && rendered.content_type.starts_with("image/") {
+                    match nodus_server_media::blurhash(&rendered.bytes) {
+                        Ok(preview) => {
+                            if let Err(error) = media::fill_preview_missing(
+                                &pool,
+                                &id,
+                                Some(&preview.blurhash),
+                                i32::try_from(preview.width).ok(),
+                                i32::try_from(preview.height).ok(),
+                            )
+                            .await
+                            {
+                                tracing::debug!(
+                                    %error,
+                                    %id,
+                                    "could not fill missing preview metadata"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                %error,
+                                %id,
+                                "could not compute blurhash for preview variant"
+                            );
+                        }
+                    }
                 }
                 rows.push(VariantRow {
                     media_id: id.clone(),

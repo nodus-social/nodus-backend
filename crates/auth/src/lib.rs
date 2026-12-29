@@ -1013,32 +1013,89 @@ fn registration_error<S: AuthStore>(
         .into_response()
 }
 
-async fn logout<S: AuthStore>(
-    State(state): State<AppState<S>>,
-    jar: CookieJar,
-    body: axum::body::Bytes,
-) -> Response {
-    if let Some(cookie) = jar.get(SESSION_COOKIE) {
-        let _ = state
-            .store
-            .delete_session(&token_hash(cookie.value()))
-            .await;
+fn parse_logout_form(body: &[u8]) -> (Option<String>, Option<String>) {
+    let mut account_id = None;
+    let mut seen_account_id = false;
+    let mut return_to = None;
+    for (key, value) in url::form_urlencoded::parse(body) {
+        if key == "account_id" && !seen_account_id {
+            seen_account_id = true;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                account_id = Some(trimmed.to_owned());
+            }
+        } else if key == "return_to" && return_to.is_none() {
+            return_to = Some(value.into_owned());
+        }
     }
-    let return_to = url::form_urlencoded::parse(&body)
-        .find(|(key, _)| key == "return_to")
-        .map(|(_, value)| value.into_owned());
-    let target = with_return("/auth/login", return_to.as_deref());
+    (account_id, return_to)
+}
+
+fn should_clear_logout_session(
+    target_account_id: Option<&str>,
+    current_account_id: Option<&str>,
+) -> bool {
+    match target_account_id {
+        None => true,
+        Some(target) => current_account_id == Some(target),
+    }
+}
+
+fn logout_wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json"))
+        || headers.contains_key("x-requested-with")
+}
+
+fn logout_removal_cookies(secure: bool) -> (Cookie<'static>, Cookie<'static>) {
     let mut removal = Cookie::new(SESSION_COOKIE, "");
     removal.set_path("/");
     removal.set_max_age(Some(time::Duration::ZERO));
+    removal.set_http_only(true);
+    removal.set_same_site(SameSite::Lax);
+    removal.set_secure(secure);
     let mut csrf_removal = Cookie::new(CSRF_COOKIE, "");
     csrf_removal.set_path("/");
     csrf_removal.set_max_age(Some(time::Duration::ZERO));
-    (
-        jar.remove(removal).remove(csrf_removal),
-        Redirect::to(&target),
-    )
-        .into_response()
+    csrf_removal.set_same_site(SameSite::Lax);
+    csrf_removal.set_secure(secure);
+    (removal, csrf_removal)
+}
+
+async fn logout<S: AuthStore>(
+    State(state): State<AppState<S>>,
+    headers: HeaderMap,
+    mut jar: CookieJar,
+    body: axum::body::Bytes,
+) -> Response {
+    let (account_id, return_to) = parse_logout_form(&body);
+    let should_clear = match account_id.as_deref() {
+        None => true,
+        Some(target) => {
+            let current = current_account(&state, &jar).await;
+            should_clear_logout_session(
+                Some(target),
+                current.as_ref().map(|acc| acc.account_id.as_str()),
+            )
+        }
+    };
+    if should_clear {
+        if let Some(cookie) = jar.get(SESSION_COOKIE) {
+            let _ = state
+                .store
+                .delete_session(&token_hash(cookie.value()))
+                .await;
+        }
+        let (removal, csrf_removal) = logout_removal_cookies(state.config.secure_cookies);
+        jar = jar.remove(removal).remove(csrf_removal);
+    }
+    if logout_wants_json(&headers) {
+        return (jar, StatusCode::NO_CONTENT).into_response();
+    }
+    let target = with_return("/auth/login", return_to.as_deref());
+    (jar, Redirect::to(&target)).into_response()
 }
 
 async fn session<S: AuthStore>(
@@ -3750,5 +3807,78 @@ mod tests {
         assert!(html.contains("return_to=%2Foauth%2Fauthorize%3Fclient_id%3Dcid%26state%3Dst"));
         assert!(html
             .contains("name=\"return_to\" value=\"/oauth/authorize?client_id=cid&amp;state=st\""));
+    }
+
+    #[test]
+    fn parse_logout_form_trims_account_id_and_preserves_return_to() {
+        assert_eq!(parse_logout_form(b""), (None, None));
+        assert_eq!(
+            parse_logout_form(b"account_id=%20%20&return_to=%2Fhome"),
+            (None, Some("/home".to_owned()))
+        );
+        assert_eq!(
+            parse_logout_form(b"account_id=+acct-42+&return_to=%2Foauth%2Fauthorize%3Fx%3D1"),
+            (
+                Some("acct-42".to_owned()),
+                Some("/oauth/authorize?x=1".to_owned())
+            )
+        );
+        assert_eq!(
+            parse_logout_form(b"account_id=&account_id=acct-99"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn should_clear_logout_session_matches_target_account() {
+        assert!(should_clear_logout_session(None, None));
+        assert!(should_clear_logout_session(None, Some("acct-1")));
+        assert!(should_clear_logout_session(Some("acct-1"), Some("acct-1")));
+        assert!(!should_clear_logout_session(Some("acct-1"), Some("acct-2")));
+        assert!(!should_clear_logout_session(Some("acct-1"), None));
+    }
+
+    #[test]
+    fn logout_wants_json_checks_accept_and_x_requested_with() {
+        let mut headers = HeaderMap::new();
+        assert!(!logout_wants_json(&headers));
+
+        headers.insert(header::ACCEPT, "text/html".parse().expect("header value"));
+        assert!(!logout_wants_json(&headers));
+
+        headers.insert(
+            header::ACCEPT,
+            "application/json, text/plain"
+                .parse()
+                .expect("header value"),
+        );
+        assert!(logout_wants_json(&headers));
+
+        let mut xhr_headers = HeaderMap::new();
+        xhr_headers.insert("x-requested-with", "fetch".parse().expect("header value"));
+        assert!(logout_wants_json(&xhr_headers));
+    }
+
+    #[test]
+    fn logout_removal_cookies_match_expected_attributes() {
+        let (session, csrf) = logout_removal_cookies(true);
+        assert_eq!(session.name(), SESSION_COOKIE);
+        assert_eq!(session.value(), "");
+        assert_eq!(session.path(), Some("/"));
+        assert_eq!(session.max_age(), Some(time::Duration::ZERO));
+        assert_eq!(session.http_only(), Some(true));
+        assert_eq!(session.same_site(), Some(SameSite::Lax));
+        assert_eq!(session.secure(), Some(true));
+
+        assert_eq!(csrf.name(), CSRF_COOKIE);
+        assert_eq!(csrf.value(), "");
+        assert_eq!(csrf.path(), Some("/"));
+        assert_eq!(csrf.max_age(), Some(time::Duration::ZERO));
+        assert_eq!(csrf.same_site(), Some(SameSite::Lax));
+        assert_eq!(csrf.secure(), Some(true));
+
+        let (insecure_session, insecure_csrf) = logout_removal_cookies(false);
+        assert_eq!(insecure_session.secure(), Some(false));
+        assert_eq!(insecure_csrf.secure(), Some(false));
     }
 }

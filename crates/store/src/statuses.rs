@@ -897,6 +897,25 @@ pub const MAX_PROFILE_OFFSET: u32 = 10_000;
 ///
 /// Keyset pagination (`max_id`/`since_id`/`min_id`) is used when `sort` is `Newest` and
 /// `offset` is `None`. Non-default sorts or explicit offsets paginate with `OFFSET`.
+/// Recent public/unlisted statuses cached from a remote instance domain.
+pub async fn recent_by_domain(
+    pool: &PgPool,
+    domain: &str,
+    limit: i64,
+) -> Result<Vec<StatusRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {STATUS_COLUMNS} FROM status s JOIN account a ON a.id = s.account_id \
+          WHERE a.domain = $1 AND s.deleted_at IS NULL AND s.quarantined_at IS NULL \
+            AND s.visibility IN ('public', 'unlisted') \
+          ORDER BY s.created_at DESC, s.id DESC LIMIT $2"
+    );
+    sqlx::query_as::<_, StatusRow>(&sql)
+        .bind(domain)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn account_statuses_page(
     pool: &PgPool,
@@ -1786,7 +1805,7 @@ async fn refresh_reblogs_count(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE status SET reblogs_count = \
-             (SELECT count(*) FROM status WHERE reblog_of_id = $1 AND deleted_at IS NULL) \
+             (SELECT count(*) FROM status_boost WHERE status_id = $1) \
          WHERE id = $1",
     )
     .bind(original_id)
@@ -1822,6 +1841,10 @@ async fn cleanup_deleted_status(
         refresh_replies_count(&mut *conn, parent_id).await?;
     }
     if let Some(original_id) = reblog_of_id {
+        sqlx::query("DELETE FROM status_boost WHERE boost_status_id = $1")
+            .bind(status_id)
+            .execute(&mut *conn)
+            .await?;
         refresh_reblogs_count(&mut *conn, original_id).await?;
     }
     Ok(())
@@ -2220,6 +2243,23 @@ async fn insert_reblog(
         .bind(created_at)
         .fetch_one(&mut *tx)
         .await?;
+    sqlx::query(
+        "INSERT INTO status_boost \
+             (status_id, account_id, boost_status_id, activity_uri, local, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (status_id, account_id) DO UPDATE SET \
+             boost_status_id = COALESCE(EXCLUDED.boost_status_id, status_boost.boost_status_id), \
+             activity_uri = COALESCE(EXCLUDED.activity_uri, status_boost.activity_uri), \
+             local = status_boost.local OR EXCLUDED.local",
+    )
+    .bind(original_id)
+    .bind(account_id)
+    .bind(id)
+    .bind(wrapper_uri)
+    .bind(local)
+    .bind(created_at)
+    .execute(&mut *tx)
+    .await?;
     refresh_reblogs_count(&mut tx, original_id).await?;
     // A boost that happened on another instance is not news to this instance's timelines:
     // it is older than the moment the outbox was read, so fanning it out would insert a
@@ -2257,9 +2297,14 @@ pub async fn unreblog(
     .bind(account_id)
     .fetch_all(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM status_boost WHERE status_id = $1 AND account_id = $2")
+        .bind(original_id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     let sql = format!(
         "UPDATE status SET reblogs_count = \
-             (SELECT count(*) FROM status WHERE reblog_of_id = $1 AND deleted_at IS NULL) \
+             (SELECT count(*) FROM status_boost WHERE status_id = $1) \
          WHERE id = $1 AND deleted_at IS NULL \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -2550,10 +2595,10 @@ pub async fn reblogged_by(
     offset: i64,
     limit: i64,
 ) -> Result<Vec<crate::accounts::AccountRow>, sqlx::Error> {
-    let (audience_clause, author) = audience_clause(audience, "s.account_id");
+    let (audience_clause, author) = audience_clause(audience, "sb.account_id");
     let sql = format!(
-        "SELECT {columns} FROM status s JOIN account a ON a.id = s.account_id \
-          WHERE s.reblog_of_id = $1 AND s.deleted_at IS NULL \
+        "SELECT {columns} FROM status_boost sb JOIN account a ON a.id = sb.account_id \
+          WHERE sb.status_id = $1 \
             AND a.suspended_at IS NULL AND a.deleted_at IS NULL \
             AND ($2::text IS NULL OR a.id < $2) \
             AND {audience_clause} \

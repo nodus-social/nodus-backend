@@ -350,16 +350,16 @@ fn a_misskey_users_show_answer_maps_roles_and_marks_badges() {
     let shown = shown_user(&answer);
     let roles = shown.roles.expect("the answer carries roles");
     assert_eq!(roles.len(), 2);
-    assert_eq!(roles[0].name, "1年生");
+    assert_eq!(roles[0].name, "Member");
+    assert!(!roles[0].badge);
+    assert_eq!(roles[0].color.as_deref(), Some("#abc"));
+    assert_eq!(roles[0].icon_url, None, "an unsafe icon URL is dropped");
+    assert_eq!(roles[1].name, "1年生");
     assert!(
-        roles[0].badge,
+        roles[1].badge,
         "badgeRoles marks the shared role as a badge"
     );
-    assert_eq!(roles[0].description, "Misskey.ioを使い始めて0年経過");
-    assert_eq!(roles[1].name, "Member");
-    assert!(!roles[1].badge);
-    assert_eq!(roles[1].color.as_deref(), Some("#abc"));
-    assert_eq!(roles[1].icon_url, None, "an unsafe icon URL is dropped");
+    assert_eq!(roles[1].description, "Misskey.ioを使い始めて0年経過");
 }
 
 #[test]
@@ -825,4 +825,44 @@ fn a_featured_collection_is_capped_and_follows_next_only_on_origin() {
         ),
         None
     );
+}
+
+#[test]
+fn misskey_shown_user_parses_avatar_decorations_and_created_at() {
+    let answer = json!({
+        "username": "coffee_oishii",
+        "createdAt": "2021-05-10T12:34:56Z",
+        "avatarDecorations": [
+            { "id": "d1", "url": "https://misskey.io/deco/1.png", "offsetX": 0.5 },
+            { "id": "d1", "url": "https://misskey.io/deco/1.png", "showBelow": true }
+        ]
+    });
+    let shown = shown_user(&answer);
+    assert_eq!(
+        shown.created_at.map(|dt| dt.to_rfc3339()),
+        Some("2021-05-10T12:34:56+00:00".to_owned())
+    );
+    let decos = shown.avatar_decorations.expect("decorations parsed");
+    assert_eq!(decos.len(), 2, "duplicate ids preserved");
+    assert_eq!(decos[0].offset_x, 0.5);
+    assert!(decos[1].show_below);
+
+    let invalid = shown_user(&json!({ "createdAt": "not-a-date" }));
+    assert_eq!(invalid.created_at, None);
+    assert_eq!(invalid.avatar_decorations, None);
+}
+
+#[test]
+fn actor_document_parses_avatar_decorations_from_extension() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "avatarDecorations": [
+            { "id": "ext", "url": "https://misskey.io/deco/ext.png", "flipH": true }
+        ]
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    let decos = facts.avatar_decorations.expect("decorations parsed");
+    assert_eq!(decos.len(), 1);
+    assert!(decos[0].flip_h);
 }

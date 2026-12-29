@@ -16,7 +16,7 @@ use crate::emoji::{self, CustomEmoji};
 use crate::error::ApiResult;
 use crate::profile_fields::{PROFILE_FIELDS_MAX, PROFILE_FIELD_MAX_CHARS};
 use crate::remote::Signer;
-use crate::roles::{self, AccountRole};
+use crate::roles::{self, AccountRole, AvatarDecoration};
 use crate::state::AppState;
 
 /// One profile property row, reduced to the plain text a profile field holds.
@@ -65,6 +65,8 @@ pub(super) struct ActorFacts {
     pub(super) emojis: Vec<CustomEmoji>,
     /// Roles a top-level actor extension published, when one carries them.
     pub(super) roles: Option<Vec<AccountRole>>,
+    /// Avatar decorations a top-level actor extension published, when one carries them.
+    pub(super) avatar_decorations: Option<Vec<AvatarDecoration>>,
     pub(super) followers: Option<String>,
     pub(super) following: Option<String>,
     pub(super) outbox: Option<String>,
@@ -116,7 +118,7 @@ pub(super) async fn fetch_and_store(
         |shown| emoji::merge(&facts.emojis, &shown.emojis),
     );
     let stored_emojis = emoji::stored(&account_emojis);
-    let account_roles = if facts.misskey {
+    let mut account_roles = if facts.misskey {
         shown
             .as_ref()
             .and_then(|shown| shown.roles.clone())
@@ -126,7 +128,21 @@ pub(super) async fn fetch_and_store(
         // roles if the account previously resolved as a Misskey profile.
         Some(facts.roles.unwrap_or_default())
     };
+    if let Some(roles_vec) = account_roles.as_mut() {
+        roles::populate_icon_blurhashes(state, roles_vec, budget).await;
+    }
     let stored_roles = account_roles.as_ref().map(|roles| roles::stored(roles));
+    let account_decorations = if facts.misskey {
+        shown
+            .as_ref()
+            .and_then(|shown| shown.avatar_decorations.clone())
+            .or(facts.avatar_decorations)
+    } else {
+        Some(facts.avatar_decorations.unwrap_or_default())
+    };
+    let stored_decorations = account_decorations
+        .as_ref()
+        .map(|decorations| roles::stored_decorations(decorations));
     let featured = facts.featured.clone();
     let found = RemoteBackfill {
         followers_count: followers,
@@ -135,6 +151,7 @@ pub(super) async fn fetch_and_store(
         fields: fields.as_ref(),
         emojis: Some(&stored_emojis),
         roles: stored_roles.as_ref(),
+        avatar_decorations: stored_decorations.as_ref(),
         display_name: non_empty(&facts.display_name),
         // A peer that publishes no summary but describes itself through its API still has
         // a bio; the answer's description is already escaped.
@@ -176,6 +193,17 @@ pub(super) async fn fetch_and_store(
             .as_ref()
             .and_then(|shown| shown.bot)
             .or(Some(facts.bot)),
+        created_at: shown.as_ref().and_then(|shown| shown.created_at),
+        is_cat: shown.as_ref().and_then(|shown| shown.is_cat),
+        online_status: shown
+            .as_ref()
+            .and_then(|shown| shown.online_status.as_deref()),
+        followers_visibility: shown
+            .as_ref()
+            .and_then(|shown| shown.followers_visibility.as_deref()),
+        following_visibility: shown
+            .as_ref()
+            .and_then(|shown| shown.following_visibility.as_deref()),
     };
     let saved = accounts::save_remote_backfill(state.store().pool(), &account.id, &found).await?;
     if let Some(row) = saved.as_ref() {
@@ -301,6 +329,9 @@ pub(super) fn actor_facts(document: &Value, host: &str) -> ActorFacts {
         fields: profile_rows(document.get("attachment")),
         emojis: emoji::from_tags(document.get("tag")),
         roles: document.as_object().and_then(roles::from_actor_extra),
+        avatar_decorations: document
+            .as_object()
+            .and_then(roles::from_actor_extra_decorations),
         followers: collection_url(document.get("followers")),
         following: collection_url(document.get("following")),
         outbox: collection_url(document.get("outbox")),
@@ -608,6 +639,39 @@ async fn sync_remote_pins(
     }
 }
 
+/// Whether a stored pinned Misskey note needs repair via `refresh_note`.
+async fn pin_needs_repair(
+    pool: &sqlx::PgPool,
+    row: &statuses::StatusRow,
+    pin: &misskey::PinnedNote,
+) -> bool {
+    let pin_has_sensitive_file = pin.note.as_ref().is_some_and(|note| {
+        note.get("files")
+            .and_then(Value::as_array)
+            .is_some_and(|files| files.iter().any(super::thread::misskey_file_is_sensitive))
+    });
+    let missing_emojis = if row.content.contains(':') {
+        let stored_codes: std::collections::HashSet<String> = statuses::emojis_of(pool, &row.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.shortcode)
+            .collect();
+        let dummy = serde_json::json!({
+            "content": row.content_html,
+            "summary": row.spoiler_text,
+            "emojis": stored_codes
+                .into_iter()
+                .map(|c| (c, Value::String(String::new())))
+                .collect::<serde_json::Map<String, Value>>(),
+        });
+        !super::thread::missing_emoji_shortcodes(&dummy).is_empty()
+    } else {
+        false
+    };
+    (!row.sensitive && pin_has_sensitive_file) || !row.content_html.contains('<') || missing_emojis
+}
+
 /// Stores the pinned posts a Misskey `users/show` answer named.
 async fn sync_misskey_pins(
     state: &AppState,
@@ -619,26 +683,68 @@ async fn sync_misskey_pins(
     budget: &Budget,
 ) -> ApiResult<()> {
     let pool = state.store().pool();
+    let host = url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
     let mut pinned = Vec::new();
     for pin in pins.iter().take(super::PINNED_NOTES_MAX) {
         let Some(uri) = misskey::pinned_uri(pin, origin) else {
             continue;
         };
-        if super::same_origin_url(&uri, actor_uri).is_none() {
+        let Some(url) = super::same_origin_url(&uri, actor_uri) else {
             continue;
-        }
+        };
         let existing = statuses::by_uri(pool, &uri).await?;
-        if existing.is_none() {
-            if let Some(note) = pin.note.as_ref() {
-                let parent = super::thread::misskey_reply_parent_uri(note, origin);
-                if let Some(document) =
-                    super::thread::misskey_note_document(note, origin, parent.as_deref())
-                {
+        let needs_repair = match existing.as_ref() {
+            None => false,
+            Some(row) => pin_needs_repair(pool, row, pin).await,
+        };
+
+        if existing.is_none() || needs_repair {
+            let ap_doc = if host.is_empty() {
+                None
+            } else {
+                super::get_json(state, &url, &host, signer, budget).await
+            };
+            let document = match ap_doc {
+                Some(doc) => Some(doc),
+                None => {
+                    if let Some(note) = pin.note.as_ref() {
+                        let parent = super::thread::misskey_reply_parent_uri(note, origin);
+                        let mut doc =
+                            super::thread::misskey_note_document(note, origin, parent.as_deref());
+                        if let Some(ref mut doc) = doc {
+                            if !host.is_empty() {
+                                super::thread::resolve_missing_local_emojis(
+                                    state, origin, &host, doc, signer, budget,
+                                )
+                                .await;
+                            }
+                        }
+                        doc
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(document) = document {
+                let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
+                if existing.is_some() {
+                    let refresh =
+                        crate::activitypub::refresh_note(state, account, &document, quote_fetch);
+                    if let Err(error) = Box::pin(refresh).await {
+                        tracing::debug!(
+                            note = %uri,
+                            message = error.message(),
+                            "skipped repairing a pinned Misskey note"
+                        );
+                    }
+                } else {
                     let id = super::published_id(
                         &uri,
                         document.get("published").and_then(Value::as_str),
                     );
-                    let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
                     let ingest = crate::activitypub::ingest_note_with_id(
                         state,
                         account,

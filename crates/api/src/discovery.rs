@@ -179,14 +179,27 @@ async fn resolve_named_account(
     viewer: Option<&str>,
 ) -> Option<nodus_server_store::accounts::AccountRow> {
     let target = crate::remote::parse_target(term)?;
+    let local_domain = &state.instance().domain;
+    let is_local_handle = matches!(
+        &target,
+        crate::remote::Target::Handle { host, .. } if host.eq_ignore_ascii_case(local_domain)
+    );
     let known_id = match &target {
         crate::remote::Target::Handle { user, host } => found.iter().find_map(|account| {
-            (account.username.eq_ignore_ascii_case(user)
-                && account
+            let host_matches = if is_local_handle {
+                !account.acct.contains('@')
+                    || account
+                        .acct
+                        .rsplit_once('@')
+                        .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(host))
+            } else {
+                account
                     .acct
                     .rsplit_once('@')
-                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(host)))
-            .then(|| account.id.clone())
+                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(host))
+            };
+            (account.username.eq_ignore_ascii_case(user) && host_matches)
+                .then(|| account.id.clone())
         }),
         crate::remote::Target::Link { .. } => None,
     };
@@ -201,6 +214,12 @@ async fn resolve_named_account(
                 .await
                 .unwrap_or(row),
         );
+    }
+    if is_local_handle {
+        // Do not WebFinger our own domain when a local handle is missing or not in the
+        // first page of search results.
+        let row = stored_target(state, &target).await?;
+        return listable_target(state, row, viewer).await;
     }
     // Parallel anonymous resolutions of the same handle or link collapse into one
     // outbound lookup: the leader stores the actor and a waiter re-reads the durable row
@@ -265,6 +284,9 @@ async fn resolve_named_account(
         error
     })
     .ok()?;
+    let row = crate::backfill::refresh_metadata(state, row.clone())
+        .await
+        .unwrap_or(row);
     listable_target(state, row, viewer).await
 }
 
@@ -321,7 +343,12 @@ async fn stored_target(
     let pool = state.store().pool();
     match target {
         crate::remote::Target::Handle { user, host } => {
-            nodus_server_store::accounts::by_handle(pool, user, Some(host))
+            let domain = if host.eq_ignore_ascii_case(&state.instance().domain) {
+                None
+            } else {
+                Some(host.as_str())
+            };
+            nodus_server_store::accounts::by_handle(pool, user, domain)
                 .await
                 .ok()
                 .flatten()
@@ -415,8 +442,20 @@ pub struct EmojiDto {
 }
 
 /// `GET /api/v1/custom_emojis`
-pub async fn custom_emojis(State(state): State<AppState>) -> ApiResult<Json<Vec<EmojiDto>>> {
-    let rows = nodus_server_store::collections::custom_emojis(state.store().pool(), false).await?;
+pub async fn custom_emojis(
+    State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
+) -> ApiResult<Json<Vec<EmojiDto>>> {
+    let rows = match auth.as_ref() {
+        Some(auth) => {
+            nodus_server_store::collections::custom_emojis_for_viewer(
+                state.store().pool(),
+                &auth.0.account.id,
+            )
+            .await?
+        }
+        None => nodus_server_store::collections::custom_emojis(state.store().pool(), false).await?,
+    };
     Ok(Json(
         rows.into_iter()
             .map(|row| EmojiDto {

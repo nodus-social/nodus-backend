@@ -162,6 +162,7 @@ fn classify(rel: &str, path: &str) -> (&'static str, &'static str, Option<&'stat
         || matches!(
             rel,
             "nodus.rs"
+                | "groups.rs"
                 | "libraries.rs"
                 | "highlights.rs"
                 | "pages.rs"

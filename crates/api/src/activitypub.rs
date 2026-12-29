@@ -903,6 +903,8 @@ async fn update_remote_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let status_sensitive = note.sensitive || !note.summary.trim().is_empty();
+    let stored_sensitive = status_sensitive || all_attachments_sensitive(value);
     let visibility = (value.get("to").is_some() || value.get("cc").is_some())
         .then(|| addressed(&note.to, &note.cc));
     let Some(row) = statuses::update_remote_content_with_details(
@@ -912,7 +914,7 @@ async fn update_remote_note(
         &content,
         &content_html,
         &spoiler_text,
-        note.sensitive,
+        stored_sensitive,
         visibility,
         &note_details(note),
     )
@@ -921,7 +923,7 @@ async fn update_remote_note(
         return Ok(());
     };
     record_inline_counts(state, value, &row.id).await?;
-    store_note_extras(state, remote, note, value, &row).await?;
+    store_note_extras(state, remote, note, value, status_sensitive, &row).await?;
     store_note_poll(state, value, &row).await?;
     let signer = crate::backfill::signer(state).await;
     let budget = crate::backfill::Budget::start(crate::quote::INBOUND_QUOTE_BUDGET);
@@ -936,6 +938,36 @@ async fn update_remote_note(
     )
     .await?;
     Ok(())
+}
+
+async fn resolve_actor_extras(
+    state: &AppState,
+    existing: &AccountRow,
+    actor: &Actor,
+) -> (Option<Value>, Option<Value>) {
+    let misskey_extras = if actor_marks_misskey(actor) {
+        crate::backfill::misskey_roles(state, existing).await
+    } else {
+        None
+    };
+    let (misskey_roles, misskey_decorations) = match misskey_extras {
+        Some((roles, decorations)) => (roles, decorations),
+        None => (None, None),
+    };
+    let roles = if let Some(mut roles) = crate::roles::from_actor_extra(&actor.extra) {
+        let budget = crate::backfill::Budget::start(std::time::Duration::from_secs(4));
+        crate::roles::populate_icon_blurhashes(state, &mut roles, &budget).await;
+        Some(crate::roles::stored(&roles))
+    } else {
+        misskey_roles
+    };
+    let avatar_decorations =
+        if let Some(decorations) = crate::roles::from_actor_extra_decorations(&actor.extra) {
+            Some(crate::roles::stored_decorations(&decorations))
+        } else {
+            misskey_decorations
+        };
+    (roles, avatar_decorations)
 }
 
 /// Applies a freshly fetched actor document to the stored row and says which fields moved.
@@ -960,13 +992,7 @@ pub async fn apply_actor_refresh(
         .as_deref()
         .filter(|url| validate_remote_url(url).is_ok());
     let emojis = crate::emoji::stored(&crate::emoji::from_tags(actor.extra.get("tag")));
-    let roles = if let Some(roles) = crate::roles::from_actor_extra(&actor.extra) {
-        Some(crate::roles::stored(&roles))
-    } else if actor_marks_misskey(actor) {
-        crate::backfill::misskey_roles(state, existing).await
-    } else {
-        None
-    };
+    let (roles, avatar_decorations) = resolve_actor_extras(state, existing, actor).await;
     let mut changed = Vec::new();
     if existing.display_name != display_name {
         changed.push("display_name".to_owned());
@@ -979,6 +1005,12 @@ pub async fn apply_actor_refresh(
     }
     if roles.as_ref().is_some_and(|roles| existing.roles != *roles) {
         changed.push("roles".to_owned());
+    }
+    if avatar_decorations
+        .as_ref()
+        .is_some_and(|decos| existing.avatar_decorations != *decos)
+    {
+        changed.push("avatar_decorations".to_owned());
     }
     if let Some(url) = avatar_url {
         if existing.avatar_url.as_deref() != Some(url) {
@@ -1002,11 +1034,16 @@ pub async fn apply_actor_refresh(
             header_url,
             emojis: Some(&emojis),
             roles: roles.as_ref(),
+            avatar_decorations: avatar_decorations.as_ref(),
             language: details.language.as_deref(),
             location: details.location.as_deref(),
             birthday: details.birthday.as_deref(),
             avatar_blurhash: details.avatar_blurhash.as_deref(),
             banner_blurhash: details.banner_blurhash.as_deref(),
+            is_cat: None,
+            online_status: None,
+            followers_visibility: None,
+            following_visibility: None,
         },
     )
     .await?
@@ -1047,6 +1084,8 @@ async fn update_remote_actor_document(
     let emojis = crate::emoji::stored(&crate::emoji::from_tags(value.get("tag")));
     let roles =
         crate::roles::from_actor_extra(&actor.extra).map(|roles| crate::roles::stored(&roles));
+    let avatar_decorations = crate::roles::from_actor_extra_decorations(&actor.extra)
+        .map(|decos| crate::roles::stored_decorations(&decos));
     let details = crate::backfill::actor_profile_details(value);
     let updated = accounts::update_remote_profile(
         state.store().pool(),
@@ -1064,11 +1103,16 @@ async fn update_remote_actor_document(
                 .filter(|url| validate_remote_url(url).is_ok()),
             emojis: Some(&emojis),
             roles: roles.as_ref(),
+            avatar_decorations: avatar_decorations.as_ref(),
             language: details.language.as_deref(),
             location: details.location.as_deref(),
             birthday: details.birthday.as_deref(),
             avatar_blurhash: details.avatar_blurhash.as_deref(),
             banner_blurhash: details.banner_blurhash.as_deref(),
+            is_cat: None,
+            online_status: None,
+            followers_visibility: None,
+            following_visibility: None,
         },
     )
     .await?;
@@ -1510,8 +1554,18 @@ async fn upsert_remote_actor(
         .await?
         .unwrap_or(row);
     let row = if let Some(roles) = crate::roles::from_actor_extra(&actor.extra) {
+        let mut roles = roles;
+        crate::roles::apply_cached_icon_blurhashes(&mut roles);
         let roles = crate::roles::stored(&roles);
         accounts::set_roles(state.store().pool(), actor_url, &roles)
+            .await?
+            .unwrap_or(row)
+    } else {
+        row
+    };
+    let row = if let Some(decorations) = crate::roles::from_actor_extra_decorations(&actor.extra) {
+        let decorations = crate::roles::stored_decorations(&decorations);
+        accounts::set_avatar_decorations(state.store().pool(), actor_url, &decorations)
             .await?
             .unwrap_or(row)
     } else {
@@ -1647,6 +1701,11 @@ async fn undo_local(state: &AppState, remote: &AccountRow, activity: &Activity) 
                         undo_reaction(state, remote, target, reaction_content(inner)).await?;
                     }
                 }
+                ActivityKind::Announce => {
+                    if let Some(target) = activity_target_id(inner) {
+                        undo_announce(state, remote, target).await?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1691,6 +1750,19 @@ async fn undo_reaction(
     Ok(())
 }
 
+async fn undo_announce(state: &AppState, remote: &AccountRow, target: &str) -> ApiResult<()> {
+    let pool = state.store().pool();
+    let Some(row) = statuses::by_uri(pool, target).await? else {
+        return Ok(());
+    };
+    if let Some((_, boosts)) = statuses::unreblog(pool, &remote.id, &row.id).await? {
+        for boost_id in &boosts {
+            crate::home::hide(state, &remote.id, boost_id).await;
+        }
+    }
+    Ok(())
+}
+
 async fn boost_local(
     state: &AppState,
     remote: &AccountRow,
@@ -1702,12 +1774,25 @@ async fn boost_local(
     else {
         return Ok(());
     };
+    let wrapper_uri = crate::backfill::boost_uri(activity_id);
     if !row.local {
+        let published_at = published
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map_or_else(chrono::Utc::now, |dt| dt.with_timezone(&chrono::Utc));
+        nodus_server_store::boosts::record_edge(
+            state.store().pool(),
+            &row.id,
+            &remote.id,
+            None,
+            wrapper_uri,
+            false,
+            published_at,
+        )
+        .await?;
         return Ok(());
     }
     let actor_uri = remote.uri.as_deref().unwrap_or(&remote.id);
     let id = crate::backfill::boost_id(activity_id, actor_uri, target, published);
-    let wrapper_uri = crate::backfill::boost_uri(activity_id);
     nodus_server_store::statuses::reblog_with_id(
         state.store().pool(),
         &remote.id,
@@ -1829,6 +1914,8 @@ async fn ingest_note_document(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let status_sensitive = note.sensitive || !note.summary.trim().is_empty();
+    let stored_sensitive = status_sensitive || all_attachments_sensitive(value);
     let derived = crate::backfill::published_id(&note.id, Some(&note.published));
     let row = statuses::upsert_remote_with_details(
         state.store().pool(),
@@ -1839,7 +1926,7 @@ async fn ingest_note_document(
             content: &content,
             content_html: &content_html,
             spoiler_text: &spoiler_text,
-            sensitive: note.sensitive,
+            sensitive: stored_sensitive,
             visibility: addressed(&note.to, &note.cc),
             in_reply_to_id: parent.as_ref().map(|row| row.id.as_str()),
             in_reply_to_account_id: parent.as_ref().map(|row| row.account_id.as_str()),
@@ -1849,7 +1936,7 @@ async fn ingest_note_document(
     )
     .await?;
     record_inline_counts(state, value, &row.id).await?;
-    store_note_extras(state, remote, &note, value, &row).await?;
+    store_note_extras(state, remote, &note, value, status_sensitive, &row).await?;
     store_note_poll(state, value, &row).await?;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
     crate::home::fan_out(state, &row).await;
@@ -1901,6 +1988,64 @@ async fn ensure_note_from_actor(
     Ok(())
 }
 
+/// Whether a URL carries a `sensitive=true` query parameter.
+pub(crate) fn url_has_sensitive_param(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|parsed| {
+        parsed
+            .query_pairs()
+            .any(|(key, value)| key == "sensitive" && value.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn attachment_items(value: &Value) -> &[Value] {
+    match value.get("attachment") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(single @ Value::Object(_)) => std::slice::from_ref(single),
+        _ => &[],
+    }
+}
+
+fn attachment_url(item: &Value) -> Option<&str> {
+    match item.get("url") {
+        Some(Value::String(raw)) => Some(raw.as_str()),
+        Some(Value::Object(map)) => map.get("href").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+fn attachment_item_sensitive(item: &Value) -> bool {
+    if item.get("sensitive").and_then(Value::as_bool) == Some(true)
+        || item.get("isSensitive").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    attachment_url(item).is_some_and(url_has_sensitive_param)
+}
+
+/// Whether any attachment in an ActivityPub note document marks itself sensitive.
+#[cfg(test)]
+pub(crate) fn any_attachment_sensitive(value: &Value) -> bool {
+    attachment_items(value)
+        .iter()
+        .any(attachment_item_sensitive)
+}
+
+/// Whether every attachment in an ActivityPub note document marks itself sensitive.
+pub(crate) fn all_attachments_sensitive(value: &Value) -> bool {
+    let items = attachment_items(value);
+    !items.is_empty() && items.iter().all(attachment_item_sensitive)
+}
+
+fn raw_attachment_sensitive(value: &Value, url: &str) -> bool {
+    if url_has_sensitive_param(url) {
+        return true;
+    }
+    attachment_items(value)
+        .iter()
+        .find(|item| attachment_url(item) == Some(url))
+        .is_some_and(attachment_item_sensitive)
+}
+
 /// Keeps the parts of an ingested note that live outside the status row: who it mentions,
 /// its hashtags, its custom emoji and its media.
 async fn store_note_extras(
@@ -1908,18 +2053,26 @@ async fn store_note_extras(
     remote: &AccountRow,
     note: &Note,
     value: &Value,
+    sensitive: bool,
     row: &StatusRow,
 ) -> ApiResult<()> {
     replace_note_references(state, note, row).await?;
+    let attachments = remote_attachments(note, value);
+    let needs_preview = attachments.iter().any(|attachment| {
+        attachment.blurhash.is_none() || attachment.width.is_none() || attachment.height.is_none()
+    });
     media::replace_remote(
         state.store().pool(),
         &row.id,
         &remote.id,
-        note.sensitive,
-        &remote_attachments(note, value),
+        sensitive,
+        &attachments,
     )
     .await?;
     screen_note(state, remote, row).await;
+    if needs_preview {
+        crate::media_preview::enqueue_status(state.clone(), row.id.clone(), remote.domain.clone());
+    }
     Ok(())
 }
 
@@ -1977,16 +2130,27 @@ async fn screen_note(state: &AppState, remote: &AccountRow, row: &StatusRow) {
 /// so only the fields the peer re-published move.
 async fn refresh_note_media(
     state: &AppState,
+    domain: Option<&str>,
     note: &Note,
     value: &Value,
+    sensitive: bool,
     row: &StatusRow,
 ) -> ApiResult<()> {
     let attachments = remote_attachments(note, value);
     if attachments.is_empty() {
         return Ok(());
     }
-    media::update_remote_metadata(state.store().pool(), &row.id, note.sensitive, &attachments)
-        .await?;
+    let needs_preview = attachments.iter().any(|attachment| {
+        attachment.blurhash.is_none() || attachment.width.is_none() || attachment.height.is_none()
+    });
+    media::update_remote_metadata(state.store().pool(), &row.id, sensitive, &attachments).await?;
+    if needs_preview {
+        crate::media_preview::enqueue_status(
+            state.clone(),
+            row.id.clone(),
+            domain.map(str::to_owned),
+        );
+    }
     Ok(())
 }
 
@@ -2016,6 +2180,8 @@ pub(crate) async fn refresh_note(
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
+    let status_sensitive = note.sensitive || !note.summary.trim().is_empty();
+    let stored_sensitive = status_sensitive || all_attachments_sensitive(value);
     let visibility = (value.get("to").is_some() || value.get("cc").is_some())
         .then(|| addressed(&note.to, &note.cc));
     let details = note_details(&note);
@@ -2026,7 +2192,7 @@ pub(crate) async fn refresh_note(
     let content_changed = existing.content != content
         || existing.content_html != content_html
         || existing.spoiler_text != spoiler_text
-        || existing.sensitive != note.sensitive
+        || existing.sensitive != stored_sensitive
         || visibility.is_some_and(|visibility| existing.visibility != visibility)
         || details_changed;
     let row = if content_changed {
@@ -2037,7 +2203,7 @@ pub(crate) async fn refresh_note(
             &content,
             &content_html,
             &spoiler_text,
-            note.sensitive,
+            stored_sensitive,
             visibility,
             &details,
         )
@@ -2048,7 +2214,15 @@ pub(crate) async fn refresh_note(
     };
     record_inline_counts(state, value, &row.id).await?;
     replace_note_references(state, &note, &row).await?;
-    refresh_note_media(state, &note, value, &row).await?;
+    refresh_note_media(
+        state,
+        remote.domain.as_deref(),
+        &note,
+        value,
+        status_sensitive,
+        &row,
+    )
+    .await?;
     screen_note(state, remote, &row).await;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
     Ok(())
@@ -2197,14 +2371,9 @@ async fn store_note_poll(state: &AppState, value: &Value, row: &StatusRow) -> Ap
 /// The typed `Attachment` does not model the placeholder, so it is read back from the
 /// document by URL; a peer that sends none keeps `None` rather than an empty string.
 fn raw_blurhash<'a>(value: &'a Value, url: &str) -> Option<&'a str> {
-    let attachments = match value.get("attachment") {
-        Some(Value::Array(items)) => items.as_slice(),
-        Some(item @ Value::Object(_)) => std::slice::from_ref(item),
-        _ => return None,
-    };
-    attachments
+    attachment_items(value)
         .iter()
-        .find(|item| item.get("url").and_then(Value::as_str) == Some(url))
+        .find(|item| attachment_url(item) == Some(url))
         .and_then(|item| item.get("blurhash"))
         .and_then(Value::as_str)
         .filter(|hash| !hash.is_empty())
@@ -2279,6 +2448,7 @@ fn remote_attachments<'a>(note: &'a Note, value: &'a Value) -> Vec<media::Remote
                     .height
                     .and_then(|value| i32::try_from(value).ok()),
                 blurhash: raw_blurhash(value, &attachment.url),
+                sensitive: raw_attachment_sensitive(value, &attachment.url),
             })
         })
         .collect()
@@ -5488,5 +5658,116 @@ mod tests {
             Id::deterministic(note_uri, 1_767_225_600_000).to_string(),
             "the id is the canonical uri and published-time hash, not random state"
         );
+    }
+
+    #[test]
+    fn any_attachment_sensitive_detects_flags_and_url_query_param() {
+        assert!(!any_attachment_sensitive(&json!({
+            "attachment": [{
+                "type": "Image",
+                "url": "https://misskey.io/files/safe.png"
+            }]
+        })));
+        assert!(any_attachment_sensitive(&json!({
+            "attachment": [{
+                "type": "Image",
+                "url": "https://misskey.io/files/a.png",
+                "sensitive": true
+            }]
+        })));
+        assert!(any_attachment_sensitive(&json!({
+            "attachment": [{
+                "type": "Image",
+                "url": "https://misskey.io/files/b.png",
+                "isSensitive": true
+            }]
+        })));
+        assert!(any_attachment_sensitive(&json!({
+            "attachment": {
+                "type": "Image",
+                "url": { "href": "https://misskey.io/files/c.png?sensitive=true" }
+            }
+        })));
+        assert!(url_has_sensitive_param(
+            "https://misskey.io/files/d.png?foo=1&sensitive=TRUE"
+        ));
+        assert!(!url_has_sensitive_param(
+            "https://misskey.io/files/d.png?sensitive=false"
+        ));
+    }
+
+    #[test]
+    fn all_attachments_sensitive_and_per_attachment_metadata_handle_mixed_and_link_urls() {
+        let empty = json!({ "attachment": [] });
+        assert!(!all_attachments_sensitive(&empty));
+
+        let single_sensitive = json!({
+            "attachment": [{
+                "type": "Image",
+                "url": "https://misskey.io/files/only.png",
+                "sensitive": true
+            }]
+        });
+        assert!(all_attachments_sensitive(&single_sensitive));
+
+        let all_sensitive = json!({
+            "attachment": [
+                {
+                    "type": "Image",
+                    "url": "https://misskey.io/files/a.png",
+                    "sensitive": true
+                },
+                {
+                    "type": "Image",
+                    "url": { "href": "https://misskey.io/files/b.png?sensitive=true" }
+                }
+            ]
+        });
+        assert!(all_attachments_sensitive(&all_sensitive));
+
+        let mixed = json!({
+            "id": "https://misskey.io/notes/mixed1",
+            "type": "Note",
+            "attributedTo": "https://misskey.io/users/u1",
+            "content": "<p>mixed</p>",
+            "attachment": [
+                {
+                    "type": "Image",
+                    "url": { "href": "https://misskey.io/files/safe.png" },
+                    "mediaType": "image/png",
+                    "blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+                },
+                {
+                    "type": "Image",
+                    "url": { "href": "https://misskey.io/files/nsfw.png?sensitive=true" },
+                    "mediaType": "image/png",
+                    "blurhash": "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
+                }
+            ]
+        });
+        assert!(!all_attachments_sensitive(&mixed));
+        assert_eq!(
+            raw_blurhash(&mixed, "https://misskey.io/files/safe.png"),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert_eq!(
+            raw_blurhash(&mixed, "https://misskey.io/files/nsfw.png?sensitive=true"),
+            Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
+        );
+        assert!(!raw_attachment_sensitive(
+            &mixed,
+            "https://misskey.io/files/safe.png"
+        ));
+        assert!(raw_attachment_sensitive(
+            &mixed,
+            "https://misskey.io/files/nsfw.png?sensitive=true"
+        ));
+        let note = Note::from_json(&mixed).expect("parse note");
+        let parsed = remote_attachments(&note, &mixed);
+        assert_eq!(parsed.len(), 2);
+        assert!(!parsed[0].sensitive);
+        assert_eq!(parsed[0].blurhash, Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"));
+        assert!(parsed[1].sensitive);
+        assert_eq!(parsed[1].blurhash, Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"));
     }
 }

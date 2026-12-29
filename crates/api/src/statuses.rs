@@ -189,7 +189,7 @@ pub(crate) async fn create_in_group(
 async fn respond_to_create(
     state: &AppState,
     auth: &Auth,
-    request: CreateStatus,
+    mut request: CreateStatus,
 ) -> ApiResult<Response> {
     if let Some(at) = request.scheduled_at.as_deref() {
         let at = chrono::DateTime::parse_from_rfc3339(at.trim())
@@ -205,14 +205,44 @@ async fn respond_to_create(
         validated(&request)?;
         validated_place(&request)?;
         validated_event(&request)?;
-        if let Some(group_id) = request.group_id.as_deref().filter(|id| !id.is_empty()) {
+        let in_reply_to = match request.in_reply_to_id.as_deref() {
+            Some(id) => Some(visible_status_for_viewer(state, Some(&auth.0.account.id), id).await?),
+            None => None,
+        };
+        let requested_group_id = request
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let effective_group_id = resolve_reply_group_id(
+            requested_group_id,
+            in_reply_to
+                .as_ref()
+                .and_then(|parent| parent.group_id.as_deref()),
+        )?
+        .map(ToOwned::to_owned);
+        if let Some(group_id) = effective_group_id.as_deref() {
             let _ = validate_group_posting(state, &auth.0.account.id, group_id).await?;
         }
+        request.group_id = effective_group_id;
         let queued = crate::schedules::store(state, &auth.0.account.id, at, &request).await?;
         return Ok(Json(queued).into_response());
     }
     let row = publish(state, &auth.0.account.id, request).await?;
     Ok(Json(dto(state, &row, Some(auth)).await?).into_response())
+}
+
+fn resolve_reply_group_id<'a>(
+    requested: Option<&'a str>,
+    parent_group_id: Option<&'a str>,
+) -> ApiResult<Option<&'a str>> {
+    match (parent_group_id, requested) {
+        (Some(parent_gid), None) => Ok(Some(parent_gid)),
+        (Some(parent_gid), Some(req_gid)) if req_gid != parent_gid => Err(ApiError::unprocessable(
+            "Replies to a group post must stay in that group",
+        )),
+        (_, other) => Ok(other),
+    }
 }
 
 /// Confirms the author may post into the group, answering whether non-group followers
@@ -339,11 +369,31 @@ pub(crate) async fn publish(
     let poll = validated_poll(&request)?;
     let place = validated_place(&request)?;
     let event = validated_event(&request)?;
-    let group_id = request
+    // The parent is read under the author's own visibility rule: a reply names its parent
+    // and its author, so answering an id the author cannot open would confirm that the
+    // post exists and who wrote it.
+    let in_reply_to = match request.in_reply_to_id.as_deref() {
+        Some(id) => Some(visible_status_for_viewer(state, Some(account_id), id).await?),
+        None => None,
+    };
+    // Mastodon replies inherit their parent's audience unless the caller names one:
+    // answering a direct message without repeating `visibility=direct` stays private.
+    if request.visibility.is_none() {
+        if let Some(parent) = &in_reply_to {
+            visibility.clone_from(&parent.visibility);
+        }
+    }
+    let requested_group_id = request
         .group_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty());
+    let group_id = resolve_reply_group_id(
+        requested_group_id,
+        in_reply_to
+            .as_ref()
+            .and_then(|parent| parent.group_id.as_deref()),
+    )?;
     let deliver_create = match group_id {
         Some(group_id) => validate_group_posting(state, account_id, group_id).await?,
         None => true,
@@ -368,20 +418,6 @@ pub(crate) async fn publish(
     };
     let mention_ids = resolve_mentions(state, text).await?;
     let tags = extract_tags(text);
-    // The parent is read under the author's own visibility rule: a reply names its parent
-    // and its author, so answering an id the author cannot open would confirm that the
-    // post exists and who wrote it.
-    let in_reply_to = match request.in_reply_to_id.as_deref() {
-        Some(id) => Some(visible_status_for_viewer(state, Some(account_id), id).await?),
-        None => None,
-    };
-    // Mastodon replies inherit their parent's audience unless the caller names one:
-    // answering a direct message without repeating `visibility=direct` stays private.
-    if request.visibility.is_none() {
-        if let Some(parent) = &in_reply_to {
-            visibility.clone_from(&parent.visibility);
-        }
-    }
     let id = Id::new().to_string();
     let rendered = render(text);
     let poll_id = poll.as_ref().map(|_| format!("{id}:poll"));
@@ -827,9 +863,12 @@ pub async fn reblogged_by(
     auth: Auth,
     Path(id): Path<String>,
     Query(query): Query<InteractionQuery>,
-) -> ApiResult<Json<Vec<AccountDto>>> {
+) -> ApiResult<Response> {
     auth.require_scope("read:statuses")?;
     let row = visible_status(&state, Some(&auth), &id).await?;
+    if !row.local {
+        crate::backfill::refresh_boost_graph(&state, &row).await;
+    }
     let size = PageSize::clamp(query.limit, PAGE_MAX_ACCOUNTS);
     let accounts = nodus_server_store::statuses::reblogged_by(
         state.store().pool(),
@@ -842,11 +881,18 @@ pub async fn reblogged_by(
     .await?;
     let ids: Vec<String> = accounts.iter().map(|account| account.id.clone()).collect();
     let pictures = state.store().batch().profile_pictures(&ids).run().await?;
-    Ok(Json(accounts_with_pictures(
+    let mut response = Json(accounts_with_pictures(
         &accounts,
         &pictures,
         state.instance(),
-    )))
+    ))
+    .into_response();
+    if crate::backfill::is_boost_graph_backfilling(&row.id) {
+        response
+            .headers_mut()
+            .insert("x-nodus-backfill", HeaderValue::from_static("pending"));
+    }
+    Ok(response)
 }
 
 pub async fn destroy(
@@ -1260,7 +1306,7 @@ pub async fn account_statuses(
         account
     };
     let pool = state.store().pool();
-    let filtered = nodus_server_store::statuses::account_statuses_page(
+    let mut filtered = nodus_server_store::statuses::account_statuses_page(
         pool,
         &id,
         params,
@@ -1270,6 +1316,29 @@ pub async fn account_statuses(
         viewer,
     )
     .await?;
+    let page_want = nodus_server_core::PageSize::default_max(params.limit).get();
+    let mut account = account;
+    if query.offset.unwrap_or(0) > 0
+        && filtered.items.len() < usize::try_from(page_want).unwrap_or(usize::MAX)
+        && crate::backfill::outbox_pending(&account)
+    {
+        account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+    } else if params.max_id.is_some()
+        && filtered.items.is_empty()
+        && crate::backfill::outbox_pending(&account)
+    {
+        account = crate::backfill::walk_outbox_step(&state, &account, page_want).await?;
+        filtered = nodus_server_store::statuses::account_statuses_page(
+            pool,
+            &id,
+            params,
+            filters,
+            sort,
+            query.offset,
+            viewer,
+        )
+        .await?;
+    }
     let (items_rows, next_max_id, next_offset) = if !filters.any_active()
         && sort == nodus_server_store::statuses::ProfileSort::Newest
         && query.offset.is_none()
@@ -1311,6 +1380,107 @@ pub async fn account_statuses(
         }
     }
     insert_backfill_header(&mut response, backfill_pending);
+    Ok(response)
+}
+
+/// Query parameters accepted by `GET /api/v1/accounts/{id}/boosts`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AccountBoostsQuery {
+    pub max_id: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/v1/accounts/{id}/boosts`
+///
+/// Returns statuses boosted by `id` in boost edge order (`created_at DESC`), filtered
+/// through the viewer's visibility checks and paginated with a `Link` header.
+pub async fn account_boosts(
+    State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
+    Path(id): Path<String>,
+    Query(query): Query<AccountBoostsQuery>,
+) -> ApiResult<Response> {
+    let account = state
+        .store()
+        .account(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Record not found"))?;
+    let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
+    if account.deleted_at.is_some()
+        || !crate::visibility::account_viewable(&state, &account, viewer).await?
+    {
+        return Err(ApiError::not_found("Record not found"));
+    }
+    let size = PageSize::default_max(query.limit);
+    let limit = i64::from(size.get());
+    let limit_usize = usize::try_from(limit).unwrap_or(0);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let max_id = query
+        .max_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let edges = nodus_server_store::boosts::boosted_statuses_of(
+        state.store().pool(),
+        &account.id,
+        max_id,
+        offset,
+        limit + 1,
+    )
+    .await?;
+    let has_more = edges.len() > limit_usize;
+    let page_edges: Vec<_> = edges.into_iter().take(limit_usize).collect();
+    let status_ids: Vec<String> = page_edges
+        .iter()
+        .map(|edge| edge.status_id.clone())
+        .collect();
+    let rows = nodus_server_store::statuses::by_ids(state.store().pool(), &status_ids).await?;
+    let mut rows_by_id: std::collections::HashMap<String, StatusRow> =
+        rows.into_iter().map(|row| (row.id.clone(), row)).collect();
+    let mut visible_rows = Vec::with_capacity(page_edges.len());
+    for edge in &page_edges {
+        let Some(row) = rows_by_id.remove(&edge.status_id) else {
+            continue;
+        };
+        if can_view_for_viewer(&state, viewer, &row).await? {
+            visible_rows.push(row);
+        }
+    }
+    let ordered_ids: Vec<String> = visible_rows.iter().map(|row| row.id.clone()).collect();
+    let (hydrated, _, _) =
+        crate::pages::hydrate_statuses(&state, visible_rows, viewer, &[], None).await?;
+    let mut dto_by_id: std::collections::HashMap<String, StatusDto> = hydrated
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+    let items: Vec<StatusDto> = ordered_ids
+        .into_iter()
+        .filter_map(|status_id| dto_by_id.remove(&status_id))
+        .collect();
+    let mut response = Json(items).into_response();
+    if has_more {
+        if let Some(last) = page_edges.last() {
+            let link = if max_id.is_some() {
+                format!(
+                    "</api/v1/accounts/{}/boosts?max_id={}&limit={}>; rel=\"next\"",
+                    account.id,
+                    last.status_id,
+                    size.get()
+                )
+            } else {
+                let next_offset = offset + i64::try_from(page_edges.len()).unwrap_or(0);
+                format!(
+                    "</api/v1/accounts/{}/boosts?offset={next_offset}&limit={}>; rel=\"next\"",
+                    account.id,
+                    size.get()
+                )
+            };
+            if let Ok(value) = HeaderValue::from_str(&link) {
+                response.headers_mut().insert(header::LINK, value);
+            }
+        }
+    }
     Ok(response)
 }
 
@@ -1761,6 +1931,16 @@ pub(crate) async fn can_view_for_viewer(
         {
             return Ok(false);
         }
+        if row.visibility == "private" {
+            if let Some(viewer) = viewer_id {
+                if nodus_server_store::groups::role_of(state.store().pool(), group_id, viewer)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+        }
     }
     if row.visibility == "public" || row.visibility == "unlisted" {
         return Ok(true);
@@ -1983,6 +2163,29 @@ mod tests {
         assert_eq!(
             pinned,
             "</api/v1/accounts/01TEST/statuses?max_id=01PINNED&limit=20&pinned=true>; rel=\"next\""
+        );
+    }
+
+    #[test]
+    fn resolve_reply_group_id_inherits_and_rejects_mismatch() {
+        assert_eq!(resolve_reply_group_id(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_reply_group_id(Some("g1"), None).unwrap(),
+            Some("g1")
+        );
+        assert_eq!(
+            resolve_reply_group_id(None, Some("g1")).unwrap(),
+            Some("g1")
+        );
+        assert_eq!(
+            resolve_reply_group_id(Some("g1"), Some("g1")).unwrap(),
+            Some("g1")
+        );
+        let err = resolve_reply_group_id(Some("g2"), Some("g1")).unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            err.message(),
+            "Replies to a group post must stay in that group"
         );
     }
 }

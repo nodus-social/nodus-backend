@@ -45,10 +45,19 @@ pub struct AccountRow {
     /// `{shortcode, url}`. Local accounts start empty; remote actors replace it on refresh.
     pub emojis: Value,
     /// Roles/tags a profile carries, stored as a JSONB array of
-    /// `{name, color, icon_url, description, badge}`. Remote accounts get them from the
+    /// `{name, color, icon_url, icon_blurhash, description, badge}`. Remote accounts get them from the
     /// actor document or Misskey's `users/show`; local accounts carry the tags their
     /// owner set through `update_credentials`.
     pub roles: Value,
+    /// Avatar decorations a profile carries (e.g. Misskey's `avatarDecorations`), stored
+    /// as a JSONB array preserving duplicate decoration ids.
+    pub avatar_decorations: Value,
+    pub followers_visibility: String,
+    pub following_visibility: String,
+    pub is_cat: bool,
+    pub online_status: String,
+    pub online_status_visibility: String,
+    pub last_active_at: Option<DateTime<Utc>>,
     pub client_metadata: Value,
     pub locked: bool,
     pub bot: bool,
@@ -107,7 +116,9 @@ pub struct AccountRow {
 pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS username, a.domain::text AS domain, \
      a.display_name, a.note, a.avatar_ref, a.header_ref, a.avatar_url, a.header_url, \
      a.language, a.location, a.birthday, a.avatar_blurhash, a.banner_blurhash, \
-     a.fields, a.emojis, a.roles, a.client_metadata, a.locked, a.bot, a.local, a.uri, \
+     a.fields, a.emojis, a.roles, a.avatar_decorations, \
+     a.followers_visibility, a.following_visibility, a.is_cat, a.online_status, a.online_status_visibility, a.last_active_at, \
+     a.client_metadata, a.locked, a.bot, a.local, a.uri, \
      a.inbox_url, a.shared_inbox_url, a.public_key_pem, a.private_key_pem, a.discoverable, a.indexable, a.admin, a.staff_role, a.approved, \
      a.lossless_images_default, a.lossless_videos_default, a.lossless_images_allowed, \
      a.lossless_videos_allowed, a.followers_count, a.following_count, a.statuses_count, \
@@ -120,7 +131,9 @@ pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS user
 pub(crate) const ACCOUNT_COLUMNS: &str = "id, username::text AS username, domain::text AS domain, \
      display_name, note, avatar_ref, header_ref, avatar_url, header_url, \
      language, location, birthday, avatar_blurhash, banner_blurhash, \
-     fields, emojis, roles, client_metadata, locked, bot, local, uri, \
+     fields, emojis, roles, avatar_decorations, \
+     followers_visibility, following_visibility, is_cat, online_status, online_status_visibility, last_active_at, \
+     client_metadata, locked, bot, local, uri, \
      inbox_url, shared_inbox_url, public_key_pem, private_key_pem, discoverable, indexable, admin, staff_role, approved, \
      lossless_images_default, lossless_videos_default, lossless_images_allowed, \
      lossless_videos_allowed, followers_count, following_count, statuses_count, \
@@ -340,6 +353,7 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
                  OR a.birthday IS NOT NULL OR a.avatar_blurhash IS NOT NULL \
                  OR a.banner_blurhash IS NOT NULL OR a.fields <> '[]'::jsonb \
                  OR a.emojis <> '[]'::jsonb OR a.roles <> '[]'::jsonb \
+                 OR a.avatar_decorations <> '[]'::jsonb \
                  OR a.client_metadata <> '{}'::jsonb OR a.inbox_url IS NOT NULL \
                  OR a.shared_inbox_url IS NOT NULL OR a.public_key_pem IS NOT NULL \
                  OR a.private_key_pem IS NOT NULL OR a.moved_to IS NOT NULL \
@@ -364,6 +378,7 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
                  language = NULL, location = NULL, birthday = NULL, \
                  avatar_blurhash = NULL, banner_blurhash = NULL, \
                  fields = '[]'::jsonb, emojis = '[]'::jsonb, roles = '[]'::jsonb, \
+                 avatar_decorations = '[]'::jsonb, \
                  client_metadata = '{}'::jsonb, \
                  discoverable = false, indexable = false, moved_to = NULL, \
                  also_known_as = '{}', inbox_url = NULL, shared_inbox_url = NULL, \
@@ -587,11 +602,16 @@ pub struct RemoteProfile<'a> {
     pub header_url: Option<&'a str>,
     pub emojis: Option<&'a Value>,
     pub roles: Option<&'a Value>,
+    pub avatar_decorations: Option<&'a Value>,
     pub language: Option<&'a str>,
     pub location: Option<&'a str>,
     pub birthday: Option<&'a str>,
     pub avatar_blurhash: Option<&'a str>,
     pub banner_blurhash: Option<&'a str>,
+    pub is_cat: Option<bool>,
+    pub online_status: Option<&'a str>,
+    pub followers_visibility: Option<&'a str>,
+    pub following_visibility: Option<&'a str>,
 }
 
 /// The aliases a remote actor published in its document, replacing what we had.
@@ -640,6 +660,23 @@ pub async fn set_roles(
     sqlx::query_as::<_, AccountRow>(&sql)
         .bind(uri)
         .bind(roles)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Replaces the avatar decorations a profile published for a remote account.
+pub async fn set_avatar_decorations(
+    pool: &PgPool,
+    uri: &str,
+    decorations: &Value,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET avatar_decorations = $2, updated_at = now() \
+          WHERE uri = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(uri)
+        .bind(decorations)
         .fetch_optional(pool)
         .await
 }
@@ -727,6 +764,55 @@ pub async fn remove_alias(
         .await
 }
 
+/// Records recent authenticated activity for a local account's online status.
+pub async fn touch_active(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE account SET last_active_at = now() WHERE id = $1 AND local AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Local account social/privacy preferences editable from Nodus settings.
+#[derive(Debug, Clone, Default)]
+pub struct SocialPreferences<'a> {
+    pub is_cat: Option<bool>,
+    pub online_status_visibility: Option<&'a str>,
+    pub followers_visibility: Option<&'a str>,
+    pub following_visibility: Option<&'a str>,
+    pub avatar_decorations: Option<&'a Value>,
+}
+
+/// Updates a local account's social and privacy preferences.
+pub async fn update_social_preferences(
+    pool: &PgPool,
+    id: &str,
+    prefs: &SocialPreferences<'_>,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET \
+             is_cat = COALESCE($2, is_cat), \
+             online_status_visibility = COALESCE($3, online_status_visibility), \
+             followers_visibility = COALESCE($4, followers_visibility), \
+             following_visibility = COALESCE($5, following_visibility), \
+             avatar_decorations = COALESCE($6, avatar_decorations), \
+             updated_at = now() \
+          WHERE id = $1 AND local AND deleted_at IS NULL \
+         RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
+        .bind(prefs.is_cat)
+        .bind(prefs.online_status_visibility)
+        .bind(prefs.followers_visibility)
+        .bind(prefs.following_visibility)
+        .bind(prefs.avatar_decorations)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Records that a local account moved to `moved_to`.
 ///
 /// The `moved_to IS NULL` guard is what makes a second move a refusal rather than a
@@ -765,7 +851,13 @@ pub async fn update_remote_profile(
              roles = COALESCE($7, roles), language = COALESCE($8, language), \
              location = COALESCE($9, location), birthday = COALESCE($10, birthday), \
              avatar_blurhash = COALESCE($11, avatar_blurhash), \
-             banner_blurhash = COALESCE($12, banner_blurhash), updated_at = now() \
+             banner_blurhash = COALESCE($12, banner_blurhash), \
+             avatar_decorations = COALESCE($13, avatar_decorations), \
+             is_cat = COALESCE($14, is_cat), \
+             online_status = COALESCE($15, online_status), \
+             followers_visibility = COALESCE($16, followers_visibility), \
+             following_visibility = COALESCE($17, following_visibility), \
+             updated_at = now() \
           WHERE uri = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
     );
     sqlx::query_as::<_, AccountRow>(&sql)
@@ -781,6 +873,11 @@ pub async fn update_remote_profile(
         .bind(profile.birthday)
         .bind(profile.avatar_blurhash)
         .bind(profile.banner_blurhash)
+        .bind(profile.avatar_decorations)
+        .bind(profile.is_cat)
+        .bind(profile.online_status)
+        .bind(profile.followers_visibility)
+        .bind(profile.following_visibility)
         .fetch_optional(pool)
         .await
 }
@@ -807,12 +904,20 @@ pub struct RemoteBackfill<'a> {
     pub emojis: Option<&'a Value>,
     /// Roles/tags from Misskey's `users/show`, already sanitised.
     pub roles: Option<&'a Value>,
+    /// Avatar decorations from Misskey's `users/show` or an actor document, already sanitised.
+    pub avatar_decorations: Option<&'a Value>,
     /// Optional profile details from Misskey's `users/show` or an actor document.
     pub language: Option<&'a str>,
     pub location: Option<&'a str>,
     pub birthday: Option<&'a str>,
     pub avatar_blurhash: Option<&'a str>,
     pub banner_blurhash: Option<&'a str>,
+    /// Account creation timestamp from the peer; only moves `created_at` earlier via `LEAST`.
+    pub created_at: Option<DateTime<Utc>>,
+    pub is_cat: Option<bool>,
+    pub online_status: Option<&'a str>,
+    pub followers_visibility: Option<&'a str>,
+    pub following_visibility: Option<&'a str>,
 }
 
 /// Stores a remote profile backfill and stamps `remote_backfill_at`.
@@ -836,7 +941,14 @@ pub async fn save_remote_backfill(
              roles = COALESCE($13, roles), language = COALESCE($14, language), \
              location = COALESCE($15, location), birthday = COALESCE($16, birthday), \
              avatar_blurhash = COALESCE($17, avatar_blurhash), \
-             banner_blurhash = COALESCE($18, banner_blurhash), remote_backfill_at = now(), \
+             banner_blurhash = COALESCE($18, banner_blurhash), \
+             avatar_decorations = COALESCE($19, avatar_decorations), \
+             created_at = CASE WHEN $20 IS NOT NULL THEN LEAST(created_at, $20) ELSE created_at END, \
+             is_cat = COALESCE($21, is_cat), \
+             online_status = COALESCE($22, online_status), \
+             followers_visibility = COALESCE($23, followers_visibility), \
+             following_visibility = COALESCE($24, following_visibility), \
+             remote_backfill_at = now(), \
              remote_backfill_failed = false, updated_at = now() \
           WHERE id = $1 AND NOT local RETURNING {ACCOUNT_COLUMNS}"
     );
@@ -859,6 +971,12 @@ pub async fn save_remote_backfill(
         .bind(found.birthday)
         .bind(found.avatar_blurhash)
         .bind(found.banner_blurhash)
+        .bind(found.avatar_decorations)
+        .bind(found.created_at)
+        .bind(found.is_cat)
+        .bind(found.online_status)
+        .bind(found.followers_visibility)
+        .bind(found.following_visibility)
         .fetch_optional(pool)
         .await
 }

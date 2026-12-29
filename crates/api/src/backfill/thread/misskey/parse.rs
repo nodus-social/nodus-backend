@@ -3,6 +3,8 @@
 //! Kept separate from the HTTP calls so the note shape, visibility mapping and attachment
 //! conversion are unit-testable without a peer.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 use super::super::parse;
@@ -88,6 +90,70 @@ fn actor_uri(note: &Value, origin: &str) -> Option<String> {
     parse::validated_url(&candidate).map(|_| candidate)
 }
 
+/// Whether a Misskey API file object marks itself sensitive via flag or URL query param.
+pub(crate) fn file_is_sensitive(file: &Value) -> bool {
+    if file.get("isSensitive").and_then(Value::as_bool) == Some(true)
+        || file.get("sensitive").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    file.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(crate::activitypub::url_has_sensitive_param)
+}
+
+/// Formats plain text into Mastodon-safe `<p>` HTML with `<br />` line breaks and
+/// auto-linked `http://`/`https://` URLs.
+pub(crate) fn format_plain_text_html(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let mut paragraphs = Vec::new();
+    for para in normalized.split("\n\n") {
+        let mut lines = Vec::new();
+        for line in para.split('\n') {
+            lines.push(linkify_escaped_line(line));
+        }
+        paragraphs.push(format!("<p>{}</p>", lines.join("<br />")));
+    }
+    paragraphs.join("")
+}
+
+fn linkify_escaped_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
+        out.push_str(&crate::html::escape_text(&rest[..idx]));
+        let after = &rest[idx..];
+        let raw_end = after
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        let raw_url = &after[..raw_end];
+        let trimmed_url = raw_url.trim_end_matches(|ch: char| {
+            matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+        });
+        if trimmed_url == "http://" || trimmed_url == "https://" {
+            out.push_str(&crate::html::escape_text(raw_url));
+        } else {
+            let escaped_url = crate::html::escape_text(trimmed_url);
+            let _ = write!(
+                out,
+                r#"<a href="{escaped_url}" target="_blank" rel="nofollow noopener noreferrer">{escaped_url}</a>"#
+            );
+            out.push_str(&crate::html::escape_text(&raw_url[trimmed_url.len()..]));
+        }
+        rest = &after[raw_end..];
+    }
+    out.push_str(&crate::html::escape_text(rest));
+    out
+}
+
 /// Maps one Misskey API note to the minimal `ActivityPub` note shape the ingest path reads.
 ///
 /// This is the fallback when the canonical `ActivityPub` note endpoint failed. It keeps
@@ -103,29 +169,27 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
     let content = match note.get("content").and_then(Value::as_str) {
         Some(content) => content.to_owned(),
         None => {
-            crate::html::escape_text(note.get("text").and_then(Value::as_str).unwrap_or_default())
+            format_plain_text_html(note.get("text").and_then(Value::as_str).unwrap_or_default())
         }
     };
-    let has_body = !content.is_empty()
-        || !summary.is_empty()
-        || note
-            .get("files")
-            .and_then(Value::as_array)
-            .is_some_and(|files| !files.is_empty());
+    let files = note.get("files").and_then(Value::as_array);
+    let has_body =
+        !content.is_empty() || !summary.is_empty() || files.is_some_and(|files| !files.is_empty());
     let renote = note.get("renoteId").is_some_and(|value| !value.is_null());
     if renote && !has_body {
         return None;
     }
+    let all_files_sensitive =
+        files.is_some_and(|files| !files.is_empty() && files.iter().all(file_is_sensitive));
     let sensitive = note
         .get("isSensitive")
         .and_then(Value::as_bool)
-        .unwrap_or(!summary.is_empty());
-    let attachments: Vec<Value> = note
-        .get("files")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |files| {
-            files.iter().filter_map(attachment_of).collect()
-        });
+        .unwrap_or(false)
+        || !summary.is_empty()
+        || all_files_sensitive;
+    let attachments: Vec<Value> = files.map_or_else(Vec::new, |files| {
+        files.iter().filter_map(attachment_of).collect()
+    });
     let (to, cc) = audience(note, &actor);
     let mut document = serde_json::json!({
         "id": id,
@@ -225,6 +289,11 @@ fn attachment_of(file: &Value) -> Option<Value> {
         "mediaType": mime,
         "name": name,
     });
+    if file_is_sensitive(file) {
+        if let Some(map) = attachment.as_object_mut() {
+            map.insert("sensitive".to_owned(), Value::Bool(true));
+        }
+    }
     if let Some(blurhash) = file.get("blurhash").and_then(Value::as_str) {
         if let Some(map) = attachment.as_object_mut() {
             map.insert("blurhash".to_owned(), Value::String(blurhash.to_owned()));

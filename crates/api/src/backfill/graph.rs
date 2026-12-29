@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use nodus_server_store::accounts::{AccountRow, RemoteAccount};
 use serde_json::Value;
 
 use super::{fetchable_url, same_origin_url, signer, Budget, DOCUMENT_ACCEPT};
 use crate::remote::{self, Signer};
+use crate::roles::{self, AccountRole, AvatarDecoration};
 use crate::state::AppState;
 
 /// How long a remote graph walk is cached before asking the peer again.
@@ -247,7 +249,7 @@ fn misskey_user_id_from_uri(actor_uri: &str, domain: &str) -> Option<String> {
     Some(user_id.to_owned())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ParsedMisskeyEntry {
     entry_id: String,
     username: String,
@@ -262,6 +264,12 @@ struct ParsedMisskeyEntry {
     followers_count: Option<i64>,
     following_count: Option<i64>,
     statuses_count: Option<i64>,
+    roles: Option<Vec<AccountRole>>,
+    avatar_decorations: Option<Vec<AvatarDecoration>>,
+    avatar_blurhash: Option<String>,
+    banner_blurhash: Option<String>,
+    emojis: Option<Value>,
+    created_at: Option<DateTime<Utc>>,
 }
 
 fn non_empty_str(value: Option<&Value>) -> Option<String> {
@@ -279,7 +287,8 @@ fn parse_misskey_entry(
 ) -> Option<ParsedMisskeyEntry> {
     let entry_id = non_empty_str(item.get("id"))?;
     let user_key = if followers { "follower" } else { "followee" };
-    let user = item.get(user_key)?.as_object()?;
+    let user_val = item.get(user_key)?;
+    let user = user_val.as_object()?;
     let username = non_empty_str(user.get("username"))?;
     let domain = non_empty_str(user.get("host")).unwrap_or_else(|| origin_host.trim().to_owned());
     if domain.is_empty() {
@@ -301,6 +310,24 @@ fn parse_misskey_entry(
     let followers_count = user.get("followersCount").and_then(Value::as_i64);
     let following_count = user.get("followingCount").and_then(Value::as_i64);
     let statuses_count = user.get("notesCount").and_then(Value::as_i64);
+    let roles = roles::from_misskey_show(user_val);
+    let avatar_decorations = roles::from_misskey_show_decorations(user_val);
+    let avatar_blurhash = user
+        .get("avatarBlurhash")
+        .and_then(Value::as_str)
+        .and_then(super::actor::blurhash_text);
+    let banner_blurhash = user
+        .get("bannerBlurhash")
+        .and_then(Value::as_str)
+        .and_then(super::actor::blurhash_text);
+    let emojis = user
+        .get("emojis")
+        .map(|raw| crate::emoji::stored(&crate::emoji::from_misskey_map(Some(raw))));
+    let created_at = user
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc));
     Some(ParsedMisskeyEntry {
         entry_id,
         username,
@@ -315,6 +342,12 @@ fn parse_misskey_entry(
         followers_count,
         following_count,
         statuses_count,
+        roles,
+        avatar_decorations,
+        avatar_blurhash,
+        banner_blurhash,
+        emojis,
+        created_at,
     })
 }
 
@@ -409,12 +442,14 @@ async fn fetch_misskey_page(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn ingest_misskey_page(
     state: &AppState,
     target_account_id: &str,
     origin_host: &str,
     followers: bool,
     items: &[Value],
+    sync_budget: Option<&Budget>,
 ) -> (usize, Option<String>) {
     let pool = state.store().pool();
     let local_domain = state.instance().domain.as_str();
@@ -422,7 +457,7 @@ async fn ingest_misskey_page(
     let mut last_id: Option<String> = None;
 
     for item in items {
-        let Some(entry) = parse_misskey_entry(item, origin_host, followers) else {
+        let Some(mut entry) = parse_misskey_entry(item, origin_host, followers) else {
             if let Some(id) = non_empty_str(item.get("id")) {
                 last_id = Some(id);
             }
@@ -453,21 +488,51 @@ async fn ingest_misskey_page(
             let Ok(row) = nodus_server_store::accounts::upsert_remote(pool, &remote).await else {
                 continue;
             };
+            if let Some(ref mut user_roles) = entry.roles {
+                if let Some(budget) = sync_budget {
+                    roles::populate_icon_blurhashes(state, user_roles, budget).await;
+                } else {
+                    roles::apply_cached_icon_blurhashes(user_roles);
+                }
+            }
+            let stored_roles = entry.roles.as_deref().map(roles::stored);
+            let stored_decorations = entry
+                .avatar_decorations
+                .as_deref()
+                .map(roles::stored_decorations);
             if entry.followers_count.is_some()
                 || entry.following_count.is_some()
                 || entry.statuses_count.is_some()
+                || stored_roles.is_some()
+                || stored_decorations.is_some()
+                || entry.avatar_blurhash.is_some()
+                || entry.banner_blurhash.is_some()
+                || entry.emojis.is_some()
+                || entry.created_at.is_some()
             {
                 let _ = sqlx::query(
                     "UPDATE account SET \
                         remote_followers_count = COALESCE($2, remote_followers_count), \
                         remote_following_count = COALESCE($3, remote_following_count), \
-                        remote_statuses_count = COALESCE($4, remote_statuses_count) \
+                        remote_statuses_count = COALESCE($4, remote_statuses_count), \
+                        roles = COALESCE($5, roles), \
+                        avatar_decorations = COALESCE($6, avatar_decorations), \
+                        avatar_blurhash = COALESCE($7, avatar_blurhash), \
+                        banner_blurhash = COALESCE($8, banner_blurhash), \
+                        emojis = COALESCE($9, emojis), \
+                        created_at = CASE WHEN $10 IS NOT NULL THEN LEAST(created_at, $10) ELSE created_at END \
                       WHERE id = $1",
                 )
                 .bind(&row.id)
                 .bind(entry.followers_count)
                 .bind(entry.following_count)
                 .bind(entry.statuses_count)
+                .bind(stored_roles.as_ref())
+                .bind(stored_decorations.as_ref())
+                .bind(entry.avatar_blurhash.as_deref())
+                .bind(entry.banner_blurhash.as_deref())
+                .bind(entry.emojis.as_ref())
+                .bind(entry.created_at)
                 .execute(pool)
                 .await;
             }
@@ -571,7 +636,7 @@ async fn walk_misskey_background(
         }
         let page_len = items.len();
         let (new_edges, last_id) =
-            ingest_misskey_page(&state, &account_id, &host, followers, &items).await;
+            ingest_misskey_page(&state, &account_id, &host, followers, &items, None).await;
         total_processed += page_len;
         if page_len < MISSKEY_PAGE_LIMIT || last_id.is_none() {
             mark_completed(pool, &account_id, kind).await;
@@ -667,8 +732,15 @@ pub(crate) async fn refresh_follow_list(state: &AppState, account: &AccountRow, 
             MisskeyPage::Unavailable => {}
             MisskeyPage::Items(items) => {
                 let page_len = items.len();
-                let (first_new, last_id) =
-                    ingest_misskey_page(state, &account.id, domain, followers, &items).await;
+                let (first_new, last_id) = ingest_misskey_page(
+                    state,
+                    &account.id,
+                    domain,
+                    followers,
+                    &items,
+                    Some(&budget),
+                )
+                .await;
                 let resume_cursor = if !saved.completed && saved.next_cursor.is_some() {
                     saved.next_cursor.clone()
                 } else if page_len < MISSKEY_SYNC_LIMIT || last_id.is_none() {

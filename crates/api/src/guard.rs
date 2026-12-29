@@ -280,6 +280,27 @@ async fn hash_row(
         hashes.perceptual_hash.as_deref(),
     )
     .await?;
+    if row.content_type.starts_with("image/")
+        && (row.blurhash.is_none() || row.width.is_none() || row.height.is_none())
+    {
+        if let Ok(preview) = nodus_server_media::blurhash(&bytes) {
+            if let Err(error) = media::fill_preview_missing(
+                pool,
+                &row.id,
+                Some(&preview.blurhash),
+                i32::try_from(preview.width).ok(),
+                i32::try_from(preview.height).ok(),
+            )
+            .await
+            {
+                tracing::debug!(
+                    media = %row.id,
+                    %error,
+                    "could not fill missing preview metadata during hash check"
+                );
+            }
+        }
+    }
     Ok(Some(hashes))
 }
 
