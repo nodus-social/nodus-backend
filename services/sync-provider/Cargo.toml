@@ -36,5 +36,8 @@ tracing-subscriber.workspace = true
 ulid.workspace = true
 url.workspace = true
 
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
+
 [lints]
 workspace = true

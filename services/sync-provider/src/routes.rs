@@ -1129,4 +1129,64 @@ mod tests {
         let resp = cursor_expired_response(100, 250);
         assert_eq!(resp.status(), StatusCode::GONE);
     }
+
+    #[tokio::test]
+    async fn router_mounts_all_protocol_json_endpoints() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let store = Store::connect_lazy("postgres://nodus:nodus@127.0.0.1:1/nodus", 1);
+        let cfg = ProviderConfig {
+            bind: "127.0.0.1:0".parse().expect("addr"),
+            domain: "nodus.example".to_owned(),
+            base_url: "https://nodus.example".to_owned(),
+            full_sync_policy: FullSyncPolicy::Allowlist,
+            full_sync_allowlist: HashSet::new(),
+            interactions_coalesce_ms: 3000,
+            event_retention_secs: 604_800,
+            alt_svc: None,
+            policy: nodus_server_sdk::sync::SyncPolicy::default(),
+        };
+        let app = router(ProviderState {
+            auth: PeerAuth::new(store.clone()),
+            store,
+            config: Arc::new(cfg),
+            hub: SyncHub::new("nodus.example"),
+        });
+
+        let schema = nodus_server_sdk::sync::schema::load_protocol_schema();
+        let mut checked = 0usize;
+        for contract in &schema.contracts {
+            for iface in &contract.interfaces {
+                for call in &iface.requests {
+                    let (Some(method_str), Some(path_tpl)) =
+                        (call.method.as_deref(), call.path.as_deref())
+                    else {
+                        continue;
+                    };
+                    let method: Method = method_str.parse().expect("valid HTTP method");
+                    let uri = path_tpl.replace("{lease_id}", "nsp_test");
+                    let req = Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .expect("request");
+                    let resp = app.clone().oneshot(req).await.expect("response");
+                    assert_ne!(
+                        resp.status(),
+                        StatusCode::NOT_FOUND,
+                        "missing route in sync-provider router for {method_str} {path_tpl}"
+                    );
+                    assert_ne!(
+                        resp.status(),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "wrong method in sync-provider router for {method_str} {path_tpl}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_ne!(checked, 0, "expected at least one protocol.json route");
+    }
 }
