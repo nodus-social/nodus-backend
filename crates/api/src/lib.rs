@@ -73,6 +73,7 @@ pub mod statuses;
 pub mod streaming;
 pub mod style_public;
 pub mod suggestions;
+pub mod sync_emit;
 pub mod tags;
 mod token_bucket;
 pub mod user_blocks;

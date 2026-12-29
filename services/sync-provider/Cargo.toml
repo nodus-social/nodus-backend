@@ -1,0 +1,40 @@
+[package]
+name = "nodus-sync-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nodus Sync Protocol v1 (nodus.sync.v1) standalone provider service (HTTP/SSE/WS, serialize-once multiplexed fan-out, global interactions coalescing)."
+
+[lib]
+name = "nodus_sync_provider"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nodus-sync-provider"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+nodus-server-federation.workspace = true
+nodus-server-runtime = { path = "../../crates/runtime" }
+nodus-server-sdk.workspace = true
+nodus-server-store.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["sync"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

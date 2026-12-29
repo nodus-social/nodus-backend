@@ -900,6 +900,18 @@ async fn update_remote_note(
 ) -> ApiResult<()> {
     let actor_uri = remote.uri.as_deref().unwrap_or(&activity.actor);
     ensure_note_from_actor(state, remote, note, actor_uri).await?;
+    if let Some(incoming_version) = value.get("_nodus_sync_version").and_then(Value::as_u64) {
+        if let Ok(true) = nodus_server_store::sync::is_remote_version_stale(
+            state.store().pool(),
+            nodus_server_sdk::sync::EntityKind::Status,
+            &note.id,
+            incoming_version,
+        )
+        .await
+        {
+            return Ok(());
+        }
+    }
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);
@@ -2530,14 +2542,35 @@ async fn status_object(
     account: &AccountRow,
 ) -> ApiResult<(Value, Note)> {
     let note = note_document(state, row, account).await?;
+    let sync_version = if row.visibility == "public" {
+        nodus_server_store::sync::entity_version(
+            state.store().pool(),
+            nodus_server_sdk::sync::EntityKind::Status,
+            &note.id,
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let Some(poll) = polls::by_status(state.store().pool(), &row.id).await? else {
-        return Ok((note.to_json(), note));
+        let mut json_note = note.to_json();
+        if let Some(version) = sync_version {
+            if let Some(map) = json_note.as_object_mut() {
+                map.insert("_nodus_sync_version".to_owned(), json!(version));
+            }
+        }
+        return Ok((json_note, note));
     };
     let (counts, voters_count) = crate::polls::counts(state, &poll).await?;
     let mut value = note.to_json();
     let Some(map) = value.as_object_mut() else {
         return Ok((value, note));
     };
+    if let Some(version) = sync_version {
+        map.insert("_nodus_sync_version".to_owned(), json!(version));
+    }
     map.insert("type".to_owned(), Value::String("Question".to_owned()));
     // An option needs its own id: a peer votes by replying to it, and the index in the
     // `oneOf`/`anyOf` order is the only name both sides already agree on.

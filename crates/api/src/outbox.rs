@@ -188,6 +188,7 @@ pub async fn deliver_create(
             return;
         }
     };
+    crate::sync_emit::emit_status_upsert(state, &account, row).await;
     let activity = match crate::activitypub::status_activity(state, row, &account).await {
         Ok(activity) => activity,
         Err(error) => {
@@ -221,14 +222,30 @@ pub async fn deliver_actor_update(state: &AppState, account_id: &str) {
     let Ok(Some(account)) = state.store().account(account_id).await else {
         return;
     };
+    crate::sync_emit::emit_profile_upsert(state, &account).await;
     let activity = crate::activitypub::actor_update(state, &account);
-    let value = match serde_json::to_value(&activity) {
+    let mut value = match serde_json::to_value(&activity) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(%error, "could not serialise an actor Update");
             return;
         }
     };
+    let actor_uri = crate::activitypub::actor_url(state, &account);
+    if let Ok(Some(version)) = nodus_server_store::sync::entity_version(
+        pool,
+        nodus_server_sdk::sync::EntityKind::Account,
+        &actor_uri,
+    )
+    .await
+    {
+        if let Some(obj) = value
+            .get_mut("object")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            obj.insert("_nodus_sync_version".to_owned(), serde_json::json!(version));
+        }
+    }
     let inboxes = follower_inboxes(state, account_id).await;
     if inboxes.is_empty() {
         return;
@@ -291,6 +308,7 @@ pub async fn deliver_update(
             return;
         }
     };
+    crate::sync_emit::emit_status_upsert(state, &account, row).await;
     let activity = match crate::activitypub::status_update(state, row, &account).await {
         Ok(activity) => activity,
         Err(error) => {
@@ -326,6 +344,7 @@ pub async fn deliver_delete(
     let Ok(Some(account)) = state.store().account(account_id).await else {
         return;
     };
+    crate::sync_emit::emit_status_delete(state, &account, row).await;
     let actor = crate::activitypub::actor_url(state, &account);
     let object = crate::activitypub::status_url(state, row);
     let activity = Activity::new(

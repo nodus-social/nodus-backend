@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 chrono = { workspace = true }
 nodus-server-core = { workspace = true }
+nodus-server-sdk = { workspace = true }
 redis = { workspace = true }
 regex = "1"
 regex-syntax = "0.8"

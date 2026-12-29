@@ -94,3 +94,11 @@ CMD ["nodus-docs"]
 FROM runtime-base AS runtime-propagator
 COPY --chmod=0755 --from=binaries /nodus-propagator /usr/local/bin/nodus-propagator
 CMD ["nodus-propagator"]
+
+FROM runtime-base AS runtime-sync-provider
+COPY --chmod=0755 --from=binaries /nodus-sync-provider /usr/local/bin/nodus-sync-provider
+CMD ["nodus-sync-provider"]
+
+FROM runtime-base AS runtime-sync-listener
+COPY --chmod=0755 --from=binaries /nodus-sync-listener /usr/local/bin/nodus-sync-listener
+CMD ["nodus-sync-listener"]

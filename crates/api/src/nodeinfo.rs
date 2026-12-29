@@ -68,6 +68,13 @@ async fn document(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             },
             "localPosts": usage.local_posts,
         },
-        "metadata": {},
+        "metadata": {
+            "nodus": {
+                "sync": {
+                    "protocol": nodus_server_sdk::sync::PROTOCOL_VERSION,
+                    "manifest": instance.url(nodus_server_sdk::sync::WELL_KNOWN_PATH),
+                },
+            },
+        },
     })))
 }

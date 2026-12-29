@@ -1,0 +1,39 @@
+[package]
+name = "nodus-sync-listener"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nodus Sync Protocol v1 (nodus.sync.v1) standalone listener/subscriber service (SSE/WS tailing, gap recovery, Level 1 dedup reconciliation, idempotent Postgres apply)."
+
+[lib]
+name = "nodus_sync_listener"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nodus-sync-listener"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+nodus-server-federation.workspace = true
+nodus-server-proto = { path = "../../crates/proto" }
+nodus-server-runtime = { path = "../../crates/runtime" }
+nodus-server-sdk.workspace = true
+nodus-server-store.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

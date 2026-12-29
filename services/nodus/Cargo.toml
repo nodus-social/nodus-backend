@@ -16,6 +16,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 nodus-docs = { path = "../docs" }
 nodus-propagator = { path = "../propagator" }
+nodus-sync-listener = { path = "../sync-listener" }
+nodus-sync-provider = { path = "../sync-provider" }
 nodus-server-api.workspace = true
 nodus-server-calc = { path = "../../crates/calc" }
 nodus-server-feed = { path = "../../crates/feed" }

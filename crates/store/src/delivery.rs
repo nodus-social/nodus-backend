@@ -96,6 +96,7 @@ async fn enqueue_with(
         let suspended = crate::remote_moderation::suspended_inboxes(pool).await?;
         inboxes.retain(|inbox| !suspended.contains(inbox));
     }
+    inboxes = drop_suppressed_ap_inboxes(pool, activity, inboxes).await;
     if inboxes.is_empty() {
         return Ok(0);
     }
@@ -178,6 +179,7 @@ pub async fn enqueue_actor_update(
     });
     let suspended = crate::remote_moderation::suspended_inboxes(pool).await?;
     inboxes.retain(|inbox| !suspended.contains(inbox));
+    inboxes = drop_suppressed_ap_inboxes(pool, &activity, inboxes).await;
     if inboxes.is_empty() {
         return Ok(0);
     }
@@ -634,6 +636,77 @@ pub async fn pending(pool: &PgPool, limit: i64) -> Result<Vec<PendingDelivery>, 
         .collect())
 }
 
+const AS_PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+
+/// Maps a **public** `ActivityPub` activity to its corresponding NSP v1 scope for outbound
+/// deduplication (`suppress_ap_push`).
+///
+/// Control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and
+/// non-public posts (DMs, followers-only) always return `None` so they stay on `ActivityPub`.
+#[must_use]
+pub fn ap_scope_for_activity(
+    activity: &Value,
+) -> Option<(nodus_server_sdk::sync::SyncScope, Option<String>)> {
+    use nodus_server_sdk::sync::SyncScope;
+
+    let is_public = ["to", "cc"].iter().any(|field| {
+        activity
+            .get(*field)
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .any(|v| v == AS_PUBLIC)
+            })
+    });
+    if !is_public {
+        return None;
+    }
+    let actor = activity
+        .get("actor")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let kind = activity.get("type").and_then(Value::as_str)?;
+    let obj_type = activity
+        .get("object")
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str);
+
+    match (kind, obj_type) {
+        ("Create" | "Update", Some("Note" | "Question")) => Some((SyncScope::Statuses, actor)),
+        ("Update", Some("Person" | "Service" | "Application" | "Organization" | "Group")) => {
+            Some((SyncScope::Profiles, actor))
+        }
+        ("Delete", _) => Some((SyncScope::Deletes, actor)),
+        _ => None,
+    }
+}
+
+async fn drop_suppressed_ap_inboxes(
+    pool: &PgPool,
+    activity: &Value,
+    mut inboxes: Vec<String>,
+) -> Vec<String> {
+    let Some((scope, actor_uri)) = ap_scope_for_activity(activity) else {
+        return inboxes;
+    };
+    let suppressed = match crate::sync::suppressed_ap_hosts(pool, scope, actor_uri.as_deref()).await
+    {
+        Ok(set) if set.is_empty() => return inboxes,
+        Ok(set) => set,
+        Err(error) => {
+            // Fail open: never drop an AP delivery due to a transient NSP lookup error.
+            tracing::warn!(%error, "could not query NSP suppress_ap_push hosts");
+            return inboxes;
+        }
+    };
+    inboxes.retain(|inbox| {
+        crate::blocks::host_of(inbox)
+            .is_none_or(|host| !suppressed.contains(&host.to_ascii_lowercase()))
+    });
+    inboxes
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -672,5 +745,68 @@ mod tests {
             ),
             inboxes
         );
+    }
+
+    #[test]
+    fn ap_scope_mapping_only_suppresses_public_content_activities() {
+        use nodus_server_sdk::sync::SyncScope;
+        use serde_json::json;
+
+        let public_create = json!({
+            "type": "Create",
+            "actor": "https://a.example/users/alice",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "object": { "type": "Note", "id": "https://a.example/statuses/1" }
+        });
+        assert_eq!(
+            super::ap_scope_for_activity(&public_create).map(|(s, _)| s),
+            Some(SyncScope::Statuses)
+        );
+
+        let public_actor_update = json!({
+            "type": "Update",
+            "actor": "https://a.example/users/alice",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "object": { "type": "Person", "id": "https://a.example/users/alice" }
+        });
+        assert_eq!(
+            super::ap_scope_for_activity(&public_actor_update).map(|(s, _)| s),
+            Some(SyncScope::Profiles)
+        );
+
+        let public_delete = json!({
+            "type": "Delete",
+            "actor": "https://a.example/users/alice",
+            "cc": ["https://www.w3.org/ns/activitystreams#Public"],
+            "object": { "type": "Tombstone", "id": "https://a.example/statuses/1" }
+        });
+        assert_eq!(
+            super::ap_scope_for_activity(&public_delete).map(|(s, _)| s),
+            Some(SyncScope::Deletes)
+        );
+
+        // Non-public and control activities must NEVER be suppressed.
+        let dm = json!({
+            "type": "Create",
+            "actor": "https://a.example/users/alice",
+            "to": ["https://peer.example/users/bob"],
+            "object": { "type": "Note" }
+        });
+        assert!(super::ap_scope_for_activity(&dm).is_none());
+
+        for kind in [
+            "Follow", "Accept", "Reject", "Block", "Flag", "Move", "Undo",
+        ] {
+            let control = json!({
+                "type": kind,
+                "actor": "https://a.example/users/alice",
+                "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                "object": "https://peer.example/users/bob"
+            });
+            assert!(
+                super::ap_scope_for_activity(&control).is_none(),
+                "{kind} must stay on ActivityPub"
+            );
+        }
     }
 }

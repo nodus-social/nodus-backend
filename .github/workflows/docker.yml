@@ -105,17 +105,19 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --lib --bins -- -D warnings
 
-      - name: Build the eight role binaries
+      - name: Build the ten role binaries
         working-directory: nodus-backend
         run: |
           cargo build --release \
             --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan \
-            --bin nodus-prune --bin nodus-calc --bin nodus-docs --bin nodus-propagator
+            --bin nodus-prune --bin nodus-calc --bin nodus-docs --bin nodus-propagator \
+            --bin nodus-sync-provider --bin nodus-sync-listener
           mkdir -p ../dist
           cp target/release/nodus-api target/release/nodus-media \
             target/release/nodus-feed target/release/nodus-scan \
             target/release/nodus-prune target/release/nodus-calc \
-            target/release/nodus-docs target/release/nodus-propagator ../dist/
+            target/release/nodus-docs target/release/nodus-propagator \
+            target/release/nodus-sync-provider target/release/nodus-sync-listener ../dist/
 
       - name: Write the pins beside the binaries
         env:
@@ -142,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        role: [api, media, feed, scan, prune, calc, docs, propagator]
+        role: [api, media, feed, scan, prune, calc, docs, propagator, sync-provider, sync-listener]
     steps:
       - name: Checkout nodus-backend
         uses: actions/checkout@v7.0.1

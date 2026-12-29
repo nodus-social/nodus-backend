@@ -99,6 +99,7 @@ fn needs_signature(request: &Request) -> bool {
         || path.starts_with("/nodeinfo/")
         || path.starts_with("/api/")
         || path.starts_with("/media/")
+        || path.starts_with("/federation/sync/")
     {
         return false;
     }
@@ -598,6 +599,11 @@ mod tests {
     fn discovery_delivery_and_the_client_api_keep_their_own_rules() {
         assert!(!needs_signature(&read(
             "/.well-known/webfinger?resource=acct:a@b",
+            None
+        )));
+        assert!(!needs_signature(&read("/.well-known/nodus-sync", None)));
+        assert!(!needs_signature(&read(
+            "/federation/sync/v1/stream?lease_id=l1",
             None
         )));
         assert!(!needs_signature(&read(

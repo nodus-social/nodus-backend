@@ -21,7 +21,7 @@ nodus-server-feed = { path = "crates/feed" }
 nodus-server-federation = { path = "crates/federation" }
 nodus-auth = { path = "crates/auth" }
 nodus-mail = { path = "crates/mail" }
-nodus-server-sdk = { path = "../server-sdk/crates/server", features = ["activitypub", "misskey", "nodus", "native", "federation", "crypto"] }
+nodus-server-sdk = { path = "../server-sdk/crates/server", features = ["activitypub", "misskey", "nodus", "native", "federation", "crypto", "sync"] }
 
 axum = { version = "0.8", features = ["macros", "ws", "multipart"] }
 axum-extra = { version = "0.10", features = ["cookie"] }

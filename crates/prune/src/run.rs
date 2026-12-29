@@ -22,6 +22,16 @@ const TICK: Duration = Duration::from_secs(3600);
 const DEFAULT_REMOTE_STATUS_RETENTION_DAYS: i64 = 14;
 /// Maximum unreferenced remote statuses pruned per hourly sweep.
 const REMOTE_STATUS_PRUNE_BATCH: i64 = 500;
+/// Default retention for NSP v1 `sync_event` rows (7 days).
+const DEFAULT_SYNC_EVENT_RETENTION_SECS: i64 = 604_800;
+
+fn sync_event_retention_secs() -> i64 {
+    std::env::var("NODUS_SYNC_EVENT_RETENTION_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v >= 3_600)
+        .unwrap_or(DEFAULT_SYNC_EVENT_RETENTION_SECS)
+}
 
 fn remote_status_retention_days() -> i64 {
     std::env::var("NODUS_REMOTE_STATUS_RETENTION_DAYS")
@@ -157,6 +167,19 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
                     tracing::warn!(%error, "could not prune unreferenced remote statuses");
                 }
             }
+        }
+        // NSP v1 event log compaction: retain 7 days by default and atomically advance
+        // `sync_meta.log_floor_seq` so `410 cursor_expired` stays exact.
+        let sync_retention = sync_event_retention_secs();
+        match nodus_server_store::sync::compact_expired(store.pool(), sync_retention).await {
+            Ok((0, 0, _)) => {}
+            Ok((events, leases, log_floor_seq)) => tracing::info!(
+                events,
+                leases,
+                log_floor_seq,
+                "compacted expired NSP sync events and leases"
+            ),
+            Err(error) => tracing::warn!(%error, "could not compact expired NSP sync events"),
         }
     }
 }

@@ -66,6 +66,10 @@ Roles:
                 listens on NODUS_BIND (default 0.0.0.0:3006) and NODUS_DOCS_GRPC_BIND (0.0.0.0:3007)
   propagator    the micro-batched update propagator (SSE + internal gRPC)
                 listens on NODUS_BIND (default 0.0.0.0:3008) and NODUS_PROPAGATOR_GRPC_BIND (0.0.0.0:3009)
+  sync-provider the Nodus Sync Protocol v1 (nodus.sync.v1) provider service (HTTP/SSE/WS)
+                listens on NODUS_SYNC_PROVIDER_BIND / NODUS_BIND (default 0.0.0.0:3010)
+  sync-listener the Nodus Sync Protocol v1 (nodus.sync.v1) subscriber worker
+                answers for a sync/reconcile pass on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
   aio           api, media-worker, docs and propagator in one process (nothing else: the
                 three workers are long-running loops, not listeners, so they stay separate roles)
                 api on NODUS_BIND, media on NODUS_MEDIA_BIND (default 0.0.0.0:3003),
@@ -87,6 +91,10 @@ fn env_truthy(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI dispatch table lists every role in one flat match"
+)]
 #[tokio::main]
 async fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -151,6 +159,22 @@ async fn main() -> ExitCode {
         }
         "docs" => start(nodus_docs::plan, nodus_docs::run(), dry_run).await,
         "propagator" => start(nodus_propagator::plan, nodus_propagator::run(), dry_run).await,
+        "sync-provider" => {
+            start(
+                nodus_sync_provider::plan,
+                nodus_sync_provider::run(),
+                dry_run,
+            )
+            .await
+        }
+        "sync-listener" => {
+            start(
+                nodus_sync_listener::plan,
+                nodus_sync_listener::run(),
+                dry_run,
+            )
+            .await
+        }
         "aio" => {
             if dry_run {
                 let api = nodus_server_api::run::plan();
@@ -171,7 +195,7 @@ async fn main() -> ExitCode {
         other => {
             eprintln!(
                 "nodus: unknown role `{other}`; expected one of: api, media-worker, feed, \
-                 scan, prune, calc, docs, propagator, aio\n\
+                 scan, prune, calc, docs, propagator, sync-provider, sync-listener, aio\n\
                  Run `nodus --help` for what each role does."
             );
             ExitCode::from(2)
