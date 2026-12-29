@@ -3,10 +3,11 @@
 //! A pin is a property of the author's own row, so a pin attempt from another account
 //! must leave the row untouched, and the cap must count only live pinned rows.
 
+use chrono::Utc;
 use nodus_server_core::{Id, PageParams};
-use nodus_server_store::accounts::{self, NewAccount};
+use nodus_server_store::accounts::{self, NewAccount, RemoteAccount};
 use nodus_server_store::statuses::{
-    self, NewStatus, PinOutcome, ProfileFilters, ProfileSort, MAX_PINNED_STATUSES,
+    self, NewRemoteStatus, NewStatus, PinOutcome, ProfileFilters, ProfileSort, MAX_PINNED_STATUSES,
 };
 use sqlx::PgPool;
 
@@ -52,6 +53,61 @@ async fn seed_status(pool: &PgPool, account_id: &str, content: &str) -> String {
     .await
     .expect("create status");
     id
+}
+
+async fn seed_remote_account(pool: &PgPool, uri: &str) -> String {
+    accounts::upsert_remote(
+        pool,
+        &RemoteAccount {
+            uri,
+            username: "pinned_remote",
+            domain: "remote.test",
+            display_name: "Remote",
+            note: "",
+            avatar_url: None,
+            header_url: None,
+            inbox_url: None,
+            shared_inbox_url: None,
+            public_key_pem: None,
+            locked: false,
+            bot: false,
+        },
+    )
+    .await
+    .expect("seed remote account")
+    .id
+}
+
+async fn seed_remote_status(pool: &PgPool, account_id: &str, uri: &str) -> String {
+    let id = Id::new().to_string();
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id,
+            uri,
+            content: "remote post",
+            content_html: "<p>remote post</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("seed remote status");
+    id
+}
+
+async fn is_pinned(pool: &PgPool, status_id: &str) -> bool {
+    statuses::by_id(pool, status_id)
+        .await
+        .expect("read status")
+        .expect("status exists")
+        .pinned_at
+        .is_some()
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -237,5 +293,101 @@ async fn pinned_filter_narrows_profile_and_account_status_pages(pool: PgPool) {
     assert_eq!(
         all_ids,
         vec![third.as_str(), second.as_str(), first.as_str()]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn remote_pins_are_replaced_capped_and_never_touch_local_pins(pool: PgPool) {
+    let remote = seed_remote_account(&pool, "https://remote.test/users/pinner").await;
+    let uris: Vec<String> = (0..6)
+        .map(|index| format!("https://remote.test/notes/{index}"))
+        .collect();
+    let mut ids = Vec::new();
+    for uri in &uris {
+        ids.push(seed_remote_status(&pool, &remote, uri).await);
+    }
+
+    // A local pin belongs to this instance and is never rewritten by a remote refresh,
+    // even when the remote path is pointed at the local account.
+    let local = seed_account(&pool, "pin_local_owner").await;
+    let local_status = seed_status(&pool, &local, "local pinned").await;
+    assert!(matches!(
+        statuses::pin_owned(&pool, &local_status, &local)
+            .await
+            .expect("pin local status"),
+        PinOutcome::Updated(_)
+    ));
+    assert_eq!(
+        statuses::replace_remote_pins(&pool, &local, &[])
+            .await
+            .expect("clear local account remote pins"),
+        0
+    );
+    assert!(is_pinned(&pool, &local_status).await);
+
+    let first = statuses::replace_remote_pins(
+        &pool,
+        &remote,
+        &[uris[0].clone(), uris[0].clone(), uris[1].clone()],
+    )
+    .await
+    .expect("pin first remote pair");
+    assert_eq!(first, 2, "a duplicate URI consumes no extra slot");
+    assert!(is_pinned(&pool, &ids[0]).await);
+    assert!(is_pinned(&pool, &ids[1]).await);
+    assert!(!is_pinned(&pool, &ids[2]).await);
+    let kept_at = statuses::by_id(&pool, &ids[1])
+        .await
+        .expect("read kept pin")
+        .expect("status exists")
+        .pinned_at;
+
+    let second = statuses::replace_remote_pins(&pool, &remote, &[uris[1].clone(), uris[2].clone()])
+        .await
+        .expect("replace remote pins");
+    assert_eq!(second, 2);
+    assert!(!is_pinned(&pool, &ids[0]).await, "a removed pin is cleared");
+    assert!(is_pinned(&pool, &ids[1]).await);
+    assert_eq!(
+        statuses::by_id(&pool, &ids[1])
+            .await
+            .expect("read kept pin")
+            .expect("status exists")
+            .pinned_at,
+        kept_at,
+        "an already-pinned row keeps its timestamp across refreshes"
+    );
+    assert!(is_pinned(&pool, &ids[2]).await);
+
+    let cap = usize::try_from(MAX_PINNED_STATUSES).expect("positive cap");
+    let capped = statuses::replace_remote_pins(&pool, &remote, &uris)
+        .await
+        .expect("replace remote pins past the cap");
+    assert_eq!(capped, u64::try_from(cap).expect("cap fits"),);
+    for id in &ids[..cap] {
+        assert!(is_pinned(&pool, id).await, "the first posts fit in the cap");
+    }
+    for id in &ids[cap..] {
+        assert!(
+            !is_pinned(&pool, id).await,
+            "posts past the cap stay unpinned"
+        );
+    }
+
+    assert_eq!(
+        statuses::replace_remote_pins(&pool, &remote, &[])
+            .await
+            .expect("clear all remote pins"),
+        0
+    );
+    for id in &ids {
+        assert!(
+            !is_pinned(&pool, id).await,
+            "an empty pin list clears the rest"
+        );
+    }
+    assert!(
+        is_pinned(&pool, &local_status).await,
+        "local pins stay untouched by remote refreshes"
     );
 }

@@ -8,13 +8,13 @@
 use serde_json::json;
 
 use super::actor::{
-    actor_facts, fields_json, first_page_url, has_members, plain_row, profile_rows, total_items,
-    ActorProfileDetails,
+    actor_facts, featured_items, featured_next, fields_json, first_page_url, has_members,
+    plain_row, profile_rows, total_items, ActorProfileDetails,
 };
-use super::misskey::{actor_is_misskey, shown_user};
+use super::misskey::{actor_is_misskey, pinned_uri, shown_user};
 use super::outbox::may_read_next;
 use super::outbox::page::{outbox_next, page_items, OutboxItem};
-use super::{boost_id, boost_uri, fetchable_url, published_id, same_origin_url};
+use super::{boost_id, boost_uri, fetchable_url, published_id, same_origin_url, PINNED_NOTES_MAX};
 
 const ACTOR: &str = "https://misskey.io/users/9abc";
 
@@ -598,4 +598,231 @@ fn a_url_with_credentials_is_never_fetched() {
     assert!(fetchable_url("https://misskey.io/api/users/show").is_some());
     assert!(fetchable_url("https://user:secret@misskey.io/x").is_none());
     assert!(fetchable_url("not a url").is_none());
+}
+
+#[test]
+fn a_misskey_users_show_answer_captures_pinned_notes() {
+    let answer = json!({
+        "username": "coffee_oishii",
+        "pinnedNotes": [
+            {
+                "id": "p1",
+                "uri": "https://misskey.io/notes/p1",
+                "text": "pinned one",
+                "emojis": { "blob": "https://misskey.io/emoji/blob.png" },
+                "createdAt": "2026-01-01T00:00:00Z"
+            },
+            { "id": "p2", "text": "no uri" }
+        ],
+        "pinnedNoteIds": ["p2", "p3"]
+    });
+    let shown = shown_user(&answer);
+    let pinned = shown.pinned.expect("pinnedNotes captured");
+    assert_eq!(
+        pinned.len(),
+        2,
+        "expanded notes take priority over the id list"
+    );
+    assert_eq!(pinned[0].id.as_deref(), Some("p1"));
+    assert_eq!(
+        pinned[0].uri.as_deref(),
+        Some("https://misskey.io/notes/p1")
+    );
+    assert_eq!(
+        pinned[0].note.as_ref().expect("expanded note")["text"],
+        "pinned one"
+    );
+    assert_eq!(
+        pinned_uri(&pinned[0], "https://misskey.io").as_deref(),
+        Some("https://misskey.io/notes/p1")
+    );
+    assert_eq!(
+        pinned_uri(&pinned[1], "https://misskey.io").as_deref(),
+        Some("https://misskey.io/notes/p2"),
+        "an expanded note without a uri falls back to its id on the account origin"
+    );
+}
+
+#[test]
+fn a_misskey_users_show_answer_falls_back_to_pinned_note_ids() {
+    let shown = shown_user(&json!({ "pinnedNoteIds": ["a", "b", ""] }));
+    let pinned = shown.pinned.expect("pinnedNoteIds captured");
+    assert_eq!(pinned.len(), 2);
+    assert!(pinned[0].note.is_none());
+    assert_eq!(pinned[0].id.as_deref(), Some("a"));
+    assert_eq!(
+        pinned_uri(&pinned[0], "https://misskey.io").as_deref(),
+        Some("https://misskey.io/notes/a")
+    );
+
+    let explicit_empty = shown_user(&json!({ "pinnedNotes": [], "pinnedNoteIds": [] }));
+    assert!(
+        explicit_empty.pinned.is_some_and(|pins| pins.is_empty()),
+        "an explicit empty list clears the stored pins"
+    );
+    let unspecified = shown_user(&json!({ "username": "coffee_oishii" }));
+    assert_eq!(
+        unspecified.pinned, None,
+        "a peer that names no pins leaves the stored pins alone"
+    );
+}
+
+#[test]
+fn a_misskey_users_show_answer_caps_its_pinned_notes() {
+    let notes: Vec<_> = (0..(PINNED_NOTES_MAX + 5))
+        .map(|index| json!({ "id": format!("n{index}") }))
+        .collect();
+    let shown = shown_user(&json!({ "pinnedNotes": notes }));
+    assert_eq!(shown.pinned.expect("pinned").len(), PINNED_NOTES_MAX);
+}
+
+#[test]
+fn an_actor_document_captures_the_featured_collection_url() {
+    let document = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "featured": "https://misskey.io/users/9abc/collections/featured"
+    });
+    let facts = actor_facts(&document, "misskey.io");
+    assert_eq!(
+        facts.featured.as_deref(),
+        Some("https://misskey.io/users/9abc/collections/featured")
+    );
+
+    let object = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "featured": { "id": "https://misskey.io/users/9abc/collections/featured" }
+    });
+    assert_eq!(
+        actor_facts(&object, "misskey.io").featured.as_deref(),
+        Some("https://misskey.io/users/9abc/collections/featured")
+    );
+
+    let fallback = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "pinned": "https://misskey.io/users/9abc/pinned"
+    });
+    assert_eq!(
+        actor_facts(&fallback, "misskey.io").featured.as_deref(),
+        Some("https://misskey.io/users/9abc/pinned")
+    );
+
+    let foreign = json!({
+        "id": ACTOR,
+        "type": "Person",
+        "featured": "https://elsewhere.test/users/9abc/featured"
+    });
+    let facts = actor_facts(&foreign, "misskey.io");
+    assert!(
+        same_origin_url(facts.featured.as_deref().expect("featured"), ACTOR).is_none(),
+        "a featured link on another host is rejected before it is fetched"
+    );
+}
+
+#[test]
+fn a_featured_collection_yields_its_pinned_note_uris() {
+    let page = json!({
+        "id": "https://misskey.io/users/9abc/collections/featured",
+        "type": "OrderedCollectionPage",
+        "orderedItems": [
+            "https://misskey.io/notes/1",
+            { "id": "https://misskey.io/notes/2", "type": "Note" },
+            { "url": "https://misskey.io/notes/3" },
+            { "href": "https://misskey.io/notes/4" },
+            { "type": "Hashtag", "href": "https://misskey.io/tags/rust", "name": "#rust" },
+            { "url": { "href": "https://misskey.io/notes/5" } },
+            { "url": [{ "href": "https://misskey.io/notes/6" }] },
+            "not a url",
+            "https://user:secret@misskey.io/notes/7"
+        ]
+    });
+    assert_eq!(
+        featured_items(&page),
+        vec![
+            "https://misskey.io/notes/1".to_owned(),
+            "https://misskey.io/notes/2".to_owned(),
+            "https://misskey.io/notes/3".to_owned(),
+            "https://misskey.io/notes/4".to_owned(),
+            "https://misskey.io/notes/5".to_owned(),
+            "https://misskey.io/notes/6".to_owned(),
+        ]
+    );
+
+    let inline_first = json!({
+        "type": "OrderedCollection",
+        "first": {
+            "type": "OrderedCollectionPage",
+            "orderedItems": ["https://misskey.io/notes/7"]
+        }
+    });
+    assert_eq!(
+        featured_items(&inline_first),
+        vec!["https://misskey.io/notes/7".to_owned()]
+    );
+    let single = json!({
+        "type": "Collection",
+        "items": { "id": "https://misskey.io/notes/8" }
+    });
+    assert_eq!(
+        featured_items(&single),
+        vec!["https://misskey.io/notes/8".to_owned()]
+    );
+}
+
+#[test]
+fn a_featured_collection_is_capped_and_follows_next_only_on_origin() {
+    let items: Vec<_> = (0..(PINNED_NOTES_MAX + 4))
+        .map(|index| json!(format!("https://misskey.io/notes/{index}")))
+        .collect();
+    assert_eq!(
+        featured_items(&json!({ "orderedItems": items })).len(),
+        PINNED_NOTES_MAX
+    );
+
+    let next = json!({ "next": "https://misskey.io/users/9abc/collections/featured?page=2" });
+    assert_eq!(
+        featured_next(&next, ACTOR)
+            .map(|url| url.to_string())
+            .as_deref(),
+        Some("https://misskey.io/users/9abc/collections/featured?page=2")
+    );
+    let object_next = json!({
+        "next": { "id": "https://misskey.io/users/9abc/collections/featured?page=3" }
+    });
+    assert_eq!(
+        featured_next(&object_next, ACTOR)
+            .map(|url| url.to_string())
+            .as_deref(),
+        Some("https://misskey.io/users/9abc/collections/featured?page=3")
+    );
+    let inline = json!({
+        "type": "OrderedCollection",
+        "first": {
+            "type": "OrderedCollectionPage",
+            "orderedItems": ["https://misskey.io/notes/1"],
+            "next": "https://misskey.io/users/9abc/collections/featured?page=2"
+        }
+    });
+    assert_eq!(
+        featured_next(&inline, ACTOR)
+            .map(|url| url.to_string())
+            .as_deref(),
+        Some("https://misskey.io/users/9abc/collections/featured?page=2")
+    );
+    assert_eq!(
+        featured_next(
+            &json!({ "next": "https://elsewhere.test/users/9abc/featured?page=2" }),
+            ACTOR
+        ),
+        None
+    );
+    assert_eq!(
+        featured_next(
+            &json!({ "next": "https://user:pass@misskey.io/featured?page=2" }),
+            ACTOR
+        ),
+        None
+    );
 }

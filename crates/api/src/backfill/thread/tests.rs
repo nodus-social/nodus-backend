@@ -7,7 +7,9 @@
 use serde_json::json;
 
 use super::ancestors::AncestorWalk;
-use super::misskey::parse::{children_notes, note_document, note_route, note_uri};
+use super::misskey::parse::{
+    children_notes, note_document, note_route, note_uri, reply_parent_uri,
+};
 use super::parse::{self, RepliesSource, ReplyEntry};
 use super::MAX_ANCESTOR_DEPTH;
 use crate::backfill::published_id;
@@ -357,4 +359,44 @@ fn a_misskey_quote_renote_keeps_its_body_and_maps_the_quoted_uri() {
     });
     let document = note_document(&remote, "https://misskey.io", None).expect("remote quote");
     assert_eq!(document["quoteUrl"], "https://other.test/notes/remote9");
+}
+
+#[test]
+fn a_misskey_fallback_note_keeps_its_emojis_creation_time_and_reply_parent() {
+    let note = json!({
+        "id": "e1",
+        "uri": "https://misskey.io/notes/e1",
+        "createdAt": "2026-02-03T04:05:06Z",
+        "text": "hi :blob:",
+        "cw": "warning",
+        "replyId": "parent1",
+        "emojis": {
+            "blob": "https://misskey.io/emoji/blob.png",
+            "bad": "javascript:alert(1)"
+        },
+        "user": { "id": "u1", "host": null }
+    });
+    let parent = reply_parent_uri(&note, "https://misskey.io");
+    assert_eq!(parent.as_deref(), Some("https://misskey.io/notes/parent1"));
+    let document = note_document(&note, "https://misskey.io", parent.as_deref()).expect("note");
+    assert_eq!(document["published"], "2026-02-03T04:05:06Z");
+    assert_eq!(
+        document["emojis"]["blob"],
+        "https://misskey.io/emoji/blob.png"
+    );
+    assert_eq!(document["inReplyTo"], "https://misskey.io/notes/parent1");
+    assert_eq!(document["summary"], "warning");
+
+    let remote_reply = json!({
+        "id": "e2",
+        "text": "reply",
+        "replyId": "local-id",
+        "reply": { "id": "local-id", "uri": "https://other.test/notes/remote-parent" },
+        "user": { "id": "u1", "host": null }
+    });
+    assert_eq!(
+        reply_parent_uri(&remote_reply, "https://misskey.io").as_deref(),
+        Some("https://other.test/notes/remote-parent"),
+        "an expanded reply keeps the remote canonical parent URI"
+    );
 }

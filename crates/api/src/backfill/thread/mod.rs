@@ -21,6 +21,11 @@ mod replies;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use misskey::parse::{
+    note_document as misskey_note_document, note_uri as misskey_note_uri,
+    note_uri_for_id as misskey_note_uri_for_id, reply_parent_uri as misskey_reply_parent_uri,
+};
+
 use std::collections::VecDeque;
 use std::time::Duration as StdDuration;
 

@@ -9,6 +9,7 @@
 use serde_json::{Map, Value};
 
 use nodus_server_store::accounts::{self, AccountRow, RemoteBackfill};
+use nodus_server_store::statuses;
 
 use super::{misskey, Budget};
 use crate::emoji::{self, CustomEmoji};
@@ -67,6 +68,8 @@ pub(super) struct ActorFacts {
     pub(super) followers: Option<String>,
     pub(super) following: Option<String>,
     pub(super) outbox: Option<String>,
+    /// The collection URL the actor's pinned posts are published under, when it named one.
+    pub(super) featured: Option<String>,
     pub(super) misskey: bool,
 }
 
@@ -75,6 +78,7 @@ pub(super) struct ActorFacts {
 /// `Ok(None)` means nothing was written: the account has no usable actor URL, or the peer
 /// did not answer. The timestamp is left alone in that case, so the next profile load
 /// tries again.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn fetch_and_store(
     state: &AppState,
     account: &AccountRow,
@@ -123,6 +127,7 @@ pub(super) async fn fetch_and_store(
         Some(facts.roles.unwrap_or_default())
     };
     let stored_roles = account_roles.as_ref().map(|roles| roles::stored(roles));
+    let featured = facts.featured.clone();
     let found = RemoteBackfill {
         followers_count: followers,
         following_count: following,
@@ -172,7 +177,20 @@ pub(super) async fn fetch_and_store(
             .and_then(|shown| shown.bot)
             .or(Some(facts.bot)),
     };
-    Ok(accounts::save_remote_backfill(state.store().pool(), &account.id, &found).await?)
+    let saved = accounts::save_remote_backfill(state.store().pool(), &account.id, &found).await?;
+    if let Some(row) = saved.as_ref() {
+        sync_remote_pins(
+            state,
+            row,
+            featured.as_deref(),
+            shown.as_ref(),
+            &actor,
+            signer,
+            budget,
+        )
+        .await;
+    }
+    Ok(saved)
 }
 
 /// The host an actor URL must belong to, or `None` when it belongs to somebody else.
@@ -286,8 +304,20 @@ pub(super) fn actor_facts(document: &Value, host: &str) -> ActorFacts {
         followers: collection_url(document.get("followers")),
         following: collection_url(document.get("following")),
         outbox: collection_url(document.get("outbox")),
+        featured: featured_url(document),
         misskey: misskey::actor_is_misskey(document),
     }
+}
+
+/// The collection URL an actor document publishes its pinned posts under.
+///
+/// Mastodon names the collection `featured`; some peers use `featuredTags` or `pinned`.
+/// The URL is parsed but not origin-checked here: [`super::same_origin_url`] is the one
+/// place that rule is applied, when the collection is fetched.
+fn featured_url(document: &Value) -> Option<String> {
+    ["featured", "featuredTags", "pinned"]
+        .into_iter()
+        .find_map(|key| collection_url(document.get(key)))
 }
 
 /// The optional profile details a raw actor document carries.
@@ -535,4 +565,292 @@ pub(crate) async fn collection_total(
     let page = super::same_origin_url(&first, actor_uri)?;
     let page = super::get_json(state, &page, host, signer, budget).await?;
     total_items(&page)
+}
+
+/// How many pages of a featured collection one profile refresh may read.
+const FEATURED_PAGES_MAX: usize = 3;
+
+/// Applies the pinned posts a profile refresh learned from the peer.
+///
+/// Every failure is logged and swallowed: a peer's pin list is optional profile detail
+/// and must never fail the profile read it arrived with.
+async fn sync_remote_pins(
+    state: &AppState,
+    account: &AccountRow,
+    featured: Option<&str>,
+    shown: Option<&misskey::ShownUser>,
+    actor: &url::Url,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) {
+    let Some(host) = actor.host_str().map(str::to_ascii_lowercase) else {
+        return;
+    };
+    let origin = actor.origin().ascii_serialization();
+    let actor_uri = actor.as_str();
+    let result = match shown.and_then(|shown| shown.pinned.as_ref()) {
+        Some(pins) => {
+            sync_misskey_pins(state, account, pins, &origin, actor_uri, signer, budget).await
+        }
+        None => match featured {
+            Some(url) => {
+                sync_featured_pins(state, account, url, actor_uri, &host, signer, budget).await
+            }
+            None => Ok(()),
+        },
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            account = %account.id,
+            message = error.message(),
+            "could not refresh remote pinned posts"
+        );
+    }
+}
+
+/// Stores the pinned posts a Misskey `users/show` answer named.
+async fn sync_misskey_pins(
+    state: &AppState,
+    account: &AccountRow,
+    pins: &[misskey::PinnedNote],
+    origin: &str,
+    actor_uri: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> ApiResult<()> {
+    let pool = state.store().pool();
+    let mut pinned = Vec::new();
+    for pin in pins.iter().take(super::PINNED_NOTES_MAX) {
+        let Some(uri) = misskey::pinned_uri(pin, origin) else {
+            continue;
+        };
+        if super::same_origin_url(&uri, actor_uri).is_none() {
+            continue;
+        }
+        let existing = statuses::by_uri(pool, &uri).await?;
+        if existing.is_none() {
+            if let Some(note) = pin.note.as_ref() {
+                let parent = super::thread::misskey_reply_parent_uri(note, origin);
+                if let Some(document) =
+                    super::thread::misskey_note_document(note, origin, parent.as_deref())
+                {
+                    let id = super::published_id(
+                        &uri,
+                        document.get("published").and_then(Value::as_str),
+                    );
+                    let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
+                    let ingest = crate::activitypub::ingest_note_with_id(
+                        state,
+                        account,
+                        &document,
+                        Some(&id),
+                        quote_fetch,
+                    );
+                    if let Err(error) = Box::pin(ingest).await {
+                        tracing::debug!(
+                            note = %uri,
+                            message = error.message(),
+                            "skipped a pinned Misskey note"
+                        );
+                    }
+                }
+            }
+        }
+        match statuses::by_uri(pool, &uri).await? {
+            Some(row) if row.account_id == account.id => pinned.push(uri),
+            _ => {}
+        }
+    }
+    statuses::replace_remote_pins(pool, &account.id, &pinned).await?;
+    Ok(())
+}
+
+/// Stores the pinned posts an `ActivityPub` featured collection publishes.
+///
+/// Missing notes are fetched from the actor's own origin inside the shared budget; a
+/// collection that answered its first page leaves the stored pins alone when reading it
+/// failed part-way, so a transient peer error cannot wipe a previously learned list.
+async fn sync_featured_pins(
+    state: &AppState,
+    account: &AccountRow,
+    featured_url: &str,
+    actor_uri: &str,
+    host: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> ApiResult<()> {
+    let Some(uris) = featured_pin_uris(state, featured_url, actor_uri, host, signer, budget).await
+    else {
+        return Ok(());
+    };
+    let pool = state.store().pool();
+    let mut pinned = Vec::new();
+    for uri in uris.into_iter().take(super::PINNED_NOTES_MAX) {
+        match statuses::by_uri(pool, &uri).await? {
+            Some(row) if row.account_id == account.id => pinned.push(uri),
+            Some(_) => {}
+            None => {
+                let Some(url) = super::same_origin_url(&uri, actor_uri) else {
+                    continue;
+                };
+                let Some(document) = super::get_json(state, &url, host, signer, budget).await
+                else {
+                    continue;
+                };
+                let id =
+                    super::published_id(&uri, document.get("published").and_then(Value::as_str));
+                let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
+                let ingest = crate::activitypub::ingest_note_with_id(
+                    state,
+                    account,
+                    &document,
+                    Some(&id),
+                    quote_fetch,
+                );
+                if let Err(error) = Box::pin(ingest).await {
+                    tracing::debug!(
+                        note = %uri,
+                        message = error.message(),
+                        "skipped a featured pinned note"
+                    );
+                    continue;
+                }
+                match statuses::by_uri(pool, &uri).await? {
+                    Some(row) if row.account_id == account.id => pinned.push(uri),
+                    _ => {}
+                }
+            }
+        }
+    }
+    statuses::replace_remote_pins(pool, &account.id, &pinned).await?;
+    Ok(())
+}
+
+/// The pinned note URIs a featured collection publishes, or `None` when the collection
+/// itself could not be read.
+///
+/// Every page and item URL is held to the account's own origin; at most
+/// [`super::PINNED_NOTES_MAX`] URIs and [`FEATURED_PAGES_MAX`] pages are read.
+async fn featured_pin_uris(
+    state: &AppState,
+    featured_url: &str,
+    actor_uri: &str,
+    host: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> Option<Vec<String>> {
+    let start = super::same_origin_url(featured_url, actor_uri)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut uris = Vec::new();
+    let mut cursor = Some(start);
+    let mut pages = 0usize;
+    while let Some(url) = cursor.take() {
+        if pages >= FEATURED_PAGES_MAX || uris.len() >= super::PINNED_NOTES_MAX {
+            break;
+        }
+        if !seen.insert(url.to_string()) {
+            break;
+        }
+        let document = super::get_json(state, &url, host, signer, budget).await?;
+        pages += 1;
+        for uri in featured_items(&document) {
+            if uris.len() >= super::PINNED_NOTES_MAX {
+                break;
+            }
+            if super::same_origin_url(&uri, actor_uri).is_none() {
+                continue;
+            }
+            if !uris.contains(&uri) {
+                uris.push(uri);
+            }
+        }
+        cursor = featured_next(&document, actor_uri).or_else(|| {
+            first_page_url(&document)
+                .and_then(|raw| super::same_origin_url(&raw, actor_uri))
+                .filter(|first| first.as_str() != url.as_str())
+        });
+    }
+    Some(uris)
+}
+
+/// The pinned note URIs a featured collection or one of its pages publishes.
+///
+/// A member may be a bare URI or an object naming one through `id`, `url` or `href`; a
+/// `Hashtag` entry belongs to `featuredTags`, not to pinned posts. At most
+/// [`super::PINNED_NOTES_MAX`] URIs are returned, in the order published.
+pub(super) fn featured_items(document: &Value) -> Vec<String> {
+    let Some(members) = featured_members(document) else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match members {
+        Value::Array(items) => items.iter().collect(),
+        single => vec![single],
+    };
+    items
+        .iter()
+        .filter_map(|item| featured_item_uri(item))
+        .take(super::PINNED_NOTES_MAX)
+        .collect()
+}
+
+/// The `orderedItems`/`items` list of a collection or page, including one carried inline
+/// under `first`.
+fn featured_members(document: &Value) -> Option<&Value> {
+    if has_members(document) {
+        return document
+            .get("orderedItems")
+            .or_else(|| document.get("items"));
+    }
+    match document.get("first") {
+        Some(first @ Value::Object(_)) if has_members(first) => {
+            first.get("orderedItems").or_else(|| first.get("items"))
+        }
+        _ => None,
+    }
+}
+
+fn featured_item_uri(item: &Value) -> Option<String> {
+    if let Some(raw) = item.as_str() {
+        return super::fetchable_url(raw).map(|url| url.to_string());
+    }
+    if !item.is_object() {
+        return None;
+    }
+    if item.get("type").and_then(Value::as_str) == Some("Hashtag") {
+        return None;
+    }
+    let raw = item
+        .get("id")
+        .and_then(link_value)
+        .or_else(|| item.get("url").and_then(link_value))
+        .or_else(|| item.get("href").and_then(link_value))?;
+    super::fetchable_url(raw).map(|url| url.to_string())
+}
+
+/// The string a JSON-LD link value names: a bare string, an object's `href`/`id`, or the
+/// first link in an array.
+fn link_value(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(raw) => Some(raw),
+        Value::Object(map) => map
+            .get("href")
+            .or_else(|| map.get("id"))
+            .and_then(Value::as_str),
+        Value::Array(items) => items.iter().find_map(link_value),
+        _ => None,
+    }
+}
+
+/// The next page of a featured collection, when it stays on the account's own origin.
+pub(super) fn featured_next(document: &Value, actor_uri: &str) -> Option<url::Url> {
+    let source = if has_members(document) {
+        document
+    } else if let Some(first @ Value::Object(_)) = document.get("first") {
+        first
+    } else {
+        document
+    };
+    let next = document.get("next").or_else(|| source.get("next"))?;
+    let raw = link_value(next)?;
+    super::same_origin_url(raw, actor_uri)
 }

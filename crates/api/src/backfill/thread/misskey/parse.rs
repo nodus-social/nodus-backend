@@ -44,8 +44,23 @@ pub(crate) fn note_uri(note: &Value, origin: &str) -> Option<String> {
         }
     }
     let id = note.get("id").and_then(Value::as_str)?;
+    note_uri_for_id(id, origin)
+}
+
+/// The canonical note URI for one Misskey note id on `origin`.
+pub(crate) fn note_uri_for_id(id: &str, origin: &str) -> Option<String> {
     let candidate = format!("{}/notes/{id}", origin.trim_end_matches('/'));
     parse::validated_url(&candidate).map(|_| candidate)
+}
+
+/// The parent URI a Misskey API note replies to, from its expanded `reply` or `replyId`.
+pub(crate) fn reply_parent_uri(note: &Value, origin: &str) -> Option<String> {
+    let reply = note.get("reply").filter(|value| value.is_object());
+    if let Some(uri) = reply.and_then(|reply| note_uri(reply, origin)) {
+        return Some(uri);
+    }
+    let id = note.get("replyId").and_then(Value::as_str)?;
+    note_uri_for_id(id, origin)
 }
 
 /// The actor URI of a Misskey API note's author, when the response names one we can build.
@@ -136,7 +151,18 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
             }
         }
     }
+    preserve_emojis(note, &mut document);
     Some(document)
+}
+
+/// Copies the API note's shortcode-to-URL emoji map onto the mapped document, where the
+/// ingest path reads it as a Misskey emoji map.
+fn preserve_emojis(note: &Value, document: &mut Value) {
+    if let Some(emojis) = note.get("emojis").filter(|value| value.is_object()) {
+        if let Some(map) = document.as_object_mut() {
+            map.insert("emojis".to_owned(), emojis.clone());
+        }
+    }
 }
 
 /// The quoted note a Misskey API renote names, from its expanded object or derived from the

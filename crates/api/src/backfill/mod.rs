@@ -55,6 +55,8 @@ const OUTBOX_TTL: Duration = Duration::minutes(5);
 const RETRY_AFTER_FAILURE: Duration = Duration::minutes(1);
 /// The most time one request may spend talking to the remote before it serves what it has.
 const REQUEST_BUDGET: StdDuration = StdDuration::from_secs(8);
+/// The most pinned notes one profile refresh reads from a peer's profile answer.
+pub(crate) const PINNED_NOTES_MAX: usize = 10;
 /// How many detached backfill tasks may talk to peers at once. A full pool leaves the
 /// durable due/cursor state in place, so the next read schedules the work again.
 const BACKGROUND_PERMITS: usize = 16;

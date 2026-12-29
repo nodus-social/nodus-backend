@@ -41,6 +41,20 @@ pub(super) struct ShownUser {
     pub banner_blurhash: Option<String>,
     pub bot: Option<bool>,
     pub locked: Option<bool>,
+    /// Pinned notes from `pinnedNotes` and/or `pinnedNoteIds`. `None` when the answer
+    /// named neither, so the caller leaves what was stored alone rather than clearing it.
+    pub pinned: Option<Vec<PinnedNote>>,
+}
+
+/// One pinned note a `users/show` answer names, with what is needed to resolve and map it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PinnedNote {
+    /// The expanded API note object, when the answer carried one.
+    pub(super) note: Option<Value>,
+    /// The note id, from the expanded object or `pinnedNoteIds`.
+    pub(super) id: Option<String>,
+    /// The canonical note URI the answer named, when it carried a usable one.
+    pub(super) uri: Option<String>,
 }
 
 /// Whether an actor document was published by Misskey.
@@ -144,7 +158,93 @@ pub(super) fn shown_user(answer: &Value) -> ShownUser {
         banner_blurhash: blurhash(answer, "bannerBlurhash"),
         bot: answer.get("isBot").and_then(Value::as_bool),
         locked: answer.get("isLocked").and_then(Value::as_bool),
+        pinned: shown_pins(answer),
     }
+}
+
+/// The pinned notes a `users/show` answer carries, or `None` when it carried neither a
+/// `pinnedNotes` nor a `pinnedNoteIds` list.
+///
+/// `Some(vec![])` is an answer that explicitly lists no pins, which clears a previous pin
+/// list; `None` is a peer that does not tell us, which leaves the stored pins untouched.
+fn shown_pins(answer: &Value) -> Option<Vec<PinnedNote>> {
+    let notes = answer.get("pinnedNotes").and_then(Value::as_array);
+    let ids = answer.get("pinnedNoteIds").and_then(Value::as_array);
+    if notes.is_none() && ids.is_none() {
+        return None;
+    }
+    let mut pinned = Vec::new();
+    if let Some(notes) = notes {
+        for note in notes {
+            if pinned.len() >= super::PINNED_NOTES_MAX {
+                break;
+            }
+            if let Some(entry) = pinned_note(note) {
+                pinned.push(entry);
+            }
+        }
+    }
+    if pinned.is_empty() {
+        if let Some(ids) = ids {
+            for id in ids {
+                if pinned.len() >= super::PINNED_NOTES_MAX {
+                    break;
+                }
+                if let Some(entry) = pinned_id(id) {
+                    pinned.push(entry);
+                }
+            }
+        }
+    }
+    Some(pinned)
+}
+
+/// One entry of `pinnedNotes`, either an expanded note object or a bare id.
+fn pinned_note(value: &Value) -> Option<PinnedNote> {
+    if let Some(id) = value.as_str() {
+        return (!id.is_empty()).then(|| PinnedNote {
+            note: None,
+            id: Some(id.to_owned()),
+            uri: None,
+        });
+    }
+    if !value.is_object() {
+        return None;
+    }
+    Some(PinnedNote {
+        note: Some(value.clone()),
+        id: value.get("id").and_then(Value::as_str).map(str::to_owned),
+        uri: value.get("uri").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// One entry of `pinnedNoteIds` (or a string in `pinnedNotes`), as a bare id.
+fn pinned_id(value: &Value) -> Option<PinnedNote> {
+    let id = match value {
+        Value::String(id) => id.as_str(),
+        object => object.get("id").and_then(Value::as_str)?,
+    };
+    (!id.is_empty()).then(|| PinnedNote {
+        note: None,
+        id: Some(id.to_owned()),
+        uri: None,
+    })
+}
+
+/// The canonical URI of one pinned note on the account's own origin.
+pub(super) fn pinned_uri(pin: &PinnedNote, origin: &str) -> Option<String> {
+    if let Some(uri) = pin.uri.as_deref() {
+        if super::fetchable_url(uri).is_some() {
+            return Some(uri.to_owned());
+        }
+    }
+    if let Some(note) = pin.note.as_ref() {
+        if let Some(uri) = super::thread::misskey_note_uri(note, origin) {
+            return Some(uri);
+        }
+    }
+    let id = pin.id.as_deref()?;
+    super::thread::misskey_note_uri_for_id(id, origin)
 }
 
 fn count(answer: &Value, key: &str) -> Option<i64> {

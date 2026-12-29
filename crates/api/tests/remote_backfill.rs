@@ -78,6 +78,15 @@ async fn start_peer() -> (String, Arc<AtomicUsize>) {
         .route("/users/alice/followers", get(followers))
         .route("/users/alice/following", get(following))
         .route("/users/alice/outbox", get(outbox))
+        .route("/users/pinner", get(pinner_actor))
+        .route("/users/mkpinner", get(misskey_pinner_actor))
+        .route("/users/pinner/followers", get(empty_collection))
+        .route("/users/pinner/following", get(empty_collection))
+        .route("/users/pinner/outbox", get(empty_collection))
+        .route("/users/mkpinner/followers", get(empty_collection))
+        .route("/users/mkpinner/following", get(empty_collection))
+        .route("/users/mkpinner/outbox", get(empty_collection))
+        .route("/users/pinner/collections/featured", get(pinner_featured))
         .with_state(Peer {
             base: base.clone(),
             actor_reads: Arc::clone(&actor_reads),
@@ -139,7 +148,81 @@ async fn misskey_actor(State(peer): State<Peer>) -> Json<Value> {
     }))
 }
 
-async fn misskey_show_user() -> Json<Value> {
+async fn pinner_actor(State(peer): State<Peer>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/pinner", peer.base),
+        "type": "Person",
+        "preferredUsername": "pinner",
+        "name": "Pinner",
+        "summary": "<p>Pins</p>",
+        "inbox": format!("{}/users/pinner/inbox", peer.base),
+        "followers": format!("{}/users/pinner/followers", peer.base),
+        "following": format!("{}/users/pinner/following", peer.base),
+        "outbox": format!("{}/users/pinner/outbox", peer.base),
+        "featured": format!("{}/users/pinner/collections/featured", peer.base),
+        "publicKey": { "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" }
+    }))
+}
+
+async fn pinner_featured(State(peer): State<Peer>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/pinner/collections/featured", peer.base),
+        "type": "OrderedCollection",
+        "first": {
+            "id": format!("{}/users/pinner/collections/featured?page=1", peer.base),
+            "type": "OrderedCollectionPage",
+            "orderedItems": [
+                format!("{}/notes/pinned-1", peer.base),
+                { "id": format!("{}/notes/pinned-2", peer.base), "type": "Note" },
+                "https://elsewhere.test/notes/foreign"
+            ]
+        }
+    }))
+}
+
+async fn misskey_pinner_actor(State(peer): State<Peer>) -> Json<Value> {
+    Json(json!({
+        "id": format!("{}/users/mkpinner", peer.base),
+        "type": "Person",
+        "preferredUsername": "mkpinner",
+        "name": "Misskey Pinner",
+        "summary": "<p>Misskey pins</p>",
+        "inbox": format!("{}/users/mkpinner/inbox", peer.base),
+        "followers": format!("{}/users/mkpinner/followers", peer.base),
+        "following": format!("{}/users/mkpinner/following", peer.base),
+        "outbox": format!("{}/users/mkpinner/outbox", peer.base),
+        "_misskey_theme": "dark",
+        "publicKey": { "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n" }
+    }))
+}
+
+async fn empty_collection() -> Json<Value> {
+    Json(json!({ "type": "OrderedCollection", "totalItems": 0 }))
+}
+
+async fn misskey_show_user(State(peer): State<Peer>, Json(body): Json<Value>) -> Json<Value> {
+    if body.get("username").and_then(Value::as_str) == Some("mkpinner") {
+        return Json(json!({
+            "username": "mkpinner",
+            "host": null,
+            "pinnedNotes": [
+                {
+                    "id": "mk-1",
+                    "uri": format!("{}/notes/mk-1", peer.base),
+                    "text": "pinned misskey note",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "emojis": { "blob": "https://cdn.remote.test/emoji/blob.png" },
+                    "user": { "id": "mkpinner", "host": null }
+                },
+                {
+                    "id": "mk-2",
+                    "uri": format!("{}/notes/mk-2", peer.base),
+                    "text": "second pinned note",
+                    "user": { "id": "mkpinner", "host": null }
+                }
+            ]
+        }));
+    }
     Json(json!({
         "username": "misskey",
         "host": null,
@@ -231,6 +314,27 @@ async fn seed_original(pool: &PgPool, uri: &str) {
     )
     .await
     .expect("store the boosted note");
+}
+
+async fn seed_peer_note(pool: &PgPool, account_id: &str, uri: &str) -> statuses::StatusRow {
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: uri,
+            account_id,
+            uri,
+            content: "pinned candidate",
+            content_html: "<p>pinned candidate</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("seed peer note")
 }
 
 async fn seed_remote(pool: &PgPool, uri: &str, domain: &str, username: &str) -> String {
@@ -490,6 +594,98 @@ async fn a_misskey_profile_backfill_stores_and_emits_roles_with_badges() {
             stored.banner_blurhash.as_deref(),
             Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4")
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remote_featured_and_misskey_pinned_notes_are_stored_as_pins() {
+    allow_peer();
+    let (base, _actor_reads) = start_peer().await;
+    let budget = RemoteBudgetConfig {
+        per_host_per_minute: 1_000,
+        per_host_burst: 100,
+        global_per_minute: 1_000,
+        global_burst: 200,
+        ..RemoteBudgetConfig::default()
+    };
+    run_db_test_with_budget(budget, move |store, _state, app| async move {
+        let pool = store.pool();
+
+        // ActivityPub/Mastodon: the actor's `featured` collection names its pinned notes.
+        let pinner = seed_remote(pool, &format!("{base}/users/pinner"), PEER, "pinner").await;
+        let pinned_one = seed_peer_note(pool, &pinner, &format!("{base}/notes/pinned-1")).await;
+        let pinned_two = seed_peer_note(pool, &pinner, &format!("{base}/notes/pinned-2")).await;
+        let unpinned = seed_peer_note(pool, &pinner, &format!("{base}/notes/unpinned")).await;
+
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{pinner}")).await;
+        assert_eq!(status.as_u16(), 200, "account read: {body}");
+        let (status, body) = send_anon(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{pinner}/statuses?pinned=true"),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "featured pinned page: {body}");
+        let listed = json_of(&body);
+        let mut ids: Vec<String> = listed
+            .as_array()
+            .expect("array of pinned statuses")
+            .iter()
+            .map(|item| {
+                assert_eq!(item["pinned"], true, "{item}");
+                item["id"].as_str().expect("status id").to_owned()
+            })
+            .collect();
+        ids.sort();
+        let mut expected = vec![pinned_one.id.clone(), pinned_two.id.clone()];
+        expected.sort();
+        assert_eq!(ids, expected, "the featured notes are the pinned page");
+        assert!(statuses::by_id(pool, &unpinned.id)
+            .await
+            .expect("read unpinned")
+            .expect("status exists")
+            .pinned_at
+            .is_none());
+
+        // Misskey: `users/show` publishes `pinnedNotes` with expanded note objects.
+        let mkpinner = seed_remote(pool, &format!("{base}/users/mkpinner"), PEER, "mkpinner").await;
+        let mk_one = seed_peer_note(pool, &mkpinner, &format!("{base}/notes/mk-1")).await;
+        let mk_two = seed_peer_note(pool, &mkpinner, &format!("{base}/notes/mk-2")).await;
+        let mk_other = seed_peer_note(pool, &mkpinner, &format!("{base}/notes/mk-3")).await;
+
+        let (status, body) = send_anon(&app, "GET", &format!("/api/v1/accounts/{mkpinner}")).await;
+        assert_eq!(status.as_u16(), 200, "misskey account read: {body}");
+        let (status, body) = send_anon(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{mkpinner}/statuses?pinned=true"),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "misskey pinned page: {body}");
+        let listed = json_of(&body);
+        let mut ids: Vec<String> = listed
+            .as_array()
+            .expect("array of pinned statuses")
+            .iter()
+            .map(|item| {
+                assert_eq!(item["pinned"], true, "{item}");
+                item["id"].as_str().expect("status id").to_owned()
+            })
+            .collect();
+        ids.sort();
+        let mut expected = vec![mk_one.id.clone(), mk_two.id.clone()];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "the Misskey pinned notes are the pinned page"
+        );
+        assert!(statuses::by_id(pool, &mk_other.id)
+            .await
+            .expect("read unpinned")
+            .expect("status exists")
+            .pinned_at
+            .is_none());
     })
     .await;
 }

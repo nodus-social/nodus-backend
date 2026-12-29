@@ -1659,6 +1659,56 @@ pub async fn unpin_owned(
         .await
 }
 
+/// Replaces the pinned statuses of a remote account from the URIs its own instance
+/// publishes as pinned.
+///
+/// Only rows stored as remote (`local = false`) are touched, so a local author's pins are
+/// never rewritten by a remote profile refresh. At most [`MAX_PINNED_STATUSES`] URIs are
+/// applied, in the order given; a row that is already pinned keeps its timestamp, so a
+/// refresh that changes nothing rewrites nothing. Returns how many rows match the list.
+pub async fn replace_remote_pins(
+    pool: &PgPool,
+    account_id: &str,
+    uris: &[String],
+) -> Result<u64, sqlx::Error> {
+    let cap = usize::try_from(MAX_PINNED_STATUSES).unwrap_or(0);
+    let mut selected: Vec<String> = Vec::new();
+    for uri in uris {
+        if selected.len() >= cap {
+            break;
+        }
+        if !uri.is_empty() && !selected.iter().any(|seen| seen == uri) {
+            selected.push(uri.clone());
+        }
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM account WHERE id = $1 FOR UPDATE")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE status SET pinned_at = NULL \
+          WHERE account_id = $1 AND NOT local AND deleted_at IS NULL \
+            AND pinned_at IS NOT NULL AND NOT (uri = ANY($2))",
+    )
+    .bind(account_id)
+    .bind(&selected)
+    .execute(&mut *tx)
+    .await?;
+    let pinned = sqlx::query(
+        "UPDATE status SET pinned_at = COALESCE(pinned_at, now()) \
+          WHERE account_id = $1 AND NOT local AND deleted_at IS NULL \
+            AND uri = ANY($2)",
+    )
+    .bind(account_id)
+    .bind(&selected)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(pinned)
+}
+
 /// Inserts a local status and returns it exactly as a timeline would.
 pub async fn insert(pool: &PgPool, new: &NewStatus<'_>) -> Result<StatusRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
