@@ -43,7 +43,7 @@ use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use nodus_server_core::{PageParams, PageSize};
 use nodus_server_store::accounts::{self, AccountRow};
-use nodus_server_store::statuses::StatusPage;
+use nodus_server_store::statuses::{ProfileSort, StatusPage};
 
 use crate::error::{ApiError, ApiResult};
 use crate::remote::{self, Signer};
@@ -230,10 +230,19 @@ pub(crate) async fn prepare_profile(
     state: &AppState,
     account: AccountRow,
     params: PageParams,
+    sort: ProfileSort,
 ) -> ApiResult<AccountRow> {
     let account = refresh_metadata(state, account).await?;
+    if account.domain.is_some() && matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        // Popularity order asks the origin for the counters the order claims to use
+        // before sorting. Unscored rows stay out of the claimed order until a later read
+        // finishes scoring them.
+        crate::remote_counts::refresh_account_scores(state, &account.id, sort, 8).await;
+    }
+    let explicit_cursor =
+        params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
     let needs_recovery = account.domain.is_some()
-        && params.max_id.is_some()
+        && (explicit_cursor || sort != ProfileSort::Newest)
         && account.remote_outbox_next.is_none()
         && !account.remote_outbox_failed
         && account
@@ -244,8 +253,16 @@ pub(crate) async fn prepare_profile(
     // the profile/statuses handlers; scheduling a background run for the same cursor would
     // race it for the single-flight gate and let the request return before the page it
     // asked for.
-    let continued_by_request = params.max_id.is_some() && outbox_can_continue(&account);
-    if (outbox_pending(&account) && !continued_by_request) || needs_recovery {
+    let continued_by_request =
+        explicit_cursor && outbox_can_continue(&account) && !outbox_in_backoff(&account);
+    // A non-default order first page asks for different-order history on demand: one
+    // bounded background step runs while the stored rows answer the first paint.
+    let order_needs_history = sort != ProfileSort::Newest
+        && !explicit_cursor
+        && outbox_can_continue(&account)
+        && !outbox_in_backoff(&account);
+    if (outbox_pending(&account) && !continued_by_request) || needs_recovery || order_needs_history
+    {
         let want = PageSize::default_max(params.limit).get();
         let state = state.clone();
         let account_id = account.id.clone();
@@ -258,29 +275,99 @@ pub(crate) async fn prepare_profile(
 
 /// Whether a profile or statuses read still has automatic remote work pending.
 ///
-/// True while the outbox walk is due or while a stale profile metadata refresh is
-/// scheduled. A saved `remote_outbox_next` cursor by itself is not pending: it is for a
-/// later explicit older-page request, not a reason for clients to poll or auto-fetch. A
-/// failed walk in its retry window is also false: the backoff is not pending work.
+/// True while the profile metadata or outbox walk is due, while a saved outbox/order
+/// cursor has remaining history, or while a failed walk waits to retry. Clients use this
+/// to keep their cursor and resume instead of treating a partial page as the end.
 pub(crate) fn profile_backfill_pending(account: &AccountRow) -> bool {
-    account.domain.is_some() && (profile_due(account) || outbox_pending(account))
+    account.domain.is_some()
+        && (profile_due(account) || outbox_pending(account) || outbox_has_more(account))
+}
+
+/// Whether a profile read in `sort` order still has remote work queued.
+///
+/// `liked`/`boosted` also report pending while any stored row still lacks the counter
+/// that order sorts by, so clients keep their cursor and poll instead of hitting `HitEnd`
+/// over an unscored prefix.
+pub(crate) async fn order_backfill_pending(
+    state: &AppState,
+    account: &AccountRow,
+    sort: ProfileSort,
+) -> bool {
+    let mut pending = profile_backfill_pending(account);
+    if account.domain.is_none() {
+        return false;
+    }
+    if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        if crate::remote_counts::has_unscored(state, &account.id, sort).await {
+            pending = true;
+        }
+        if let Ok(Some(row)) = nodus_server_store::backfill_orders::get(
+            state.store().pool(),
+            &account.id,
+            sort.as_str(),
+        )
+        .await
+        {
+            if row.state != "complete" {
+                pending = true;
+            }
+            if let Some(retry_after) = row.retry_after {
+                if Utc::now() < retry_after {
+                    pending = true;
+                }
+            }
+        }
+    }
+    pending
+}
+
+/// Stores the per-order durable state for one profile request.
+pub(crate) async fn record_order_state(
+    state: &AppState,
+    account: &AccountRow,
+    sort: ProfileSort,
+    pending: bool,
+) {
+    if account.domain.is_none() {
+        return;
+    }
+    let pool = state.store().pool();
+    let kind = sort.as_str();
+    if !pending {
+        let _ = nodus_server_store::backfill_orders::mark_complete(pool, &account.id, kind).await;
+    } else if let Some(seconds) = outbox_retry_after_secs(account) {
+        let retry_at = Utc::now() + Duration::seconds(i64::try_from(seconds).unwrap_or(60));
+        let _ = nodus_server_store::backfill_orders::mark_failed(
+            pool,
+            &account.id,
+            kind,
+            account.remote_outbox_next.as_deref(),
+            "remote backfill retry pending",
+            retry_at,
+        )
+        .await;
+    } else {
+        let _ = nodus_server_store::backfill_orders::mark_pending(
+            pool,
+            &account.id,
+            kind,
+            account.remote_outbox_next.as_deref(),
+        )
+        .await;
+    }
 }
 
 /// Whether automatic background outbox work is due now.
 ///
-/// A fresh successful walk is not pending merely because `remote_outbox_next` remains:
-/// that cursor is for a later explicit older-page request, not permission to drain the
-/// rest of the history from one profile view. A failed walk waits out
+/// A fresh successful walk is due again after the TTL; a failed walk waits out
 /// [`RETRY_AFTER_FAILURE`] before it is due again.
 pub(crate) fn outbox_pending(account: &AccountRow) -> bool {
     account.domain.is_some() && outbox_due(account)
 }
 
-/// Whether a stored outbox cursor remains for a later explicit older-page request.
+/// Whether a stored outbox cursor remains (including a failed walk's resume point).
 pub(crate) fn outbox_has_more(account: &AccountRow) -> bool {
-    account.domain.is_some()
-        && account.remote_outbox_next.is_some()
-        && !account.remote_outbox_failed
+    account.domain.is_some() && account.remote_outbox_next.is_some()
 }
 
 /// Whether an explicit page request may continue or retry the outbox walk.
@@ -288,25 +375,45 @@ pub(crate) fn outbox_can_continue(account: &AccountRow) -> bool {
     outbox_has_more(account) || outbox_pending(account)
 }
 
+/// Seconds until a failed outbox walk may be retried, while its cooldown is active.
+pub(crate) fn outbox_retry_after_secs(account: &AccountRow) -> Option<u64> {
+    if !account.remote_outbox_failed {
+        return None;
+    }
+    let at = account.remote_outbox_at?;
+    let retry_at = at + Duration::seconds(RETRY_AFTER_FAILURE.num_seconds());
+    let now = Utc::now();
+    (now < retry_at).then(|| {
+        u64::try_from((retry_at - now).num_seconds())
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+/// Whether a failed walk's retry window is still active.
+pub(crate) fn outbox_in_backoff(account: &AccountRow) -> bool {
+    outbox_retry_after_secs(account).is_some()
+}
+
 /// One permit from the shared detached-backfill pool, or `None` when it is full.
 pub(crate) fn try_background_permit() -> Option<OwnedSemaphorePermit> {
     BACKGROUND_GATE.clone().try_acquire_owned().ok()
 }
 
-/// Walks one bounded synchronous outbox step when a reader paginates past stored rows
-/// while the remote outbox still has a next cursor (or a due/retry walk is requested).
+/// Walks a bounded synchronous outbox step (up to several pages) when a reader paginates
+/// past stored rows while remote history remains.
 pub(crate) async fn walk_outbox_step(
     state: &AppState,
     account: &AccountRow,
     want: u32,
 ) -> ApiResult<AccountRow> {
-    if !outbox_can_continue(account) {
+    if !outbox_can_continue(account) || outbox_in_backoff(account) {
         return Ok(account.clone());
     }
     let gate = state
         .remote_budget()
         .single_flight(&format!("outbox:{}", account.id));
-    let budget = Budget::start(StdDuration::from_secs(3));
+    let budget = Budget::start(StdDuration::from_secs(5));
     let Some(left) = budget.left() else {
         return Ok(account.clone());
     };
@@ -316,10 +423,10 @@ pub(crate) async fn walk_outbox_step(
     let Some(current) = state.store().account(&account.id).await? else {
         return Ok(account.clone());
     };
-    if !outbox_can_continue(&current) {
+    if !outbox_can_continue(&current) || outbox_in_backoff(&current) {
         return Ok(current);
     }
-    match outbox::walk_within(state, &current, want, &budget).await {
+    match outbox::walk_within_explicit(state, &current, want, &budget).await {
         Ok(outcome) => Ok(outcome.account),
         Err(error) => {
             tracing::warn!(
@@ -332,14 +439,23 @@ pub(crate) async fn walk_outbox_step(
     }
 }
 
+/// The resumable cursor for an empty explicit page while remote work is pending/failed.
+///
+/// The client keeps this cursor and retries once the pending header/Retry-After suggests
+/// more rows are available. A truly exhausted account gets `None` instead of a loop.
+pub(crate) fn resumable_cursor(account: &AccountRow, params: PageParams) -> Option<String> {
+    if !outbox_can_continue(account) && outbox_retry_after_secs(account).is_none() {
+        return None;
+    }
+    params
+        .max_id
+        .or(params.min_id)
+        .or(params.since_id)
+        .map(|id| id.to_string())
+}
+
 /// Finishes a profile page: adds the remote cursor when the local page has none, and
 /// refuses an empty first page for an account whose posts could not be fetched.
-///
-/// A page with rows is the answer. A cursor is added when the remote outbox has more pages
-/// than this instance has fetched, so a client offers "load older" — the oldest id on the
-/// page is the boundary, which is the id-dated history the outbox walk keeps in order. An
-/// empty first page of an account that reports posts it does not have here is an error,
-/// never `[]`. Anything else is the empty page the store returned.
 pub(crate) async fn finish_page(
     state: &AppState,
     account: &AccountRow,
@@ -362,9 +478,17 @@ pub(crate) async fn finish_page(
     if is_first_page(&params) && !hidden_by_moderation(state, account).await {
         missing_posts_error(account)?;
     }
-    // An empty cursor page has no stored row to point a cursor at: repeating the request
-    // cursor here would make a client auto-fetch the same empty page forever.
-    Ok(page)
+    // An empty explicit cursor page with pending/failed remote work keeps a resumable
+    // cursor; a truly exhausted outbox has no next page.
+    let next_max_id = if is_first_page(&params) {
+        None
+    } else {
+        resumable_cursor(account, params)
+    };
+    Ok(StatusPage {
+        items: page.items,
+        next_max_id,
+    })
 }
 
 /// Whether moderation hides everything this account would show.

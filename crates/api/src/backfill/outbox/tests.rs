@@ -268,3 +268,60 @@ async fn revisiting_an_outbox_note_without_a_quote_drops_the_stale_relation(pool
         .expect("refreshed note");
     assert_eq!(after.edited_at, None, "only the quote field changed");
 }
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn backfilled_attachments_defer_media_bytes_until_viewed(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let author = seed_remote_author(&pool).await;
+    let note_uri = format!(
+        "https://misskey.test/notes/{}",
+        nodus_server_core::Id::new()
+    );
+    let attachment_url = "https://misskey.test/files/deferred.png";
+    let note = json!({
+        "id": note_uri,
+        "type": "Note",
+        "attributedTo": author.uri,
+        "published": "2026-01-05T00:00:00Z",
+        "content": "<p>a deferred picture</p>",
+        "attachment": [{
+            "type": "Document",
+            "mediaType": "image/png",
+            "url": attachment_url,
+            "name": "deferred"
+        }]
+    });
+    let budget = Budget::start(Duration::from_secs(1));
+    let mut fetches = Fetches::default();
+    let stored = store_note(&state, &author, &note, None, &budget, &mut fetches)
+        .await
+        .expect("store backfilled note")
+        .expect("new status");
+    let rows = media::by_status(&pool, &stored.id)
+        .await
+        .expect("read attachment metadata");
+    assert_eq!(rows.len(), 1, "attachment metadata row is kept");
+    assert!(rows[0].remote);
+    assert_eq!(rows[0].remote_url.as_deref(), Some(attachment_url));
+
+    let claimed = media::claim_pending_remote_previews(&pool, 100)
+        .await
+        .expect("claim sweep previews");
+    assert!(
+        claimed
+            .iter()
+            .all(|row| row.status_id.as_deref() != Some(&stored.id)),
+        "historical backfill must not fetch media bytes in the background sweep"
+    );
+    let on_demand = media::claim_status_previews(&pool, &stored.id)
+        .await
+        .expect("claim on-demand previews");
+    assert_eq!(on_demand.len(), 1, "viewing the status releases its media");
+    let after = media::claim_status_previews(&pool, &stored.id)
+        .await
+        .expect("claim again");
+    assert!(
+        after.is_empty(),
+        "an already-claimed view does not loop media fetches"
+    );
+}

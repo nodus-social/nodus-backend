@@ -160,11 +160,12 @@ async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
                         signer: crawl.signer,
                         budget: crawl.budget,
                     };
-                    if let Err(error) = crate::activitypub::refresh_note(
+                    if let Err(error) = crate::activitypub::refresh_note_in_mode(
                         crawl.state,
                         &author,
                         &document,
                         quote_fetch,
+                        crate::activitypub::IngestMode::Backfill,
                     )
                     .await
                     {

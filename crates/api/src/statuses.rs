@@ -17,8 +17,8 @@ use nodus_server_core::{Id, PageSize};
 use nodus_server_store::hydrate::{ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
 use nodus_server_store::statuses::{
-    self, Attendance, EventWindow, InteractionAudience, NewStatus, PinOutcome, StatusDetails,
-    StatusPlace, StatusRow,
+    self, Attendance, EventWindow, InteractionAudience, NewStatus, PinOutcome, ProfileSort,
+    StatusDetails, StatusPlace, StatusRow,
 };
 
 use crate::auth::{Auth, MaybeAuth};
@@ -693,6 +693,7 @@ pub async fn show(
 ) -> ApiResult<Json<StatusDto>> {
     let mut row = visible_status(&state, auth.as_ref(), &id).await?;
     crate::remote_counts::refresh_show(&state, &mut row).await;
+    crate::media_preview::enqueue_statuses_on_demand(&state, std::slice::from_ref(&row));
     Ok(Json(dto(&state, &row, auth.as_ref()).await?))
 }
 
@@ -1285,6 +1286,7 @@ fn account_statuses_next_link(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn account_statuses(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
@@ -1309,7 +1311,7 @@ pub async fn account_statuses(
     // scheduled in the background, so the list answers from stored rows now and later
     // pages continue an explicit cursor on demand.
     let account = if query.offset.unwrap_or(0) == 0 {
-        crate::backfill::prepare_profile(&state, account, params).await?
+        crate::backfill::prepare_profile(&state, account, params, sort).await?
     } else {
         account
     };
@@ -1325,15 +1327,20 @@ pub async fn account_statuses(
     )
     .await?;
     let page_want = nodus_server_core::PageSize::default_max(params.limit).get();
+    let page_want_usize = usize::try_from(page_want).unwrap_or(usize::MAX);
     let mut account = account;
-    let empty_cursor_page = params.max_id.is_some() && filtered.items.is_empty();
-    let short_offset_page = query.offset.unwrap_or(0) > 0
-        && filtered.items.len() < usize::try_from(page_want).unwrap_or(usize::MAX);
-    if (empty_cursor_page || short_offset_page) && crate::backfill::outbox_can_continue(&account) {
-        // An explicit older page is the trigger to continue the saved outbox cursor. One
-        // bounded step per request keeps pagination responsive and leaves any remaining
-        // cursor for the next page request rather than auto-draining the history.
+    let explicit_paging = params.max_id.is_some()
+        || params.min_id.is_some()
+        || params.since_id.is_some()
+        || query.offset.unwrap_or(0) > 0;
+    let page_short = filtered.items.len() < page_want_usize;
+    if explicit_paging && page_short && crate::backfill::outbox_can_continue(&account) {
+        // An explicit older page is the trigger to continue the saved outbox cursor. A
+        // bounded multi-page step fills a short/empty page without draining the history.
         account = crate::backfill::walk_outbox_step(&state, &account, page_want).await?;
+        if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+            crate::remote_counts::refresh_account_scores(&state, &account.id, sort, 8).await;
+        }
         filtered = nodus_server_store::statuses::account_statuses_page(
             pool,
             &id,
@@ -1345,10 +1352,10 @@ pub async fn account_statuses(
         )
         .await?;
     }
-    let (items_rows, next_max_id, next_offset) = if !filters.any_active()
-        && sort == nodus_server_store::statuses::ProfileSort::Newest
-        && query.offset.is_none()
-    {
+    let backfill_pending = crate::backfill::order_backfill_pending(&state, &account, sort).await;
+    crate::backfill::record_order_state(&state, &account, sort, backfill_pending).await;
+    let is_ranked = matches!(sort, ProfileSort::Liked | ProfileSort::Boosted);
+    let (items_rows, mut next_max_id, mut next_offset) = if !is_ranked && query.offset.is_none() {
         let page = crate::backfill::finish_page(
             &state,
             &account,
@@ -1363,10 +1370,35 @@ pub async fn account_statuses(
     } else {
         (filtered.items, filtered.next_max_id, filtered.next_offset)
     };
-    let backfill_pending = crate::backfill::profile_backfill_pending(&account);
+    // Never return a terminal page while the requested order is still pending/incomplete:
+    // keep a resumable cursor (the same cursor for an empty explicit page, or the last
+    // ranked row's keyset cursor) and let the pending/Retry-After headers drive retries.
+    if backfill_pending && query.offset.is_none() {
+        if items_rows.is_empty() && explicit_paging && next_max_id.is_none() {
+            next_max_id = params
+                .max_id
+                .or(params.min_id)
+                .or(params.since_id)
+                .map(|cursor| cursor.to_string());
+        } else if is_ranked && !items_rows.is_empty() && next_max_id.is_none() {
+            if let Some(last) = items_rows.last() {
+                if let Ok(Some(score)) = statuses::rank_score(pool, &last.id, sort).await {
+                    next_max_id = Some(statuses::encode_rank_cursor(score, &last.id));
+                }
+            }
+        }
+    }
+    if backfill_pending
+        && items_rows.is_empty()
+        && next_offset.is_none()
+        && query.offset.is_some_and(|offset| offset > 0)
+    {
+        next_offset = query.offset;
+    }
     // One snapshot for the whole page. Looping `dto` here read the author, media,
     // decorations and viewer flags of every row separately: ~12 statements per status,
     // 245 for a 20-status page, all queueing for a pool connection.
+    crate::media_preview::enqueue_statuses_on_demand(&state, &items_rows);
     let (items, _, _) =
         crate::pages::hydrate_statuses(&state, items_rows, viewer, &[], None).await?;
     let mut response = Json(items).into_response();
@@ -1386,6 +1418,11 @@ pub async fn account_statuses(
         }
     }
     insert_backfill_header(&mut response, backfill_pending);
+    if let Some(seconds) = crate::backfill::outbox_retry_after_secs(&account) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
     Ok(response)
 }
 

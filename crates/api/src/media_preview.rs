@@ -19,6 +19,7 @@ use nodus_server_core::id::Id;
 use nodus_server_store::accounts::{self, AccountRow};
 use nodus_server_store::collections;
 use nodus_server_store::media::{self, MediaRow, HOLDER_CUSTOM_EMOJI};
+use nodus_server_store::statuses::StatusRow;
 
 use crate::federated_media;
 use crate::state::AppState;
@@ -190,6 +191,54 @@ pub(crate) fn enqueue_status(state: AppState, status_id: String, domain: Option<
             enrich_row(&state, &row).await;
         }
     });
+}
+
+/// Schedules on-demand federation for the remote attachments of statuses actually shown.
+///
+/// Historical backfill defers media bytes; viewing a profile page, account statuses page,
+/// thread or single status releases the deferral for just the returned rows (bounded to a
+/// small batch) and hands the bytes to the same background worker live ingest uses.
+pub(crate) fn enqueue_statuses_on_demand(state: &AppState, rows: &[StatusRow]) -> usize {
+    const MAX_STATUSES: usize = 8;
+    let mut ids: Vec<String> = Vec::new();
+    for row in rows {
+        if !row.local && !ids.contains(&row.id) {
+            ids.push(row.id.clone());
+        }
+        if let Some(original) = row.reblog_of_id.as_deref() {
+            if !ids.iter().any(|id| id == original) {
+                ids.push(original.to_owned());
+            }
+        }
+        if ids.len() >= MAX_STATUSES {
+            break;
+        }
+    }
+    ids.truncate(MAX_STATUSES);
+    let scheduled = ids.len();
+    for status_id in ids {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Ok(_permit) = semaphore().acquire().await else {
+                return;
+            };
+            let pool = state.store().pool();
+            let rows = match media::claim_status_previews(pool, &status_id).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::debug!(status = %status_id, %error, "could not claim on-demand media previews");
+                    return;
+                }
+            };
+            for row in rows {
+                if !needs_preview(&row) {
+                    continue;
+                }
+                enrich_row(&state, &row).await;
+            }
+        });
+    }
+    scheduled
 }
 
 /// Local-origin URL prefixes used by the incremental sweep's "still external" SQL

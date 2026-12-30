@@ -189,7 +189,7 @@ pub(super) async fn ingest_reply(
         signer: crawl.signer,
         budget: crawl.budget,
     };
-    if let Err(error) = crate::activitypub::ingest_note_with_id(
+    if let Err(error) = crate::activitypub::ingest_note_backfill(
         crawl.state,
         &author,
         document,

@@ -109,7 +109,7 @@ async fn ingest_known_author(crawl: &mut Crawl<'_>, document: &Value, author: &A
         signer: crawl.signer,
         budget: crawl.budget,
     };
-    if let Err(error) = crate::activitypub::ingest_note_with_id(
+    if let Err(error) = crate::activitypub::ingest_note_backfill(
         crawl.state,
         author,
         document,

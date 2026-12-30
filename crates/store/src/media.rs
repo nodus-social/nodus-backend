@@ -304,6 +304,72 @@ pub async fn replace_remote(
     Ok(())
 }
 
+/// Marks a status's remote attachment rows as deferred media.
+///
+/// Historical post backfill stores attachment metadata for rendering and media-only
+/// filtering but must not fetch the bytes as part of the backfill. The deferral flag keeps
+/// the background preview sweep away from the rows until a reader actually views the
+/// status and [`claim_status_previews`] releases them.
+pub async fn defer_remote_previews(pool: &PgPool, status_id: &str) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE media_attachment \
+            SET meta = COALESCE(meta, '{}'::jsonb) \
+                       || jsonb_build_object('deferred_media', true) \
+          WHERE status_id = $1 AND remote = true",
+    )
+    .bind(status_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Claims the deferred / never-attempted remote previews of one viewed status.
+///
+/// Clears the deferral flag and stamps `preview_attempted_at` in one statement so an
+/// on-demand read releases media bytes for the background worker without looping on
+/// subsequent views while the fetch is in flight. Only the presented status is touched.
+pub async fn claim_status_previews(
+    pool: &PgPool,
+    status_id: &str,
+) -> Result<Vec<MediaRow>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "WITH claimed AS ( \
+             SELECT id FROM media_attachment \
+              WHERE status_id = $1 AND remote = true \
+                AND NULLIF(BTRIM(COALESCE(meta->>'url', '')), '') IS NOT NULL \
+                AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%' \
+                     OR content_type LIKE 'audio/%') \
+                AND quarantine_state <> 'quarantined' \
+                AND ( \
+                    COALESCE(meta->>'deferred_media', 'false') = 'true' \
+                    OR NULLIF(meta->>'preview_attempted_at', '') IS NULL \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM domain_pause p \
+                      JOIN account a ON a.id = media_attachment.account_id \
+                     WHERE a.domain = p.domain \
+                       AND (p.expires_at IS NULL OR p.expires_at > now()) \
+                ) \
+              ORDER BY created_at ASC, id ASC \
+              LIMIT 16 \
+              FOR UPDATE SKIP LOCKED \
+         ) \
+         UPDATE media_attachment m \
+            SET meta = (COALESCE(m.meta, '{}'::jsonb) - 'deferred_media') \
+                       || jsonb_build_object('preview_attempted_at', to_jsonb(now())) \
+           FROM claimed \
+          WHERE m.id = claimed.id \
+         RETURNING m.id",
+    )
+    .bind(status_id)
+    .fetch_all(pool)
+    .await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    by_ids(pool, &ids).await
+}
+
 /// Strips `scheme://host` from an HTTP(S) URL, keeping its path and query string so
 /// peer metadata refreshes still match across CDN host aliases.
 fn url_path_key(url: &str) -> Option<&str> {
@@ -509,6 +575,7 @@ const CLAIM_PENDING_REMOTE_PREVIEWS_SQL: &str = "WITH claimed AS ( \
        AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%' \
             OR content_type LIKE 'audio/%') \
        AND quarantine_state <> 'quarantined' \
+       AND COALESCE(meta->>'deferred_media', 'false') <> 'true' \
        AND ( \
            NULLIF(meta->>'preview_attempted_at', '') IS NULL \
            OR NULLIF(meta->>'preview_attempted_at', '')::timestamptz < now() - interval '15 minutes' \

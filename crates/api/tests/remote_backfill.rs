@@ -837,8 +837,8 @@ async fn a_profile_load_backfills_one_outbox_page_and_the_cursor_continues_later
         assert_eq!(status.as_u16(), 200, "statuses page with rows: {body}");
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
-            Some("complete"),
-            "the bounded background trigger is done; remaining history is pagination"
+            Some("pending"),
+            "a saved outbox cursor still names remaining history, so the list is pending"
         );
         let page = json_of(&body);
         assert_eq!(page.as_array().map(Vec::len), Some(1), "{body}");
@@ -935,8 +935,8 @@ async fn a_cursor_page_walks_the_next_outbox_page_without_the_first_load_drainin
         assert_eq!(status.as_u16(), 200, "first stored page: {body}");
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
-            Some("complete"),
-            "the bounded background trigger finished; the cursor remains for pagination"
+            Some("pending"),
+            "the saved cursor still names older history even after the background step"
         );
         let first_page = json_of(&body);
         assert_eq!(first_page.as_array().map(Vec::len), Some(1), "{body}");
@@ -1190,7 +1190,7 @@ async fn a_profile_page_reports_pending_for_one_bounded_outbox_step_then_paginat
         .await;
         assert_eq!(status.as_u16(), 200, "profile page first page: {body}");
         let page = json_of(&body);
-        assert_eq!(page["backfill_pending"], false, "{page}");
+        assert_eq!(page["backfill_pending"], true, "{page}");
         assert_eq!(page["statuses"].as_array().map(Vec::len), Some(1), "{page}");
         assert_eq!(page["statuses"][0]["reblog"]["url"], first, "{page}");
         let cursor = page["page"]["next"]

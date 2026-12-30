@@ -255,12 +255,22 @@ async fn pinned_filter_narrows_profile_and_account_status_pages(pool: PgPool) {
     };
     assert!(pinned_filters.any_active());
 
-    let profile =
-        statuses::profile_page(&pool, &alice, PageParams::default(), pinned_filters, None)
-            .await
-            .expect("pinned profile page");
+    let profile = statuses::profile_page(
+        &pool,
+        &alice,
+        PageParams::default(),
+        pinned_filters,
+        ProfileSort::Newest,
+        None,
+    )
+    .await
+    .expect("pinned profile page");
     let profile_ids: Vec<&str> = profile.items.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(profile_ids, vec![third.as_str(), first.as_str()]);
+    assert_eq!(
+        profile_ids,
+        vec![first.as_str(), third.as_str()],
+        "pinned rows follow the author pin order, not publication id"
+    );
 
     let account_page = statuses::account_statuses_page(
         &pool,
@@ -278,7 +288,7 @@ async fn pinned_filter_narrows_profile_and_account_status_pages(pool: PgPool) {
         .iter()
         .map(|row| row.id.as_str())
         .collect();
-    assert_eq!(account_ids, vec![third.as_str(), first.as_str()]);
+    assert_eq!(account_ids, vec![first.as_str(), third.as_str()]);
 
     // The default filter set still returns every status, including the unpinned second.
     let all = statuses::profile_page(
@@ -286,6 +296,7 @@ async fn pinned_filter_narrows_profile_and_account_status_pages(pool: PgPool) {
         &alice,
         PageParams::default(),
         ProfileFilters::default(),
+        ProfileSort::Newest,
         None,
     )
     .await

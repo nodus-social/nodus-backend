@@ -771,8 +771,13 @@ async fn sync_misskey_pins(
             if let Some(document) = document {
                 let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
                 if existing.is_some() {
-                    let refresh =
-                        crate::activitypub::refresh_note(state, account, &document, quote_fetch);
+                    let refresh = crate::activitypub::refresh_note_in_mode(
+                        state,
+                        account,
+                        &document,
+                        quote_fetch,
+                        crate::activitypub::IngestMode::Backfill,
+                    );
                     if let Err(error) = Box::pin(refresh).await {
                         tracing::debug!(
                             note = %uri,
@@ -785,7 +790,7 @@ async fn sync_misskey_pins(
                         &uri,
                         document.get("published").and_then(Value::as_str),
                     );
-                    let ingest = crate::activitypub::ingest_note_with_id(
+                    let ingest = crate::activitypub::ingest_note_backfill(
                         state,
                         account,
                         &document,
@@ -846,7 +851,7 @@ async fn sync_featured_pins(
                 let id =
                     super::published_id(&uri, document.get("published").and_then(Value::as_str));
                 let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
-                let ingest = crate::activitypub::ingest_note_with_id(
+                let ingest = crate::activitypub::ingest_note_backfill(
                     state,
                     account,
                     &document,

@@ -101,6 +101,9 @@ pub struct StatusRow {
     pub edited_at: Option<DateTime<Utc>>,
     /// When the author pinned the post to their profile; `None` means unpinned.
     pub pinned_at: Option<DateTime<Utc>>,
+    /// The author's pin position (`0` is first), when pinned. Kept separate from
+    /// `pinned_at` so a remote refresh preserves the peer's published order.
+    pub pin_rank: Option<i32>,
     /// Set when moderation quarantines the post; the row stays readable to moderation
     /// but not to the public surfaces.
     pub quarantined_at: Option<DateTime<Utc>>,
@@ -132,11 +135,30 @@ pub struct StatusRow {
 
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
-     s.reblog_of_id, s.group_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.created_at, \
+     s.reblog_of_id, s.group_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.pin_rank, s.created_at, \
      s.favourites_count, s.reblogs_count, s.replies_count, \
      s.remote_favourites_count, s.remote_reblogs_count, s.remote_replies_count, \
      s.remote_counts_at, s.remote_counts_failed, s.remote_reactions, \
      s.place, s.event_start_time, s.event_end_time";
+
+/// The oldest stored status URI of `account_id` beginning with `prefix`.
+pub async fn oldest_status_uri_with_prefix(
+    pool: &PgPool,
+    account_id: &str,
+    prefix: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let pattern = format!("{}%", prefix.trim_end_matches('/'));
+    sqlx::query_scalar(
+        "SELECT uri FROM status \
+          WHERE account_id = $1 AND deleted_at IS NULL AND uri IS NOT NULL \
+            AND uri LIKE $2 \
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(pattern)
+    .fetch_optional(pool)
+    .await
+}
 
 /// A page of statuses, newest first.
 #[derive(Debug, Clone)]
@@ -1092,10 +1114,122 @@ pub struct FilteredStatusPage {
 /// Maximum offset allowed for offset-paginated profile lists.
 pub const MAX_PROFILE_OFFSET: u32 = 10_000;
 
+/// The effective favourite total used to order `sort=liked`.
+const LIKED_METRIC: &str = "CASE WHEN s.reblog_of_id IS NOT NULL THEN \
+     CASE WHEN orig.local THEN orig.favourites_count ELSE orig.remote_favourites_count END \
+   ELSE CASE WHEN s.local THEN s.favourites_count ELSE s.remote_favourites_count END END";
+/// The effective boost total used to order `sort=boosted`.
+const BOOSTED_METRIC: &str = "CASE WHEN s.reblog_of_id IS NOT NULL THEN \
+     CASE WHEN orig.local THEN orig.reblogs_count ELSE orig.remote_reblogs_count END \
+   ELSE CASE WHEN s.local THEN s.reblogs_count ELSE s.remote_reblogs_count END END";
+
+fn rank_metric(sort: ProfileSort) -> &'static str {
+    if sort == ProfileSort::Boosted {
+        BOOSTED_METRIC
+    } else {
+        LIKED_METRIC
+    }
+}
+
+/// Encodes the keyset cursor of a ranked page: `r<score>_<status id>`.
+///
+/// Only URL-unreserved characters are used so the web client's `max_id` parser keeps the
+/// whole token inside a `Link` header.
+#[must_use]
+pub fn encode_rank_cursor(score: i64, status_id: &str) -> String {
+    format!("r{score}_{status_id}")
+}
+
+/// Parses [`encode_rank_cursor`].
+#[must_use]
+pub fn parse_rank_cursor(raw: &str) -> Option<(i64, &str)> {
+    let rest = raw.strip_prefix('r')?;
+    let (score, id) = rest.split_once('_')?;
+    if id.is_empty() {
+        return None;
+    }
+    score.parse::<i64>().ok().map(|score| (score, id))
+}
+
+/// One status's effective rank score in the requested order.
+pub async fn rank_score<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    status_id: &str,
+    sort: ProfileSort,
+) -> Result<Option<i64>, sqlx::Error> {
+    let metric = rank_metric(sort);
+    let sql = format!(
+        "SELECT ({metric}) FROM status s \
+           LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+          WHERE s.id = $1"
+    );
+    let score: Option<Option<i64>> = sqlx::query_scalar(&sql)
+        .bind(status_id)
+        .fetch_optional(executor)
+        .await?;
+    Ok(score.flatten())
+}
+
+/// Whether any stored status of `account_id` still lacks the score its requested order
+/// claims to sort by.
+pub async fn has_unscored_account_statuses(
+    pool: &PgPool,
+    account_id: &str,
+    sort: ProfileSort,
+) -> Result<bool, sqlx::Error> {
+    let metric = rank_metric(sort);
+    let sql = format!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM status s \
+               JOIN account a ON a.id = s.account_id \
+               LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+              WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+                AND s.quarantined_at IS NULL AND a.deleted_at IS NULL \
+                AND s.visibility IN ('public', 'unlisted') \
+                AND a.domain IS NOT NULL \
+                AND ({metric}) IS NULL \
+         )"
+    );
+    sqlx::query_scalar(&sql)
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The distinct status/original ids one score refresh batch should ask a remote origin about.
+pub async fn unscored_account_status_ids(
+    pool: &PgPool,
+    account_id: &str,
+    sort: ProfileSort,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    let metric = rank_metric(sort);
+    let sql = format!(
+        "SELECT DISTINCT CASE WHEN s.reblog_of_id IS NOT NULL THEN orig.id ELSE s.id END AS target_id \
+           FROM status s \
+           JOIN account a ON a.id = s.account_id \
+           LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+          WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+            AND s.quarantined_at IS NULL AND a.deleted_at IS NULL \
+            AND s.visibility IN ('public', 'unlisted') \
+            AND a.domain IS NOT NULL \
+            AND ({metric}) IS NULL \
+            AND (CASE WHEN s.reblog_of_id IS NOT NULL THEN orig.id ELSE s.id END) IS NOT NULL \
+          ORDER BY target_id DESC LIMIT $2"
+    );
+    sqlx::query_scalar(&sql)
+        .bind(account_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
 /// Filtered and sorted statuses for `/api/v1/accounts/{id}/statuses`.
 ///
-/// Keyset pagination (`max_id`/`since_id`/`min_id`) is used when `sort` is `Newest` and
-/// `offset` is `None`. Non-default sorts or explicit offsets paginate with `OFFSET`.
+/// Keyset pagination is used for `Newest` and `Oldest` (the cursor is interpreted as the
+/// exclusive bound in the sort direction). `Liked`/`Boosted` use a scored keyset cursor so
+/// newly inserted history never shifts a page by an `OFFSET`. Explicit `offset` is kept
+/// for older clients.
 /// Recent public/unlisted statuses cached from a remote instance domain.
 pub async fn recent_by_domain(
     pool: &PgPool,
@@ -1127,10 +1261,31 @@ pub async fn account_statuses_page(
 ) -> Result<FilteredStatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
     let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
-    let use_offset = sort != ProfileSort::Newest || offset.is_some();
 
-    if !use_offset {
-        let (max_id, lower_id, order) = page_bounds(params);
+    if offset.is_none() && matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        return ranked_account_statuses_page(pool, account_id, params, filters, sort, size, viewer)
+            .await;
+    }
+
+    if offset.is_none() {
+        let (max_id, lower_id, order) = if sort == ProfileSort::Oldest {
+            let lower = params
+                .max_id
+                .or(params.min_id)
+                .or(params.since_id)
+                .map(|id| id.to_string());
+            (None, lower, "ASC")
+        } else {
+            page_bounds(params)
+        };
+        let order_by = if filters.pinned && sort == ProfileSort::Newest {
+            "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.id DESC"
+        } else {
+            match order {
+                "ASC" => "s.id ASC",
+                _ => "s.id DESC",
+            }
+        };
         let group_visible = crate::groups::status_group_visible_clause("s", "$10::text");
         let sql = format!(
             "SELECT {STATUS_COLUMNS} FROM status s \
@@ -1153,7 +1308,7 @@ pub async fn account_statuses_page(
                AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m \
                                WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
                AND (NOT $9 OR s.pinned_at IS NOT NULL) \
-             ORDER BY s.id {order} LIMIT $4"
+             ORDER BY {order_by} LIMIT $4"
         );
         let rows = sqlx::query_as::<_, StatusRow>(&sql)
             .bind(account_id)
@@ -1177,17 +1332,18 @@ pub async fn account_statuses_page(
     }
 
     let off = offset.unwrap_or(0).min(MAX_PROFILE_OFFSET);
+    let metric = rank_metric(sort);
     let order_by = match sort {
-        ProfileSort::Newest => "s.id DESC",
-        ProfileSort::Oldest => "s.id ASC",
-        ProfileSort::Liked => {
-            "COALESCE(orig.remote_favourites_count, orig.favourites_count, \
-                      s.remote_favourites_count, s.favourites_count) DESC, s.id DESC"
+        ProfileSort::Newest => "s.id DESC".to_owned(),
+        ProfileSort::Oldest => "s.id ASC".to_owned(),
+        ProfileSort::Liked | ProfileSort::Boosted => {
+            format!("({metric}) DESC, s.id DESC")
         }
-        ProfileSort::Boosted => {
-            "COALESCE(orig.remote_reblogs_count, orig.reblogs_count, \
-                      s.remote_reblogs_count, s.reblogs_count) DESC, s.id DESC"
-        }
+    };
+    let scored_filter = if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        format!("AND (({metric}) IS NOT NULL OR a.domain IS NULL)")
+    } else {
+        String::new()
     };
     let group_visible = crate::groups::status_group_visible_clause("s", "$9::text");
     let sql = format!(
@@ -1204,6 +1360,7 @@ pub async fn account_statuses_page(
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                            AND m.action = 'suspend' \
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           {scored_filter} \
            AND (NOT $4 OR s.in_reply_to_id IS NULL) \
            AND (NOT $5 OR s.in_reply_to_id IS NOT NULL) \
            AND (NOT $6 OR s.reblog_of_id IS NULL) \
@@ -1238,6 +1395,91 @@ pub async fn account_statuses_page(
     })
 }
 
+/// Keyset page for the scored sorts (`liked`/`boosted`).
+///
+/// Rows whose origin count has never been read are not mixed into a claimed popularity
+/// order: they are excluded until the scorer has fetched their totals, and the pending
+/// header tells the client more rows are coming.
+async fn ranked_account_statuses_page(
+    pool: &PgPool,
+    account_id: &str,
+    params: PageParams,
+    filters: ProfileFilters,
+    sort: ProfileSort,
+    size: PageSize,
+    viewer: Option<&str>,
+) -> Result<FilteredStatusPage, sqlx::Error> {
+    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
+    let metric = rank_metric(sort);
+    let cursor_raw = params.max_id.map(|id| id.to_string());
+    let (cursor_score, cursor_id) = match cursor_raw.as_deref() {
+        Some(raw) => match parse_rank_cursor(raw) {
+            Some((score, id)) => (Some(score), Some(id.to_owned())),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+    let group_visible = crate::groups::status_group_visible_clause("s", "$10::text");
+    let sql = format!(
+        "SELECT {STATUS_COLUMNS} FROM status s \
+           JOIN account a ON a.id = s.account_id \
+           LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+         WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+           AND s.quarantined_at IS NULL \
+           AND a.deleted_at IS NULL \
+           AND s.visibility IN ('public', 'unlisted') \
+           AND {group_visible} \
+           AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                           AND (p.expires_at IS NULL OR p.expires_at > now())) \
+           AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                           AND m.action = 'suspend' \
+                           AND (m.expires_at IS NULL OR m.expires_at > now())) \
+           AND (({metric}) IS NOT NULL OR a.domain IS NULL) \
+           AND ($2::bigint IS NULL OR ({metric}) < $2 \
+                OR (({metric}) = $2 AND s.id < $3)) \
+           AND (NOT $5 OR s.in_reply_to_id IS NULL) \
+           AND (NOT $6 OR s.in_reply_to_id IS NOT NULL) \
+           AND (NOT $7 OR s.reblog_of_id IS NULL) \
+           AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m \
+                           WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
+           AND (NOT $9 OR s.pinned_at IS NOT NULL) \
+         ORDER BY ({metric}) DESC, s.id DESC LIMIT $4"
+    );
+    let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
+        .bind(account_id)
+        .bind(cursor_score)
+        .bind(cursor_id)
+        .bind(size.as_i64() + 1)
+        .bind(filters.exclude_replies)
+        .bind(filters.only_replies)
+        .bind(filters.exclude_reblogs)
+        .bind(filters.only_media)
+        .bind(filters.pinned)
+        .bind(viewer)
+        .fetch_all(pool)
+        .await?;
+    let next_max_id = if rows.len() > limit {
+        rows.truncate(limit);
+        let Some(last) = rows.last() else {
+            return Ok(FilteredStatusPage {
+                items: rows,
+                next_max_id: None,
+                next_offset: None,
+            });
+        };
+        rank_score(pool, &last.id, sort)
+            .await?
+            .map(|score| encode_rank_cursor(score, &last.id))
+    } else {
+        None
+    };
+    Ok(FilteredStatusPage {
+        items: rows,
+        next_max_id,
+        next_offset: None,
+    })
+}
+
 /// A profile page: an account's own statuses under the direct-reference rules.
 ///
 /// Deliberately not `account_page`: that one is the outbox predicate set, and an outbox
@@ -1251,9 +1493,11 @@ pub async fn profile_page(
     account_id: &str,
     params: PageParams,
     filters: ProfileFilters,
+    sort: ProfileSort,
     viewer: Option<&str>,
 ) -> Result<StatusPage, sqlx::Error> {
-    profile_rows(pool, account_id, params, filters, viewer).await
+    let mut conn = pool.acquire().await?;
+    profile_rows(&mut conn, account_id, params, filters, sort, viewer).await
 }
 
 /// A profile page reached by handle: the account resolution and the page rows read in
@@ -1275,6 +1519,7 @@ pub async fn profile_page_by_handle(
     domain: Option<&str>,
     params: PageParams,
     filters: ProfileFilters,
+    sort: ProfileSort,
     viewer: Option<&str>,
 ) -> Result<Option<(crate::accounts::AccountRow, StatusPage)>, sqlx::Error> {
     // `begin_with` for the same reason the page batch uses it: the isolation level must be
@@ -1285,20 +1530,110 @@ pub async fn profile_page_by_handle(
     let Some(account) = crate::accounts::by_handle(&mut *tx, username, domain).await? else {
         return Ok(None);
     };
-    let page = profile_rows(&mut *tx, &account.id, params, filters, viewer).await?;
+    let page = profile_rows(&mut tx, &account.id, params, filters, sort, viewer).await?;
     tx.commit().await?;
     Ok(Some((account, page)))
 }
 
-async fn profile_rows<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+#[allow(clippy::too_many_lines)]
+async fn profile_rows(
+    conn: &mut sqlx::PgConnection,
     account_id: &str,
     params: PageParams,
     filters: ProfileFilters,
+    sort: ProfileSort,
     viewer: Option<&str>,
 ) -> Result<StatusPage, sqlx::Error> {
     let size = PageSize::default_max(params.limit);
-    let (max_id, lower_id, order) = page_bounds(params);
+    let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
+    if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        let metric = rank_metric(sort);
+        let cursor_raw = params.max_id.map(|id| id.to_string());
+        let (cursor_score, cursor_id) = match cursor_raw.as_deref() {
+            Some(raw) => match parse_rank_cursor(raw) {
+                Some((score, id)) => (Some(score), Some(id.to_owned())),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
+        let sql = format!(
+            "SELECT {STATUS_COLUMNS} FROM status s \
+               JOIN account a ON a.id = s.account_id \
+               LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+             WHERE s.account_id = $1 AND s.deleted_at IS NULL \
+               AND s.visibility IN ('public', 'unlisted') \
+               AND s.quarantined_at IS NULL \
+               AND a.suspended_at IS NULL \
+               AND a.deleted_at IS NULL \
+               AND {group_visible} \
+               AND NOT EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \
+                               AND b.severity = 'suspend') \
+               AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
+                               AND (p.expires_at IS NULL OR p.expires_at > now())) \
+               AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
+                               AND m.action = 'suspend' \
+                               AND (m.expires_at IS NULL OR m.expires_at > now())) \
+               AND ($5::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_block d \
+                               WHERE d.account_id = $5 AND d.host = a.domain)) \
+               AND (({metric}) IS NOT NULL OR a.domain IS NULL) \
+               AND ($2::bigint IS NULL OR ({metric}) < $2 \
+                    OR (({metric}) = $2 AND s.id < $3)) \
+               AND (NOT $6 OR s.in_reply_to_id IS NULL) \
+               AND (NOT $7 OR s.reblog_of_id IS NULL) \
+               AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m WHERE m.status_id = s.id)) \
+               AND (NOT $9 OR s.in_reply_to_id IS NOT NULL) \
+               AND (NOT $10 OR s.pinned_at IS NOT NULL) \
+             ORDER BY ({metric}) DESC, s.id DESC LIMIT $4"
+        );
+        let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
+            .bind(account_id)
+            .bind(cursor_score)
+            .bind(cursor_id)
+            .bind(size.as_i64() + 1)
+            .bind(viewer)
+            .bind(filters.exclude_replies)
+            .bind(filters.exclude_reblogs)
+            .bind(filters.only_media)
+            .bind(filters.only_replies)
+            .bind(filters.pinned)
+            .fetch_all(&mut *conn)
+            .await?;
+        let next_max_id = if rows.len() > limit {
+            rows.truncate(limit);
+            if let Some(last) = rows.last() {
+                rank_score(conn, &last.id, sort)
+                    .await?
+                    .map(|score| encode_rank_cursor(score, &last.id))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Ok(StatusPage {
+            items: rows,
+            next_max_id,
+        });
+    }
+
+    let (max_id, lower_id, order) = if sort == ProfileSort::Oldest {
+        let lower = params
+            .max_id
+            .or(params.min_id)
+            .or(params.since_id)
+            .map(|id| id.to_string());
+        (None, lower, "ASC")
+    } else {
+        page_bounds(params)
+    };
+    let order_by = if filters.pinned && sort == ProfileSort::Newest {
+        "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.id DESC"
+    } else if order == "ASC" {
+        "s.id ASC"
+    } else {
+        "s.id DESC"
+    };
     let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
@@ -1325,7 +1660,7 @@ async fn profile_rows<'e>(
            AND (NOT $10 OR s.pinned_at IS NOT NULL) \
            AND ($2::text IS NULL OR s.id < $2) \
            AND ($3::text IS NULL OR s.id > $3) \
-         ORDER BY s.id {order} LIMIT $4"
+         ORDER BY {order_by} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -1338,7 +1673,7 @@ async fn profile_rows<'e>(
         .bind(filters.only_media)
         .bind(filters.only_replies)
         .bind(filters.pinned)
-        .fetch_all(executor)
+        .fetch_all(&mut *conn)
         .await?;
     Ok(finish(rows, size))
 }
@@ -1843,7 +2178,9 @@ pub async fn pin_owned(
         return Ok(PinOutcome::LimitReached);
     }
     let update = format!(
-        "UPDATE status SET pinned_at = now() \
+        "UPDATE status SET pinned_at = now(), \
+             pin_rank = (SELECT COALESCE(MAX(pin_rank), -1) + 1 FROM status \
+                          WHERE account_id = $2 AND pinned_at IS NOT NULL AND deleted_at IS NULL) \
           WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -1866,7 +2203,7 @@ pub async fn unpin_owned(
     account_id: &str,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
     let update = format!(
-        "UPDATE status SET pinned_at = NULL \
+        "UPDATE status SET pinned_at = NULL, pin_rank = NULL \
           WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -1905,7 +2242,7 @@ pub async fn replace_remote_pins(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE status SET pinned_at = NULL \
+        "UPDATE status SET pinned_at = NULL, pin_rank = NULL \
           WHERE account_id = $1 AND NOT local AND deleted_at IS NULL \
             AND pinned_at IS NOT NULL AND NOT (uri = ANY($2))",
     )
@@ -1914,9 +2251,12 @@ pub async fn replace_remote_pins(
     .execute(&mut *tx)
     .await?;
     let pinned = sqlx::query(
-        "UPDATE status SET pinned_at = COALESCE(pinned_at, now()) \
-          WHERE account_id = $1 AND NOT local AND deleted_at IS NULL \
-            AND uri = ANY($2)",
+        "UPDATE status s \
+            SET pinned_at = COALESCE(s.pinned_at, now()), \
+                pin_rank = (ordered.ord - 1)::integer \
+           FROM unnest($2::text[]) WITH ORDINALITY AS ordered(uri, ord) \
+          WHERE s.account_id = $1 AND NOT s.local AND s.deleted_at IS NULL \
+            AND s.uri = ordered.uri",
     )
     .bind(account_id)
     .bind(&selected)
@@ -2052,7 +2392,7 @@ async fn cleanup_deleted_status(
 /// `RETURNING` cannot carry the `s.` alias the page queries use.
 pub(crate) const STATUS_COLUMNS_SIMPLE: &str = "id, account_id, uri, content, content_html, \
      content_source, content_format, spoiler_text, visibility, sensitive, in_reply_to_id, in_reply_to_account_id, \
-     reblog_of_id, group_id, language, local, edited_at, quarantined_at, pinned_at, created_at, \
+     reblog_of_id, group_id, language, local, edited_at, quarantined_at, pinned_at, pin_rank, created_at, \
      favourites_count, reblogs_count, replies_count, \
      remote_favourites_count, remote_reblogs_count, remote_replies_count, \
      remote_counts_at, remote_counts_failed, remote_reactions, \

@@ -16,7 +16,9 @@ use nodus_server_core::{PageParams, PageSize};
 use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::hydrate::{BatchOutcome, ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
-use nodus_server_store::statuses::{ProfileFilters, ReactionCount, StatusPage, StatusRow};
+use nodus_server_store::statuses::{
+    ProfileFilters, ProfileSort, ReactionCount, StatusPage, StatusRow,
+};
 
 use crate::accounts::RelationshipDto;
 use crate::auth::MaybeAuth;
@@ -91,6 +93,8 @@ pub struct ProfileQuery {
     /// Restricts the page to statuses the profile's author pinned.
     #[serde(default)]
     pub pinned: bool,
+    /// Requested order: `newest` (default), `oldest`, `liked`, `boosted`.
+    pub sort: Option<String>,
 }
 
 impl ProfileQuery {
@@ -132,6 +136,7 @@ fn profile_target<'a>(segment: &'a str, local_domain: &str) -> ProfileTarget<'a>
     ProfileTarget::Handle { username, domain }
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn profile(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
@@ -139,6 +144,7 @@ pub async fn profile(
     Query(query): Query<ProfileQuery>,
 ) -> ApiResult<Json<ProfilePageDto>> {
     let params = query.params()?;
+    let sort = ProfileSort::from_opt(query.sort.as_deref());
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let filters = ProfileFilters {
         exclude_replies: query.exclude_replies,
@@ -147,7 +153,7 @@ pub async fn profile(
         only_replies: false,
         pinned: query.pinned,
     };
-    let (account, page) = match profile_target(&segment, &state.instance().domain) {
+    let (account, mut page) = match profile_target(&segment, &state.instance().domain) {
         ProfileTarget::Id(id) => {
             let account = state
                 .store()
@@ -162,17 +168,19 @@ pub async fn profile(
             }
             // The remote account is filled in before its rows are read, so the page and the
             // counters beside it are the same account at the same moment.
-            let account = crate::backfill::prepare_profile(&state, account, params).await?;
+            let account = crate::backfill::prepare_profile(&state, account, params, sort).await?;
             let page = nodus_server_store::statuses::profile_page(
                 state.store().pool(),
                 id,
                 params,
                 filters,
+                sort,
                 viewer,
             )
             .await?;
             let (account, page) =
-                continue_older_profile_page(&state, account, page, params, filters, viewer).await?;
+                continue_older_profile_page(&state, account, page, params, filters, sort, viewer)
+                    .await?;
             finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
         ProfileTarget::Handle { username, domain } => {
@@ -191,7 +199,7 @@ pub async fn profile(
                         )));
                     }
                     checked = true;
-                    let _ = crate::backfill::prepare_profile(&state, account, params).await?;
+                    let _ = crate::backfill::prepare_profile(&state, account, params, sort).await?;
                 }
             }
             let (account, page) = nodus_server_store::statuses::profile_page_by_handle(
@@ -200,6 +208,7 @@ pub async fn profile(
                 domain,
                 params,
                 filters,
+                sort,
                 viewer,
             )
             .await?
@@ -216,11 +225,38 @@ pub async fn profile(
                 )));
             }
             let (account, page) =
-                continue_older_profile_page(&state, account, page, params, filters, viewer).await?;
+                continue_older_profile_page(&state, account, page, params, filters, sort, viewer)
+                    .await?;
             finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
     };
-    profile_response(&state, account, page, query.max_id.is_some(), viewer).await
+    let pending = crate::backfill::order_backfill_pending(&state, &account, sort).await;
+    crate::backfill::record_order_state(&state, &account, sort, pending).await;
+    if !filters.pinned && matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        if page.items.is_empty() && page.next_max_id.is_none() {
+            page.next_max_id = crate::backfill::resumable_cursor(&account, params);
+        } else if pending && page.next_max_id.is_none() {
+            if let Some(last) = page.items.last() {
+                if let Ok(Some(score)) =
+                    nodus_server_store::statuses::rank_score(state.store().pool(), &last.id, sort)
+                        .await
+                {
+                    page.next_max_id = Some(nodus_server_store::statuses::encode_rank_cursor(
+                        score, &last.id,
+                    ));
+                }
+            }
+        }
+    }
+    profile_response(
+        &state,
+        account,
+        page,
+        query.max_id.is_some(),
+        viewer,
+        pending,
+    )
+    .await
 }
 
 /// Hydrates and wraps one profile page answer, sharing the cursor and pending metadata.
@@ -230,6 +266,7 @@ async fn profile_response(
     page: StatusPage,
     paged_older: bool,
     viewer: Option<&str>,
+    backfill_pending: bool,
 ) -> ApiResult<Json<ProfilePageDto>> {
     let id = account.id.clone();
     let next = page.next_max_id.clone();
@@ -239,6 +276,7 @@ async fn profile_response(
         None
     };
     let targets: Vec<String> = viewer.map(|_| id.clone()).into_iter().collect();
+    crate::media_preview::enqueue_statuses_on_demand(state, &page.items);
     let (statuses, relationships, pictures) =
         hydrate_statuses(state, page.items, viewer, &targets, Some(&id)).await?;
     let relationship = viewer.and_then(|_| {
@@ -246,7 +284,6 @@ async fn profile_response(
             .get(&id)
             .map(|relationship| RelationshipDto::new(&id, relationship))
     });
-    let backfill_pending = crate::backfill::profile_backfill_pending(&account);
     Ok(Json(ProfilePageDto {
         account: AccountDto::from_row(&account, state.instance()).with_pictures(pictures.get(&id)),
         statuses,
@@ -267,21 +304,29 @@ async fn continue_older_profile_page(
     page: StatusPage,
     params: PageParams,
     filters: ProfileFilters,
+    sort: ProfileSort,
     viewer: Option<&str>,
 ) -> ApiResult<(AccountRow, StatusPage)> {
-    if params.max_id.is_none()
-        || !page.items.is_empty()
-        || !crate::backfill::outbox_can_continue(&account)
-    {
+    let explicit_cursor =
+        params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
+    if !explicit_cursor || !crate::backfill::outbox_can_continue(&account) {
         return Ok((account, page));
     }
     let want = PageSize::default_max(params.limit).get();
+    let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
+    if page.items.len() >= want_usize && page.next_max_id.is_some() {
+        return Ok((account, page));
+    }
     let account = crate::backfill::walk_outbox_step(state, &account, want).await?;
+    if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+        crate::remote_counts::refresh_account_scores(state, &account.id, sort, 8).await;
+    }
     let page = nodus_server_store::statuses::profile_page(
         state.store().pool(),
         &account.id,
         params,
         filters,
+        sort,
         viewer,
     )
     .await?;
@@ -342,6 +387,7 @@ pub async fn status(
     rows.extend(ancestors);
     rows.extend(descendants);
     crate::remote_counts::refresh_thread(&state, &mut rows).await;
+    crate::media_preview::enqueue_statuses_on_demand(&state, &rows);
     let (statuses, _, _) = hydrate_statuses(&state, rows, viewer, &[], None).await?;
     let mut by_id: HashMap<String, StatusDto> = statuses
         .into_iter()

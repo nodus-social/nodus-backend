@@ -1120,7 +1120,16 @@ async fn update_remote_note(
         return Ok(());
     };
     record_inline_counts(state, value, &row.id).await?;
-    store_note_extras(state, remote, note, value, status_sensitive, &row).await?;
+    store_note_extras(
+        state,
+        remote,
+        note,
+        value,
+        status_sensitive,
+        &row,
+        IngestMode::Live,
+    )
+    .await?;
     store_note_poll(state, value, &row).await?;
     let signer = crate::backfill::signer(state).await;
     let budget = crate::backfill::Budget::start(crate::quote::INBOUND_QUOTE_BUDGET);
@@ -2050,6 +2059,16 @@ async fn unfollow_local(state: &AppState, remote: &AccountRow, target: &str) -> 
     Ok(())
 }
 
+/// Whether an ingest is live delivery/stream traffic or historical post backfill.
+///
+/// Historical backfill stores attachment metadata so profiles render and the media
+/// filter works, but defers media byte federation until the status is actually viewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngestMode {
+    Live,
+    Backfill,
+}
+
 pub(crate) async fn ingest_note(
     state: &AppState,
     remote: &AccountRow,
@@ -2077,7 +2096,18 @@ pub(crate) async fn ingest_note_with_id(
     id: Option<&str>,
     quote_fetch: crate::quote::QuoteFetch<'_>,
 ) -> ApiResult<()> {
-    ingest_note_document(state, remote, value, id, quote_fetch).await
+    ingest_note_document(state, remote, value, id, quote_fetch, IngestMode::Live).await
+}
+
+/// Historical backfill ingest: store metadata now, fetch media only on demand.
+pub(crate) async fn ingest_note_backfill(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+    id: Option<&str>,
+    quote_fetch: crate::quote::QuoteFetch<'_>,
+) -> ApiResult<()> {
+    ingest_note_document(state, remote, value, id, quote_fetch, IngestMode::Backfill).await
 }
 
 /// Stores a fetched quoted note without following its own quote, capping quote ingestion
@@ -2093,6 +2123,7 @@ pub(crate) async fn ingest_quoted_note(
         value,
         None,
         crate::quote::QuoteFetch::LocalOnly,
+        IngestMode::Live,
     ))
     .await
 }
@@ -2103,6 +2134,7 @@ async fn ingest_note_document(
     value: &Value,
     id: Option<&str>,
     quote_fetch: crate::quote::QuoteFetch<'_>,
+    mode: IngestMode,
 ) -> ApiResult<()> {
     let note =
         Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
@@ -2169,7 +2201,7 @@ async fn ingest_note_document(
     )
     .await?;
     record_inline_counts(state, value, &row.id).await?;
-    store_note_extras(state, remote, &note, value, status_sensitive, &row).await?;
+    store_note_extras(state, remote, &note, value, status_sensitive, &row, mode).await?;
     store_note_poll(state, value, &row).await?;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
     crate::home::fan_out(state, &row).await;
@@ -2288,6 +2320,7 @@ async fn store_note_extras(
     value: &Value,
     sensitive: bool,
     row: &StatusRow,
+    mode: IngestMode,
 ) -> ApiResult<()> {
     replace_note_references(state, note, row).await?;
     let attachments = remote_attachments(note, value);
@@ -2300,8 +2333,13 @@ async fn store_note_extras(
         &attachments,
     )
     .await?;
-    screen_note(state, remote, row).await;
-    if has_attachments {
+    if mode == IngestMode::Backfill {
+        // Historical backfill keeps the attachment metadata (rendering / only_media)
+        // but defers media byte federation until the status is actually viewed.
+        let _ = media::defer_remote_previews(state.store().pool(), &row.id).await?;
+    }
+    screen_note(state, remote, row, mode).await;
+    if has_attachments && mode == IngestMode::Live {
         crate::media_preview::enqueue_status(state.clone(), row.id.clone(), remote.domain.clone());
     }
     Ok(())
@@ -2340,8 +2378,14 @@ async fn replace_note_references(state: &AppState, note: &Note, row: &StatusRow)
 }
 
 /// Runs the instance's checks over a stored note and its media.
-async fn screen_note(state: &AppState, remote: &AccountRow, row: &StatusRow) {
+async fn screen_note(state: &AppState, remote: &AccountRow, row: &StatusRow, mode: IngestMode) {
     let pool = state.store().pool();
+    // Historical backfill must not fetch media bytes just to screen a post nobody opened.
+    // Text rules still run; media screening happens on demand with the media bytes.
+    if mode == IngestMode::Backfill {
+        crate::rulewatch::screen(pool, "inbound", &row.id, &remote.id, &row.content).await;
+        return;
+    }
     // The attachments are ours to judge now that they are stored. This is the check site:
     // `screen_status` looks only at `remote` rows, so an upload by one of our own accounts
     // is never quarantined — it was accepted under this instance's rules and its author can
@@ -2379,13 +2423,22 @@ async fn refresh_note_media(
     value: &Value,
     sensitive: bool,
     row: &StatusRow,
+    mode: IngestMode,
 ) -> ApiResult<()> {
     let attachments = remote_attachments(note, value);
     if attachments.is_empty() {
         return Ok(());
     }
     media::update_remote_metadata(state.store().pool(), &row.id, sensitive, &attachments).await?;
-    crate::media_preview::enqueue_status(state.clone(), row.id.clone(), domain.map(str::to_owned));
+    if mode == IngestMode::Backfill {
+        media::defer_remote_previews(state.store().pool(), &row.id).await?;
+    } else {
+        crate::media_preview::enqueue_status(
+            state.clone(),
+            row.id.clone(),
+            domain.map(str::to_owned),
+        );
+    }
     Ok(())
 }
 
@@ -2395,11 +2448,23 @@ async fn refresh_note_media(
 /// re-derived from the peer's document while keeping its id and `created_at`: text and
 /// edit history only move when the content really changed, media rows are updated per
 /// URL, and the `quote` relation is re-applied or removed with the note's current field.
+#[cfg(test)]
 pub(crate) async fn refresh_note(
     state: &AppState,
     remote: &AccountRow,
     value: &Value,
     quote_fetch: crate::quote::QuoteFetch<'_>,
+) -> ApiResult<()> {
+    refresh_note_in_mode(state, remote, value, quote_fetch, IngestMode::Live).await
+}
+
+/// Refresh an existing remote note with the ingest mode its caller is running in.
+pub(crate) async fn refresh_note_in_mode(
+    state: &AppState,
+    remote: &AccountRow,
+    value: &Value,
+    quote_fetch: crate::quote::QuoteFetch<'_>,
+    mode: IngestMode,
 ) -> ApiResult<()> {
     let note =
         Note::from_json(value).map_err(|error| ApiError::unprocessable(error.to_string()))?;
@@ -2461,9 +2526,10 @@ pub(crate) async fn refresh_note(
         value,
         status_sensitive,
         &row,
+        mode,
     )
     .await?;
-    screen_note(state, remote, &row).await;
+    screen_note(state, remote, &row, mode).await;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
     Ok(())
 }

@@ -122,6 +122,7 @@ async fn a_backfill_stores_counts_rows_and_profile_columns(pool: PgPool) {
             birthday: Some("2000-01-01"),
             avatar_blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
             banner_blurhash: Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"),
+            ..RemoteBackfill::default()
         },
     )
     .await

@@ -15,6 +15,7 @@ pub mod alerts;
 pub mod announcements;
 pub mod appeals;
 pub mod apps;
+pub mod backfill_orders;
 pub mod blocklist;
 pub mod blocks;
 pub mod boosts;

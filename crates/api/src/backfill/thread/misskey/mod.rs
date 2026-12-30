@@ -557,7 +557,7 @@ async fn ingest_document(crawl: &mut Crawl<'_>, document: &Value) {
         signer: crawl.signer,
         budget: crawl.budget,
     };
-    if let Err(error) = crate::activitypub::ingest_note_with_id(
+    if let Err(error) = crate::activitypub::ingest_note_backfill(
         crawl.state,
         &author,
         document,

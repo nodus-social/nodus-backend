@@ -58,6 +58,69 @@ pub(crate) fn inline_counts(value: &serde_json::Value) -> RemoteStatusCounts {
     activitypub::inline_counts(value)
 }
 
+/// The full counters a Misskey API note object carries (`users/notes`, `notes/show`).
+pub(crate) fn misskey_note_counts(note: &serde_json::Value) -> RemoteStatusCounts {
+    misskey::shown_note(note)
+}
+
+/// Whether any stored status of `account_id` still lacks `sort`'s effective score.
+pub(crate) async fn has_unscored(
+    state: &AppState,
+    account_id: &str,
+    sort: nodus_server_store::statuses::ProfileSort,
+) -> bool {
+    nodus_server_store::statuses::has_unscored_account_statuses(
+        state.store().pool(),
+        account_id,
+        sort,
+    )
+    .await
+    .unwrap_or(false)
+}
+
+/// Refreshes up to `max` unscored stored statuses of one account for `liked`/`boosted`
+/// ordering, returning how many origins were asked.
+///
+/// The scorer is invoked on demand by a popularity-sorted profile request. Rows whose
+/// origin count could not be read stay unscored and are excluded from the claimed order
+/// until a later request retries them.
+pub(crate) async fn refresh_account_scores(
+    state: &AppState,
+    account_id: &str,
+    sort: nodus_server_store::statuses::ProfileSort,
+    max: usize,
+) -> usize {
+    let pool = state.store().pool();
+    let limit = i64::try_from(max).unwrap_or(i64::from(i16::MAX));
+    let targets = match nodus_server_store::statuses::unscored_account_status_ids(
+        pool, account_id, sort, limit,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::debug!(account = %account_id, %error, "could not list unscored profile statuses");
+            return 0;
+        }
+    };
+    let budget = Budget::start(StdDuration::from_secs(4));
+    let mut attempted = 0usize;
+    for id in targets {
+        if attempted >= max || budget.left().is_none() {
+            break;
+        }
+        let Ok(Some(row)) = statuses::by_id(pool, &id).await else {
+            continue;
+        };
+        if row.local {
+            continue;
+        }
+        attempted += 1;
+        let _ = refresh_row_within_inner(state, row, &budget, true).await;
+    }
+    attempted
+}
+
 /// Refreshes the due remote statuses on a page so counters and reaction chips render
 /// without opening each post.
 ///
@@ -177,6 +240,19 @@ async fn refresh_rows_within(
 
 /// Reads one due status's counts and stores them, or records the failed read.
 async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -> StatusRow {
+    refresh_row_within_inner(state, row, budget, false).await
+}
+
+/// Reads one status's counts, optionally bypassing the TTL for a rank-building pass.
+async fn refresh_row_within_inner(
+    state: &AppState,
+    row: StatusRow,
+    budget: &Budget,
+    force: bool,
+) -> StatusRow {
+    if !force && !status_due(&row) {
+        return row;
+    }
     let before = budget.refusals();
     let Some(mut counts) = fetch_counts(state, &row, budget).await else {
         if budget.refused_since(before) {

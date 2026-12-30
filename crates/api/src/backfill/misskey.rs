@@ -21,8 +21,20 @@ use crate::state::AppState;
 
 /// The path Misskey answers a user lookup on.
 const SHOW_USER_PATH: &str = "/api/users/show";
+/// The path Misskey answers a user's paginated notes history on.
+const USER_NOTES_PATH: &str = "/api/users/notes";
 /// The path Misskey answers a user's Skeb link status on.
 const GET_SKEB_STATUS_PATH: &str = "/api/users/get-skeb-status";
+
+/// What one Misskey `users/notes` page answered.
+pub(super) enum UserNotesOutcome {
+    /// A page of note objects, newest first; an empty vector is a confirmed end.
+    Notes(Vec<Value>),
+    /// The host does not answer the Misskey API (a non-Misskey peer).
+    Unsupported,
+    /// A transient failure or rate limit; the same cursor can be retried later.
+    Failed,
+}
 
 /// A Misskey user, reduced to the profile members this instance stores.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -168,6 +180,97 @@ pub(super) async fn show_user(
         }
     }
     Some(shown)
+}
+
+/// Reads one page of a user's notes through Misskey's own API.
+///
+/// `until_id` asks for notes older than that Misskey note id, which is how the history
+/// walker pages past the ActivityPub outbox's truncation (Misskey's AP outbox stops well
+/// short of the reported `notesCount`). Returns [`UserNotesOutcome::Unsupported`] on a
+/// non-Misskey host so the caller can settle the walk without treating it as a failure.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_user_notes(
+    state: &AppState,
+    origin: &str,
+    host: &str,
+    user_id: &str,
+    until_id: Option<&str>,
+    limit: u32,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> UserNotesOutcome {
+    let Some(url) = url::Url::parse(&format!("{origin}{USER_NOTES_PATH}")).ok() else {
+        return UserNotesOutcome::Unsupported;
+    };
+    let Some(_permit) = state.remote_budget().acquire(host).await else {
+        budget.refuse();
+        return UserNotesOutcome::Failed;
+    };
+    let Ok(client) = remote::client_for(&url).await else {
+        return UserNotesOutcome::Failed;
+    };
+    let mut payload = serde_json::json!({
+        "userId": user_id,
+        "limit": limit,
+        "withReplies": true,
+        "withRenotes": true,
+    });
+    if let Some(until_id) = until_id.map(str::trim).filter(|id| !id.is_empty()) {
+        payload["untilId"] = Value::String(until_id.to_owned());
+    }
+    let body = payload.to_string();
+    let mut request = client
+        .post(url.as_str())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(signer) = signer {
+        if let Some(headers) =
+            remote::sign_request(signer, "POST", USER_NOTES_PATH, host, body.as_bytes())
+        {
+            for (name, value) in headers.pairs() {
+                request = request.header(name, value);
+            }
+        }
+    }
+    let Some(left) = budget.left() else {
+        budget.refuse();
+        return UserNotesOutcome::Failed;
+    };
+    let response = match tokio::time::timeout(left, request.body(body).send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => return UserNotesOutcome::Failed,
+        Err(_) => {
+            budget.refuse();
+            return UserNotesOutcome::Failed;
+        }
+    };
+    let status = response.status();
+    if status.as_u16() == 429 || status.is_server_error() {
+        return UserNotesOutcome::Failed;
+    }
+    if status.is_client_error() {
+        return UserNotesOutcome::Unsupported;
+    }
+    if !status.is_success() {
+        return UserNotesOutcome::Failed;
+    }
+    let Some(left) = budget.left() else {
+        budget.refuse();
+        return UserNotesOutcome::Failed;
+    };
+    let answer: Value = match tokio::time::timeout(left, response.json()).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => return UserNotesOutcome::Failed,
+        Err(_) => {
+            budget.refuse();
+            return UserNotesOutcome::Failed;
+        }
+    };
+    match answer {
+        Value::Array(notes) => UserNotesOutcome::Notes(notes),
+        Value::Object(_) => UserNotesOutcome::Unsupported,
+        _ => UserNotesOutcome::Failed,
+    }
 }
 
 /// Best-effort lookup for a Misskey user's Skeb profile URL.

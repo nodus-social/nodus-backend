@@ -202,8 +202,14 @@ pub(super) async fn store_note(
     if let Some(existing) = statuses::by_uri(pool, uri).await? {
         if existing.account_id == account.id {
             let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
-            if let Err(error) =
-                crate::activitypub::refresh_note(state, account, note, quote_fetch).await
+            if let Err(error) = crate::activitypub::refresh_note_in_mode(
+                state,
+                account,
+                note,
+                quote_fetch,
+                crate::activitypub::IngestMode::Backfill,
+            )
+            .await
             {
                 tracing::debug!(
                     note = %uri,
@@ -235,7 +241,7 @@ async fn ingest_published(
         .and_then(Value::as_str)
         .map(|uri| published_id(uri, note.get("published").and_then(Value::as_str)));
     let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
-    crate::activitypub::ingest_note_with_id(state, author, note, id.as_deref(), quote_fetch).await
+    crate::activitypub::ingest_note_backfill(state, author, note, id.as_deref(), quote_fetch).await
 }
 
 /// The deterministic id a remote note is stored under: publication time in the timestamp
@@ -474,6 +480,118 @@ async fn ensure_replies(
         if let Err(error) = ingest_published(state, author, document, signer, budget).await {
             tracing::debug!(message = error.message(), "skipped a reply parent");
         }
+    }
+}
+
+/// Stores one page of Misskey `users/notes` results in the backfill ingest mode.
+///
+/// Misskey's ActivityPub outbox can stop far short of `notesCount`; the instance API
+/// pages the full history and includes the note counters inline. This function maps each
+/// API note to the same `ActivityPub` shape the ordinary ingest path reads, wraps pure
+/// renotes as deterministic boosts, and records the inline counters as fresh scores so
+/// `sort=liked|boosted` never treats them as unknown.
+pub(super) async fn ingest_misskey_notes_page(
+    state: &AppState,
+    account: &AccountRow,
+    notes: &[Value],
+    origin: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<usize> {
+    let mut new_statuses = 0usize;
+    for note in notes {
+        if budget.left().is_none() {
+            break;
+        }
+        let Some(uri) = crate::backfill::misskey_note_uri(note, origin) else {
+            continue;
+        };
+        let text_empty = note
+            .get("text")
+            .and_then(Value::as_str)
+            .is_none_or(|text| text.trim().is_empty())
+            && note
+                .get("content")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty());
+        let cw_empty = note
+            .get("cw")
+            .and_then(Value::as_str)
+            .is_none_or(|cw| cw.trim().is_empty());
+        let files_empty = note
+            .get("files")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        let renote_id = note
+            .get("renoteId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let is_pure_renote = renote_id.is_some() && text_empty && cw_empty && files_empty;
+        if is_pure_renote {
+            let expanded = note.get("renote").filter(|renote| renote.is_object());
+            let target = expanded
+                .and_then(|renote| crate::backfill::misskey_note_uri(renote, origin))
+                .or_else(|| {
+                    renote_id.and_then(|id| {
+                        if id.starts_with("http://") || id.starts_with("https://") {
+                            Some(id.to_owned())
+                        } else {
+                            crate::backfill::misskey_note_uri_for_id(id, origin)
+                        }
+                    })
+                });
+            let Some(target) = target else {
+                continue;
+            };
+            let embedded = expanded.and_then(|renote| {
+                let parent = crate::backfill::misskey_reply_parent_uri(renote, origin);
+                crate::backfill::misskey_note_document(renote, origin, parent.as_deref())
+            });
+            let published = note.get("createdAt").and_then(Value::as_str);
+            let boost = BoostParts {
+                activity_id: Some(&uri),
+                target: &target,
+                embedded: embedded.as_ref(),
+                published,
+            };
+            if let Some(row) = store_boost(state, account, boost, signer, budget, fetches).await? {
+                if let Some(expanded) = expanded {
+                    record_misskey_counts(state, &row.id, expanded).await;
+                }
+                new_statuses += 1;
+            } else if let Some(expanded) = expanded {
+                if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &target).await {
+                    record_misskey_counts(state, &row.id, expanded).await;
+                }
+            }
+            continue;
+        }
+        let parent = crate::backfill::misskey_reply_parent_uri(note, origin);
+        let Some(document) =
+            crate::backfill::misskey_note_document(note, origin, parent.as_deref())
+        else {
+            continue;
+        };
+        if let Some(row) = store_note(state, account, &document, signer, budget, fetches).await? {
+            record_misskey_counts(state, &row.id, note).await;
+            new_statuses += 1;
+        } else if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &uri).await {
+            record_misskey_counts(state, &row.id, note).await;
+        }
+    }
+    Ok(new_statuses)
+}
+
+async fn record_misskey_counts(state: &AppState, status_id: &str, note: &Value) {
+    let counts = crate::remote_counts::misskey_note_counts(note);
+    if counts.is_empty() {
+        return;
+    }
+    if let Err(error) =
+        nodus_server_store::remote_counts::save(state.store().pool(), status_id, &counts).await
+    {
+        tracing::debug!(status = %status_id, %error, "could not record Misskey inline counts");
     }
 }
 
