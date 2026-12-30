@@ -225,7 +225,7 @@ async fn store_original(
 }
 
 /// The digest becomes a file name, so only a lowercase SHA-256 hex string may reach it.
-fn is_digest(digest: &str) -> bool {
+pub(crate) fn is_digest(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()

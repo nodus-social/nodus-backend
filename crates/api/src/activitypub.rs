@@ -1583,11 +1583,52 @@ async fn upsert_remote_actor(
     } else {
         row
     };
-    Ok(
-        accounts::set_also_known_as(state.store().pool(), actor_url, &also_known_as(actor))
-            .await?
-            .unwrap_or(row),
-    )
+    let saved = accounts::set_also_known_as(state.store().pool(), actor_url, &also_known_as(actor))
+        .await?
+        .unwrap_or(row);
+    {
+        let state_bg = state.clone();
+        let row_bg = saved.clone();
+        tokio::spawn(async move {
+            let mut emojis = row_bg.emojis.clone();
+            let mut roles = row_bg.roles.clone();
+            let mut decorations = row_bg.avatar_decorations.clone();
+            let assets = crate::federated_media::federate_account_assets(
+                &state_bg,
+                &row_bg.id,
+                row_bg.avatar_url.as_deref(),
+                row_bg.header_url.as_deref(),
+                &mut emojis,
+                &mut roles,
+                &mut decorations,
+            )
+            .await;
+            let pool = state_bg.store().pool();
+            if assets.avatar_ref.is_some()
+                || assets.header_ref.is_some()
+                || assets.avatar_blurhash.is_some()
+                || assets.banner_blurhash.is_some()
+            {
+                let _ = accounts::set_profile_refs(
+                    pool,
+                    &row_bg.id,
+                    assets.avatar_ref.as_deref(),
+                    assets.header_ref.as_deref(),
+                    assets.avatar_blurhash.as_deref(),
+                    assets.banner_blurhash.as_deref(),
+                )
+                .await;
+            }
+            if assets.changed_json {
+                if let Some(uri) = row_bg.uri.as_deref() {
+                    let _ = accounts::set_emojis(pool, uri, &emojis).await;
+                    let _ = accounts::set_roles(pool, uri, &roles).await;
+                    let _ = accounts::set_avatar_decorations(pool, uri, &decorations).await;
+                }
+            }
+        });
+    }
+    Ok(saved)
 }
 
 async fn local_target(state: &AppState, actor_url: &str) -> ApiResult<Option<AccountRow>> {
@@ -2070,9 +2111,7 @@ async fn store_note_extras(
 ) -> ApiResult<()> {
     replace_note_references(state, note, row).await?;
     let attachments = remote_attachments(note, value);
-    let needs_preview = attachments.iter().any(|attachment| {
-        attachment.blurhash.is_none() || attachment.width.is_none() || attachment.height.is_none()
-    });
+    let has_attachments = !attachments.is_empty();
     media::replace_remote(
         state.store().pool(),
         &row.id,
@@ -2082,7 +2121,7 @@ async fn store_note_extras(
     )
     .await?;
     screen_note(state, remote, row).await;
-    if needs_preview {
+    if has_attachments {
         crate::media_preview::enqueue_status(state.clone(), row.id.clone(), remote.domain.clone());
     }
     Ok(())
@@ -2104,6 +2143,19 @@ async fn replace_note_references(state: &AppState, note: &Note, row: &StatusRow)
     statuses::replace_mentions(pool, &row.id, &mentions).await?;
     statuses::replace_tags(pool, &row.id, &hashtags_of(note)).await?;
     statuses::replace_emojis(pool, &row.id, &emojis_of(note)).await?;
+    {
+        let state = state.clone();
+        let owner_account_id = row.account_id.clone();
+        let status_id = row.id.clone();
+        tokio::spawn(async move {
+            crate::federated_media::federate_status_emoji_urls(
+                &state,
+                &owner_account_id,
+                &status_id,
+            )
+            .await;
+        });
+    }
     Ok(())
 }
 

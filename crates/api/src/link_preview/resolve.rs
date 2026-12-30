@@ -39,24 +39,26 @@ enum StatusLookup {
 
 pub(super) async fn resolve_link(
     state: &AppState,
+    owner_account_id: &str,
     link: &ClassifiedLink,
     budget: &Budget,
 ) -> ResolvedCard {
     match &link.target {
         LinkTarget::Account(target) => {
             let local = target.host.eq_ignore_ascii_case(&state.instance().domain);
-            resolve_account_card(state, target, link, local, budget).await
+            resolve_account_card(state, owner_account_id, target, link, local, budget).await
         }
         LinkTarget::Status(target) => {
             let local = link.host.eq_ignore_ascii_case(&state.instance().domain);
-            resolve_status_card(state, target, link, local, budget).await
+            resolve_status_card(state, owner_account_id, target, link, local, budget).await
         }
-        LinkTarget::Web => generic_card(&link.url, budget).await,
+        LinkTarget::Web => generic_card(state, owner_account_id, &link.url, budget).await,
     }
 }
 
 async fn resolve_account_card(
     state: &AppState,
+    owner_account_id: &str,
     target: &AccountTarget,
     link: &ClassifiedLink,
     local: bool,
@@ -75,12 +77,13 @@ async fn resolve_account_card(
             card: Some(cards::fallback_card(&link.url)),
             failed: false,
         },
-        AccountLookup::Missing => generic_card(&link.url, budget).await,
+        AccountLookup::Missing => generic_card(state, owner_account_id, &link.url, budget).await,
     }
 }
 
 async fn resolve_status_card(
     state: &AppState,
+    owner_account_id: &str,
     target: &StatusTarget,
     link: &ClassifiedLink,
     local: bool,
@@ -114,20 +117,59 @@ async fn resolve_status_card(
             card: Some(cards::fallback_card(&link.url)),
             failed: false,
         },
-        StatusLookup::Missing => generic_card(&link.url, budget).await,
+        StatusLookup::Missing => generic_card(state, owner_account_id, &link.url, budget).await,
     }
 }
 
-async fn generic_card(url: &str, budget: &Budget) -> ResolvedCard {
+async fn generic_card(
+    state: &AppState,
+    owner_account_id: &str,
+    url: &str,
+    budget: &Budget,
+) -> ResolvedCard {
     match fetch_url(url, budget).await {
-        Fetched::Page(metadata) => ResolvedCard {
-            card: Some(cards::page_card(url, &metadata)),
-            failed: false,
-        },
-        Fetched::Image => ResolvedCard {
-            card: Some(cards::image_card(url)),
-            failed: false,
-        },
+        Fetched::Page(metadata) => {
+            let mut card = cards::page_card(url, &metadata);
+            let mut card_json = card.to_json();
+            let _ = crate::federated_media::federate_preview_image_fields(
+                state,
+                owner_account_id,
+                url,
+                &mut card_json,
+            )
+            .await;
+            card.image = card_json
+                .get("image")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            card.favicon = card_json
+                .get("favicon")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            ResolvedCard {
+                card: Some(card),
+                failed: false,
+            }
+        }
+        Fetched::Image => {
+            let mut card = cards::image_card(url);
+            let mut card_json = card.to_json();
+            let _ = crate::federated_media::federate_preview_image_fields(
+                state,
+                owner_account_id,
+                url,
+                &mut card_json,
+            )
+            .await;
+            card.image = card_json
+                .get("image")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            ResolvedCard {
+                card: Some(card),
+                failed: false,
+            }
+        }
         Fetched::Other => ResolvedCard {
             card: Some(cards::fallback_card(url)),
             failed: false,
@@ -324,16 +366,12 @@ async fn preview_media(state: &AppState, row: &StatusRow) -> Vec<cards::PreviewM
     rows.into_iter()
         .take(PREVIEW_MEDIA_MAX)
         .map(|media| {
-            let url = media.remote_url.clone().unwrap_or_else(|| {
-                state
-                    .instance()
-                    .url(&format!("/media/{}/compressed", media.id))
-            });
-            let preview_url = media.remote_url.clone().unwrap_or_else(|| {
-                state
-                    .instance()
-                    .url(&format!("/media/{}/preview", media.id))
-            });
+            let url = state
+                .instance()
+                .url(&format!("/media/{}/compressed", media.id));
+            let preview_url = state
+                .instance()
+                .url(&format!("/media/{}/preview", media.id));
             cards::PreviewMedia {
                 kind: MediaAttachmentDto::kind_name(&media.content_type).to_owned(),
                 url,
@@ -363,6 +401,6 @@ async fn preview_emojis(state: &AppState, row: &StatusRow) -> Vec<serde_json::Va
     }
     emojis
         .into_iter()
-        .map(|emoji| crate::emoji::dto_entry(&emoji.shortcode, &emoji.url))
+        .map(|emoji| crate::emoji::dto_entry_raw(&emoji.shortcode, &emoji.url))
         .collect()
 }

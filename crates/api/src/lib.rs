@@ -20,12 +20,14 @@ pub mod authorized_fetch;
 mod backfill;
 pub mod body;
 pub mod client_metadata;
+pub mod client_sync;
 pub mod collections;
 pub mod conversations;
 pub mod discovery;
 pub mod dto;
 mod emoji;
 pub mod error;
+pub mod federated_media;
 pub mod filters;
 pub mod follow_requests;
 pub mod groups;
@@ -233,6 +235,7 @@ pub fn router(state: AppState) -> axum::Router {
         .merge(notifications::router())
         .merge(notification_policy::router())
         .merge(streaming::router())
+        .route("/api/v1/sync/ws", get(client_sync::ws))
         .merge(collections::router())
         .merge(conversations::router())
         .merge(discovery::router())

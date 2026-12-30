@@ -364,21 +364,15 @@ impl AccountDto {
             Some(domain) => format!("{}@{domain}", row.username),
             None => row.username.clone(),
         };
-        let avatar = row.avatar_url.clone().unwrap_or_else(|| {
-            profile_picture_url(
-                row.avatar_ref.as_deref().unwrap_or(DEFAULT_AVATAR),
-                ProfileSlot::Avatar,
-                instance,
-            )
-        });
+        let avatar = profile_picture_url(
+            row.avatar_ref.as_deref().unwrap_or(DEFAULT_AVATAR),
+            ProfileSlot::Avatar,
+            instance,
+        );
         let header = row
-            .header_url
-            .clone()
-            .or_else(|| {
-                row.header_ref
-                    .as_ref()
-                    .map(|reference| profile_picture_url(reference, ProfileSlot::Header, instance))
-            })
+            .header_ref
+            .as_ref()
+            .map(|reference| profile_picture_url(reference, ProfileSlot::Header, instance))
             .unwrap_or_default();
         Self {
             id: row.id.clone(),
@@ -413,9 +407,10 @@ impl AccountDto {
             emojis: crate::emoji::dto_list(
                 &row.emojis,
                 Some(row.domain.as_deref().unwrap_or(&instance.domain)),
+                instance,
             ),
-            roles: crate::roles::dto_list(&row.roles),
-            avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+            roles: crate::roles::dto_list(&row.roles, instance),
+            avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations, instance),
             is_cat: row.is_cat,
             online_status: public_online_status(row),
             followers_visibility: row.followers_visibility.clone(),
@@ -656,14 +651,8 @@ impl MediaAttachmentDto {
 
     #[must_use]
     pub fn from_row(row: &MediaRow, instance: &InstanceConfig) -> Self {
-        let url = row
-            .remote_url
-            .clone()
-            .unwrap_or_else(|| instance.url(&format!("/media/{}/compressed", row.id)));
-        let preview_url = row
-            .remote_url
-            .clone()
-            .unwrap_or_else(|| instance.url(&format!("/media/{}/preview", row.id)));
+        let url = instance.url(&format!("/media/{}/compressed", row.id));
+        let preview_url = instance.url(&format!("/media/{}/preview", row.id));
         let mut original = serde_json::Map::new();
         original.insert(
             "size".to_owned(),

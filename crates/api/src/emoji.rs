@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
+use crate::state::InstanceConfig;
+
 /// The most custom emoji one account or status may carry.
 pub(crate) const CUSTOM_EMOJI_MAX_COUNT: usize = 100;
 
@@ -121,7 +123,11 @@ pub(crate) fn stored(emojis: &[CustomEmoji]) -> Value {
 /// The stored `account.emojis` array rendered in Mastodon's emoji shape, with each
 /// shortcode qualified by the server that hosts it (`:name@host:` is the wire standard
 /// everywhere in Nodus; an emoji that already names a host keeps it).
-pub(crate) fn dto_list(stored: &Value, host: Option<&str>) -> Vec<Value> {
+pub(crate) fn dto_list(
+    stored: &Value,
+    host: Option<&str>,
+    instance: &InstanceConfig,
+) -> Vec<Value> {
     stored
         .as_array()
         .map(|items| {
@@ -130,7 +136,7 @@ pub(crate) fn dto_list(stored: &Value, host: Option<&str>) -> Vec<Value> {
                 .filter_map(|item| {
                     let shortcode = item.get("shortcode")?.as_str()?;
                     let url = item.get("url")?.as_str()?;
-                    Some(dto_entry(&qualified(shortcode, host), url))
+                    dto_entry(&qualified(shortcode, host), url, instance)
                 })
                 .collect()
         })
@@ -160,7 +166,18 @@ pub(crate) fn qualified(shortcode: &str, host: Option<&str>) -> String {
 }
 
 /// One emoji in the Mastodon wire shape shared by statuses and accounts.
-pub(crate) fn dto_entry(shortcode: &str, url: &str) -> Value {
+/// Returns `None` when `url` has not been federated onto `instance` yet so clients never
+/// contact remote origin servers.
+pub(crate) fn dto_entry(shortcode: &str, url: &str, instance: &InstanceConfig) -> Option<Value> {
+    if !crate::federated_media::is_local_url(url, instance) {
+        return None;
+    }
+    Some(dto_entry_raw(shortcode, url))
+}
+
+/// One emoji in the Mastodon wire shape using the stored URL (for canonical storage
+/// inside `link_preview` rows that are scrubbed at read time).
+pub(crate) fn dto_entry_raw(shortcode: &str, url: &str) -> Value {
     json!({
         "shortcode": shortcode,
         "url": url,

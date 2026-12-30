@@ -147,7 +147,10 @@ async fn get_social(
         online_status_visibility: row.online_status_visibility,
         followers_visibility: row.followers_visibility,
         following_visibility: row.following_visibility,
-        avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+        avatar_decorations: crate::roles::dto_decorations(
+            &row.avatar_decorations,
+            state.instance(),
+        ),
     }))
 }
 
@@ -214,7 +217,10 @@ async fn update_social(
         online_status_visibility: row.online_status_visibility,
         followers_visibility: row.followers_visibility,
         following_visibility: row.following_visibility,
-        avatar_decorations: crate::roles::dto_decorations(&row.avatar_decorations),
+        avatar_decorations: crate::roles::dto_decorations(
+            &row.avatar_decorations,
+            state.instance(),
+        ),
     }))
 }
 

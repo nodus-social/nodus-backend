@@ -487,6 +487,13 @@ pub(crate) async fn publish(
     // The post exists and is visible here; telling the peers is somebody else's job, so a
     // peer that is down cannot fail the post itself.
     crate::link_preview::schedule_for_row(state, &row);
+    crate::federated_media::record_local_status_emoji_refs(
+        state,
+        account_id,
+        &row.id,
+        &[&row.content, &row.spoiler_text],
+    )
+    .await;
     if deliver_create {
         crate::outbox::deliver_create(state, account_id, &row).await;
     }
@@ -1826,10 +1833,11 @@ pub(crate) fn apply_decorations(
     dto.emojis = decorations
         .emojis
         .iter()
-        .map(|emoji| {
+        .filter_map(|emoji| {
             crate::emoji::dto_entry(
                 &crate::emoji::qualified(&emoji.shortcode, Some(emoji_host)),
                 &emoji.url,
+                instance,
             )
         })
         .collect();

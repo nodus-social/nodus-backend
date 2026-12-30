@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::backfill::Budget;
-use crate::state::AppState;
+use crate::state::{AppState, InstanceConfig};
 
 /// The most roles one account may carry.
 pub(crate) const ACCOUNT_ROLES_MAX_COUNT: usize = 64;
@@ -175,11 +175,13 @@ pub(crate) fn stored_decorations(decorations: &[AvatarDecoration]) -> Value {
 }
 
 /// The stored avatar decorations rendered in the account DTO shape.
-pub(crate) fn dto_decorations(stored: &Value) -> Vec<Value> {
+/// Un-federated external URLs are dropped so clients never contact remote origin servers.
+pub(crate) fn dto_decorations(stored: &Value, instance: &InstanceConfig) -> Vec<Value> {
     stored.as_array().map_or_else(Vec::new, |items| {
         items
             .iter()
             .filter_map(sanitize_decoration)
+            .filter(|deco| crate::federated_media::is_local_url(&deco.url, instance))
             .take(AVATAR_DECORATIONS_MAX_COUNT)
             .map(|deco| {
                 json!({
@@ -594,23 +596,27 @@ pub(crate) fn stored(roles: &[AccountRole]) -> Value {
 }
 
 /// The stored roles rendered in the account DTO shape.
-pub(crate) fn dto_list(stored: &Value) -> Vec<Value> {
+pub(crate) fn dto_list(stored: &Value, instance: &InstanceConfig) -> Vec<Value> {
     stored.as_array().map_or_else(Vec::new, |items| {
-        items.iter().filter_map(dto_entry).collect()
+        items
+            .iter()
+            .filter_map(|item| dto_entry(item, instance))
+            .collect()
     })
 }
 
-fn dto_entry(item: &Value) -> Option<Value> {
+fn dto_entry(item: &Value, instance: &InstanceConfig) -> Option<Value> {
     let name = item.get("name")?.as_str()?;
     if name.is_empty() {
         return None;
     }
-    let icon_url = item
+    let raw_icon_url = item
         .get("icon_url")
         .and_then(Value::as_str)
         .and_then(crate::emoji::sanitize_url);
     let icon_blurhash = non_empty_trimmed(item.get("icon_blurhash").and_then(Value::as_str))
-        .or_else(|| icon_url.as_deref().and_then(cached_icon_blurhash));
+        .or_else(|| raw_icon_url.as_deref().and_then(cached_icon_blurhash));
+    let icon_url = crate::federated_media::local_url_opt(raw_icon_url.as_deref(), instance);
     Some(json!({
         "name": name,
         "color": sanitize_color(item.get("color")),

@@ -9,6 +9,19 @@ use super::{
     ACCOUNT_ROLE_DESCRIPTION_MAX_CHARS, ACCOUNT_ROLE_NAME_MAX_CHARS, AVATAR_DECORATIONS_MAX_COUNT,
 };
 
+fn test_instance() -> nodus_server_core::instance::InstanceConfig {
+    nodus_server_core::instance::InstanceConfig {
+        domain: "social.test".to_owned(),
+        base_url: "https://social.test".to_owned(),
+        title: "Test".to_owned(),
+        description: String::new(),
+        contact_email: None,
+        api_version: "4.3.0".to_owned(),
+        version: "0.1.0".to_owned(),
+        registrations_open: false,
+    }
+}
+
 fn answer() -> serde_json::Value {
     json!({
         "roles": [
@@ -155,7 +168,7 @@ fn unsafe_colors_urls_and_names_are_sanitised() {
     );
     assert_eq!(roles[0].description, "Hi & bye");
     assert_eq!(
-        dto_list(&stored(&roles))[0]["name"],
+        dto_list(&stored(&roles), &test_instance())[0]["name"],
         serde_json::json!("Staff & Friends"),
         "the DTO carries the plain text unchanged, not HTML-escaped"
     );
@@ -223,12 +236,18 @@ fn stored_json_and_dto_share_the_documented_shape() {
             "badge": false,
         })
     );
+    let dto = dto_list(&stored, &test_instance());
+    assert_eq!(dto.len(), stored.as_array().expect("stored array").len());
+    assert_eq!(dto[0]["name"], stored[0]["name"]);
+    assert_eq!(dto[0]["color"], stored[0]["color"]);
+    assert_eq!(dto[0]["icon_url"], json!(null));
+    assert_eq!(dto[0]["description"], stored[0]["description"]);
+    assert_eq!(dto[0]["badge"], stored[0]["badge"]);
     assert_eq!(
-        dto_list(&stored),
-        stored.as_array().expect("stored array").clone()
-    );
-    assert_eq!(
-        dto_list(&json!([{ "name": "" }, { "description": "no name" }])),
+        dto_list(
+            &json!([{ "name": "" }, { "description": "no name" }]),
+            &test_instance()
+        ),
         Vec::<serde_json::Value>::new()
     );
 }
@@ -249,11 +268,28 @@ fn icon_blurhash_is_serialized_and_falls_back_to_cache() {
         persisted[0]["icon_blurhash"],
         "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
     );
+    // Un-federated external role icon URLs are scrubbed from DTO output; local ones pass through.
     assert_eq!(
-        dto_list(&persisted)[0]["icon_blurhash"],
+        dto_list(&persisted, &test_instance())[0]["icon_url"],
+        json!(null)
+    );
+    assert_eq!(
+        dto_list(&persisted, &test_instance())[0]["icon_blurhash"],
         "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
     );
     assert!(!roles_need_upgrade(&persisted));
+
+    let local_persisted = json!([{
+        "name": "LocalIcon",
+        "icon_url": "https://social.test/media/01J00000000000000000000001",
+        "icon_blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+        "description": "",
+        "badge": true
+    }]);
+    assert_eq!(
+        dto_list(&local_persisted, &test_instance())[0]["icon_url"],
+        "https://social.test/media/01J00000000000000000000001"
+    );
 
     let stale = json!([{
         "name": "Cached",
@@ -267,7 +303,7 @@ fn icon_blurhash_is_serialized_and_falls_back_to_cache() {
         Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4".to_owned()),
     );
     assert_eq!(
-        dto_list(&stale)[0]["icon_blurhash"],
+        dto_list(&stale, &test_instance())[0]["icon_blurhash"],
         "L6PZfSi_.AyE_3t7t7R**0o#DgR4"
     );
 }
@@ -366,7 +402,7 @@ fn avatar_decorations_preserve_duplicate_ids() {
         .map(|i| {
             json!({
                 "id": "same-deco",
-                "url": "https://misskey.test/deco/cat.png",
+                "url": "https://social.test/media/01J00000000000000000000002",
                 "angle": f64::from(i) * 0.1,
                 "flipH": i % 2 == 1,
                 "offsetX": 0.25,
@@ -384,10 +420,16 @@ fn avatar_decorations_preserve_duplicate_ids() {
     assert!(parsed[4].show_below);
 
     let persisted = stored_decorations(&parsed);
-    let dto = dto_decorations(&persisted);
+    let dto = dto_decorations(&persisted, &test_instance());
     assert_eq!(dto.len(), 5);
     assert_eq!(dto[4]["show_below"], true);
     assert_eq!(dto[1]["flip_h"], true);
+
+    let external = json!([{
+        "id": "ext",
+        "url": "https://misskey.test/deco/external.png"
+    }]);
+    assert!(dto_decorations(&external, &test_instance()).is_empty());
 }
 
 #[test]

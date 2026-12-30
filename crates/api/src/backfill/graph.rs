@@ -226,6 +226,7 @@ async fn mark_completed(pool: &sqlx::PgPool, account_id: &str, kind: &str) {
     .bind(kind)
     .execute(pool)
     .await;
+    crate::client_sync::notify_backfill_done(&format!("account:{account_id}"));
 }
 
 /// Only diff-stop after the initial full collection walk has completed at least once.

@@ -65,6 +65,11 @@ pub async fn prune_media_in(store: &Store, media_root: &Path, variants_root: &Pa
         Ok(digests) => remove_unreferenced_originals(pool, media_root, digests).await,
         Err(error) => tracing::warn!(%error, "could not prune media originals"),
     }
+    match media::prune_dangling_references(pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(references = count, "pruned dangling media references"),
+        Err(error) => tracing::warn!(%error, "could not prune dangling media references"),
+    }
     match media::delete_expired_orphans(pool).await {
         Ok(pruned) => {
             if !pruned.original_digests.is_empty() || !pruned.variant_digests.is_empty() {

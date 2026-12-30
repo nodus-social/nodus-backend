@@ -8,7 +8,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
 pub use crate::media_refs::{
-    delete_expired_orphans, references, references_for, MediaReferences, PrunedMedia,
+    add_media_reference, delete_expired_orphans, federated_media_by_url, prune_dangling_references,
+    record_federated_media_source, references, references_for, replace_media_references,
+    MediaReferences, PrunedMedia, HOLDER_ACCOUNT_DECORATION, HOLDER_ACCOUNT_EMOJI,
+    HOLDER_ACCOUNT_ROLE_ICON, HOLDER_CUSTOM_EMOJI, HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_EMOJI,
+    HOLDER_STATUS_REACTION_EMOJI,
 };
 
 /// A row of `media_attachment`.
@@ -83,6 +87,81 @@ pub async fn insert(pool: &PgPool, media: &MediaRow) -> Result<(), sqlx::Error> 
     .bind(media.processing_progress)
     .bind(&media.processing_error)
     .bind(media.created_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Promotes a remote `media_attachment` row into a local federated row with real bytes
+/// on disk, real SHA-256 digest, MIME type, size, dimensions, and `BlurHash`.
+#[allow(clippy::too_many_arguments)]
+pub async fn promote_remote_attachment(
+    pool: &PgPool,
+    id: &str,
+    digest: &str,
+    content_type: &str,
+    size: i64,
+    width: Option<i32>,
+    height: Option<i32>,
+    blurhash: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE media_attachment \
+         SET remote = false, \
+             digest = $2, \
+             content_type = $3, \
+             size = $4, \
+             width = CASE WHEN $5 IS NOT NULL AND $5 > 0 THEN $5 ELSE width END, \
+             height = CASE WHEN $6 IS NOT NULL AND $6 > 0 THEN $6 ELSE height END, \
+             blurhash = COALESCE($7, blurhash), \
+             processing_state = 'ready', \
+             processing_progress = 100 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(digest)
+    .bind(content_type)
+    .bind(size)
+    .bind(width)
+    .bind(height)
+    .bind(blurhash)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Inserts an ingested federated media asset row (`remote = false`, `status_id = None`,
+/// preserving the source URL in `meta.url`).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_federated_asset(
+    pool: &PgPool,
+    id: &str,
+    account_id: &str,
+    remote_url: &str,
+    digest: &str,
+    content_type: &str,
+    size: i64,
+    width: Option<i32>,
+    height: Option<i32>,
+    blurhash: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO media_attachment \
+         (id, account_id, status_id, digest, content_type, size, width, height, blurhash, \
+          description, sensitive, lossless, remote, processing_state, processing_progress, \
+          meta, created_at) \
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, '', false, false, false, 'ready', 100, \
+                 jsonb_build_object('url', $9::text), now())",
+    )
+    .bind(id)
+    .bind(account_id)
+    .bind(digest)
+    .bind(content_type)
+    .bind(size)
+    .bind(width)
+    .bind(height)
+    .bind(blurhash)
+    .bind(remote_url)
     .execute(pool)
     .await?;
     Ok(())
@@ -330,6 +409,52 @@ pub async fn set_preview(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Updates the generated placeholder unconditionally and updates dimensions when > 0.
+pub async fn overwrite_preview(
+    pool: &PgPool,
+    id: &str,
+    blurhash: &str,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE media_attachment \
+         SET blurhash = $2, \
+             width = CASE WHEN $3 IS NOT NULL AND $3 > 0 THEN $3 ELSE width END, \
+             height = CASE WHEN $4 IS NOT NULL AND $4 > 0 THEN $4 ELSE height END \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(blurhash)
+    .bind(width)
+    .bind(height)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Lists non-quarantined image and video attachments (local and remote) regardless of
+/// whether `blurhash` is already set, ordered by id for keyset pagination.
+pub async fn list_for_blurhash_recompute(
+    pool: &PgPool,
+    after_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<MediaRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {MEDIA_COLUMNS} FROM media_attachment \
+         WHERE quarantine_state <> 'quarantined' \
+           AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') \
+           AND ($1::text IS NULL OR id > $1) \
+         ORDER BY id ASC \
+         LIMIT $2"
+    );
+    sqlx::query_as::<_, MediaRow>(&sql)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 /// Fills only currently missing placeholder and dimension fields.

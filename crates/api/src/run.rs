@@ -65,9 +65,10 @@ where
     // half-configured instance stops here instead of accepting a switch that would refuse
     // every new account forever.
     let mail = nodus_mail::sender_from_env();
-    // A migrations-only run never serves requests, so it must not be blocked by a
-    // switch that only matters to the serving path.
-    if !config.migrate_only {
+    let recompute_only = recompute_blurhashes_requested();
+    // A migrations-only or blurhash-recompute run never serves requests, so it must not
+    // be blocked by a switch that only matters to the serving path.
+    if !config.migrate_only && !recompute_only {
         if let Some(message) =
             missing_mail_sender(config.require_email_confirmation, mail.is_some())
         {
@@ -103,6 +104,19 @@ where
     let remote_budget =
         crate::remote_budget::RemoteBudgetConfig::from_env().map_err(|error| anyhow!("{error}"))?;
 
+    if recompute_only {
+        let federation = FederationKey::from_env(&config.instance);
+        let state =
+            AppState::with_federation_and_sink(store, config.instance.clone(), federation, sink)
+                .with_remote_budget(remote_budget);
+        let report = crate::media_preview::recompute_all(&state).await;
+        tracing::info!(?report, "blurhash recomputation finished");
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| format!("{report:?}"))
+        );
+        return Ok(());
+    }
     // Queued posts publish and outbound activities leave from the process that also
     // serves requests: one pool, one set of signing keys, and no second deployable to
     // keep in step with this one.
@@ -165,6 +179,14 @@ where
     )
     .await?;
     Ok(())
+}
+
+/// Whether the operator requested a one-shot synchronous blurhash recompute via
+/// `--recompute-blurhashes` or `NODUS_RECOMPUTE_BLURHASHES=1`.
+fn recompute_blurhashes_requested() -> bool {
+    std::env::args().any(|arg| arg == "--recompute-blurhashes")
+        || std::env::var("NODUS_RECOMPUTE_BLURHASHES")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 /// The startup contract for email-confirmation enforcement.

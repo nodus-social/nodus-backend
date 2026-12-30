@@ -143,6 +143,7 @@ async fn prepare_thread_inline(
         remote_thread_backfill::mark_failed(pool, &focal.id, reason).await?;
     } else {
         remote_thread_backfill::mark_complete(pool, &focal.id).await?;
+        crate::client_sync::notify_backfill_done(&format!("thread:{}", focal.id));
     }
     crate::backfill::publish_backfilled_statuses(state, viewer, &new_status_ids).await;
     Ok(())

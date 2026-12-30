@@ -140,6 +140,10 @@ fn merged_reaction_count(reaction_map: &BTreeMap<String, u64>, row: &StatusRow) 
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "assembles the Misskey Note wire payload from preloaded status relations"
+)]
 async fn note_for(
     state: &AppState,
     row: &StatusRow,
@@ -245,6 +249,7 @@ async fn note_for(
         emojis: decorations
             .emojis
             .iter()
+            .filter(|emoji| crate::federated_media::is_local_url(&emoji.url, state.instance()))
             .map(|emoji| (emoji.shortcode.clone(), emoji.url.clone()))
             .collect(),
         channel_id: None,

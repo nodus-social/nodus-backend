@@ -7,7 +7,11 @@
 //! recorded, because the interesting question after one is not "what happened" but "who
 //! decided, and why".
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -186,8 +190,58 @@ async fn decide(
     }))
 }
 
+static RECOMPUTE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct RecomputeGuard;
+
+impl Drop for RecomputeGuard {
+    fn drop(&mut self) {
+        RECOMPUTE_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// `POST /api/v1/admin/media/recompute-blurhashes` — recomputes BlurHash placeholders
+/// for all non-quarantined media attachments and active account avatars/headers in the
+/// background. Single-flight guarded so concurrent requests do not overlap.
+async fn recompute_blurhashes(State(state): State<AppState>, auth: Auth) -> ApiResult<Response> {
+    auth.require_administrator("admin:write")?;
+    if RECOMPUTE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "already_running",
+                "error": "A blurhash recomputation job is already running",
+            })),
+        )
+            .into_response());
+    }
+    let actor_id = auth.0.account.id.clone();
+    audit_write_detail(
+        &state,
+        &auth,
+        "recompute_media_blurhashes",
+        "media",
+        "all",
+        json!({ "requested_by": actor_id }),
+    )
+    .await?;
+    tokio::spawn(async move {
+        let _guard = RecomputeGuard;
+        let report = crate::media_preview::recompute_all(&state).await;
+        tracing::info!(?report, "blurhash recomputation completed");
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "started" }))).into_response())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/media/quarantined", get(list))
+        .route(
+            "/api/v1/admin/media/recompute-blurhashes",
+            post(recompute_blurhashes),
+        )
         .route("/api/v1/admin/media/{id}/quarantine", post(decide))
 }

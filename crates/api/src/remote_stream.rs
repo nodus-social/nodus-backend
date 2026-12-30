@@ -105,7 +105,7 @@ impl MisskeyChannel {
 }
 
 #[derive(Clone, Debug)]
-enum StreamEvent {
+pub(crate) enum StreamEvent {
     Update(String),
     Delete(String),
 }
@@ -204,11 +204,17 @@ fn idle_grace() -> Duration {
     Duration::from_secs(secs)
 }
 
-struct StreamSubscription {
+pub(crate) struct StreamSubscription {
     host: String,
     channel: MisskeyChannel,
     hub: Arc<HostStream>,
     rx: broadcast::Receiver<StreamEvent>,
+}
+
+impl StreamSubscription {
+    pub(crate) async fn recv(&mut self) -> Result<StreamEvent, broadcast::error::RecvError> {
+        self.rx.recv().await
+    }
 }
 
 impl Drop for StreamSubscription {
@@ -222,7 +228,7 @@ impl Drop for StreamSubscription {
     }
 }
 
-async fn ensure_host_allowed(state: &AppState, host: &str) -> ApiResult<()> {
+pub(crate) async fn ensure_host_allowed(state: &AppState, host: &str) -> ApiResult<()> {
     let pool = state.store().pool();
     if nodus_server_store::pauses::in_force(pool, host)
         .await
@@ -249,7 +255,7 @@ async fn ensure_host_allowed(state: &AppState, host: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn subscribe(
+pub(crate) fn subscribe(
     state: &AppState,
     host: &str,
     channel: MisskeyChannel,

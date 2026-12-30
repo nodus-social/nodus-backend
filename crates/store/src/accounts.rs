@@ -1829,6 +1829,86 @@ pub async fn client_metadata_clear(
     Ok(())
 }
 
+/// Updates profile local refs (`avatar_ref`, `header_ref`) and optional blurhashes
+/// after federating remote profile pictures.
+pub async fn set_profile_refs(
+    pool: &PgPool,
+    id: &str,
+    avatar_ref: Option<&str>,
+    header_ref: Option<&str>,
+    avatar_blurhash: Option<&str>,
+    banner_blurhash: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE account \
+         SET avatar_ref = COALESCE($2, avatar_ref), \
+             header_ref = COALESCE($3, header_ref), \
+             avatar_blurhash = COALESCE($4, avatar_blurhash), \
+             banner_blurhash = COALESCE($5, banner_blurhash), \
+             updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(avatar_ref)
+    .bind(header_ref)
+    .bind(avatar_blurhash)
+    .bind(banner_blurhash)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Lists active accounts that carry an avatar, header, custom emojis, roles, or avatar
+/// decorations, ordered by id for keyset pagination.
+pub async fn list_for_blurhash_recompute(
+    pool: &PgPool,
+    after_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {ACCOUNT_COLUMNS} FROM account \
+         WHERE deleted_at IS NULL \
+           AND (avatar_url IS NOT NULL OR header_url IS NOT NULL \
+                OR avatar_ref IS NOT NULL OR header_ref IS NOT NULL \
+                OR (emojis IS NOT NULL AND emojis <> '[]'::jsonb) \
+                OR (roles IS NOT NULL AND roles <> '[]'::jsonb) \
+                OR (avatar_decorations IS NOT NULL AND avatar_decorations <> '[]'::jsonb)) \
+           AND ($1::text IS NULL OR id > $1) \
+         ORDER BY id ASC \
+         LIMIT $2"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// Unconditionally updates profile blurhash fields when new hashes are supplied.
+pub async fn overwrite_profile_blurhashes(
+    pool: &PgPool,
+    id: &str,
+    avatar_blurhash: Option<&str>,
+    banner_blurhash: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    if avatar_blurhash.is_none() && banner_blurhash.is_none() {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "UPDATE account \
+         SET avatar_blurhash = COALESCE($2, avatar_blurhash), \
+             banner_blurhash = COALESCE($3, banner_blurhash), \
+             updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(avatar_blurhash)
+    .bind(banner_blurhash)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Accounts worth following, for `GET /api/v2/suggestions`.
 ///
 /// This is deliberately a simple query rather than a call into the recommender: a

@@ -47,6 +47,13 @@ pub async fn set(
         reaction.as_str(),
     )
     .await?;
+    crate::federated_media::record_local_reaction_emoji_ref(
+        &state,
+        &auth.0.account.id,
+        &status.id,
+        reaction.as_str(),
+    )
+    .await;
     crate::outbox::deliver_emoji_react(
         &state,
         &auth.0.account.id,

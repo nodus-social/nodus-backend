@@ -10,10 +10,13 @@
 //! - a picture in an account's published banners (`account_style_public.regions` slots);
 //! - a picture in the owner's private client metadata (nested `media_id` values);
 //! - a library cover (`library.cover_media_id`);
-//! - a scheduled post's `media_ids` (stored in `scheduled_status.params`).
+//! - a scheduled post's `media_ids` (stored in `scheduled_status.params`);
+//! - a custom emoji (`custom_emoji.media_id`);
+//! - a live `media_reference` holder (status/reaction emojis, account emojis/role icons/
+//!   avatar decorations, link preview images, custom emojis).
 //!
 //! Remote attachments never count: their bytes live on the peer and their digest is a
-//! synthetic key, so only local uploads are pruned.
+//! synthetic key, so only local uploads and federated media (`remote = false`) are pruned.
 
 use std::collections::HashMap;
 
@@ -45,6 +48,8 @@ pub struct MediaReferences {
     pub private_style: bool,
     /// The library whose cover names this media id, when one does.
     pub library_id: Option<String>,
+    /// True when a custom emoji or live `media_reference` row names this media id.
+    pub asset_referenced: bool,
 }
 
 impl MediaReferences {
@@ -58,6 +63,7 @@ impl MediaReferences {
             || self.published_style
             || self.private_style
             || self.library_id.is_some()
+            || self.asset_referenced
     }
 }
 
@@ -93,7 +99,20 @@ const REFERENCE_COLUMNS: &str = "\
              )) AS private_style, \
     (SELECT l.id FROM library l \
       WHERE l.cover_media_id = m.id \
-      ORDER BY l.created_at ASC, l.id ASC LIMIT 1) AS library_id";
+      ORDER BY l.created_at ASC, l.id ASC LIMIT 1) AS library_id, \
+    (EXISTS (SELECT 1 FROM custom_emoji ce WHERE ce.media_id = m.id) \
+     OR EXISTS (SELECT 1 FROM media_reference mr \
+                 WHERE mr.media_id = m.id \
+                   AND ((mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
+                         AND EXISTS (SELECT 1 FROM status s \
+                                      WHERE s.id = mr.holder_id AND s.deleted_at IS NULL)) \
+                        OR (mr.holder_kind IN ('account_emoji', 'account_role_icon', 'account_decoration') \
+                            AND EXISTS (SELECT 1 FROM account a \
+                                         WHERE a.id = mr.holder_id AND a.deleted_at IS NULL)) \
+                        OR (mr.holder_kind = 'link_preview_image' \
+                            AND EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                         WHERE lpu.url = mr.holder_id)) \
+                        OR mr.holder_kind = 'custom_emoji'))) AS asset_referenced";
 
 /// References for one media row, or `None` when the row does not exist.
 ///
@@ -175,7 +194,7 @@ pub async fn delete_expired_orphans(pool: &PgPool) -> Result<PrunedMedia, sqlx::
          WHERE r.status_id IS NULL AND r.scheduled_id IS NULL \
            AND NOT r.avatar AND NOT r.header \
            AND NOT r.published_style AND NOT r.private_style \
-           AND r.library_id IS NULL \
+           AND r.library_id IS NULL AND NOT r.asset_referenced \
          ORDER BY m.created_at ASC, m.id ASC \
          LIMIT 200 \
          FOR UPDATE OF m SKIP LOCKED"
@@ -200,4 +219,121 @@ pub async fn delete_expired_orphans(pool: &PgPool) -> Result<PrunedMedia, sqlx::
         original_digests,
         variant_digests,
     })
+}
+
+/// Holder kinds recorded in `media_reference`.
+pub const HOLDER_STATUS_EMOJI: &str = "status_emoji";
+pub const HOLDER_STATUS_REACTION_EMOJI: &str = "status_reaction_emoji";
+pub const HOLDER_ACCOUNT_EMOJI: &str = "account_emoji";
+pub const HOLDER_ACCOUNT_ROLE_ICON: &str = "account_role_icon";
+pub const HOLDER_ACCOUNT_DECORATION: &str = "account_decoration";
+pub const HOLDER_LINK_PREVIEW_IMAGE: &str = "link_preview_image";
+pub const HOLDER_CUSTOM_EMOJI: &str = "custom_emoji";
+
+/// Records one `(media_id, holder_kind, holder_id)` reference, ignoring duplicates.
+pub async fn add_media_reference(
+    pool: &PgPool,
+    media_id: &str,
+    holder_kind: &str,
+    holder_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO media_reference (media_id, holder_kind, holder_id) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (media_id, holder_kind, holder_id) DO NOTHING",
+    )
+    .bind(media_id)
+    .bind(holder_kind)
+    .bind(holder_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Replaces all `media_reference` rows owned by `(holder_kind, holder_id)`.
+pub async fn replace_media_references(
+    pool: &PgPool,
+    holder_kind: &str,
+    holder_id: &str,
+    media_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM media_reference WHERE holder_kind = $1 AND holder_id = $2")
+        .bind(holder_kind)
+        .bind(holder_id)
+        .execute(&mut *tx)
+        .await?;
+    if !media_ids.is_empty() {
+        let mut unique: Vec<&str> = media_ids.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        for media_id in unique {
+            sqlx::query(
+                "INSERT INTO media_reference (media_id, holder_kind, holder_id) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (media_id, holder_kind, holder_id) DO NOTHING",
+            )
+            .bind(media_id)
+            .bind(holder_kind)
+            .bind(holder_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Looks up an already-ingested local `media_attachment.id` for `remote_url`.
+pub async fn federated_media_by_url(
+    pool: &PgPool,
+    remote_url: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT f.media_id FROM federated_media_source f \
+         JOIN media_attachment m ON m.id = f.media_id \
+         WHERE f.remote_url = $1 AND NOT m.remote",
+    )
+    .bind(remote_url)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Deletes `media_reference` rows whose holder is no longer live so a single pruning pass
+/// can immediately release the underlying `media_attachment`, `federated_media_source`
+/// (`ON DELETE CASCADE`), and unreferenced disk blobs.
+pub async fn prune_dangling_references(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM media_reference mr \
+         WHERE (mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
+                AND NOT EXISTS (SELECT 1 FROM status s \
+                                 WHERE s.id = mr.holder_id AND s.deleted_at IS NULL)) \
+            OR (mr.holder_kind IN ('account_emoji', 'account_role_icon', 'account_decoration') \
+                AND NOT EXISTS (SELECT 1 FROM account a \
+                                 WHERE a.id = mr.holder_id AND a.deleted_at IS NULL)) \
+            OR (mr.holder_kind = 'link_preview_image' \
+                AND NOT EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                 WHERE lpu.url = mr.holder_id))",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Records the canonical `remote_url -> media_id` mapping.
+pub async fn record_federated_media_source(
+    pool: &PgPool,
+    remote_url: &str,
+    media_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO federated_media_source (remote_url, media_id) \
+         VALUES ($1, $2) \
+         ON CONFLICT (remote_url) DO UPDATE SET media_id = EXCLUDED.media_id",
+    )
+    .bind(remote_url)
+    .bind(media_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

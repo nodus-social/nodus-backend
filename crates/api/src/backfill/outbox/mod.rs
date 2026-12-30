@@ -283,6 +283,7 @@ async fn run_once(
             return outcome.account.remote_outbox_next.is_some();
         }
         if outcome.account.remote_outbox_next.is_none() {
+            crate::client_sync::notify_backfill_done(&format!("account:{account_id}"));
             return false;
         }
     }

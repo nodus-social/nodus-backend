@@ -133,8 +133,8 @@ pub async fn create_user_custom_emoji(
     }
     let host = format!("user:{account_id}");
     let inserted = sqlx::query_as::<_, CustomEmojiRow>(
-        "INSERT INTO custom_emoji (shortcode, host, url, category, visible_in_picker, owner_account_id) \
-         VALUES ($1, $2, $3, $4, true, $5) \
+        "INSERT INTO custom_emoji (shortcode, host, url, category, visible_in_picker, owner_account_id, media_id) \
+         VALUES ($1, $2, $3, $4, true, $5, $6) \
          ON CONFLICT (shortcode, host) DO NOTHING \
          RETURNING shortcode, url, category, visible_in_picker",
     )
@@ -143,6 +143,7 @@ pub async fn create_user_custom_emoji(
     .bind(url)
     .bind(category)
     .bind(account_id)
+    .bind(extract_local_media_id(url))
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = inserted else {
@@ -166,4 +167,93 @@ pub async fn delete_user_custom_emoji(
             .execute(pool)
             .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// Extracts a local media ULID from `/media/{id}` or `https://host/media/{id}`.
+fn extract_local_media_id(url: &str) -> Option<String> {
+    let path = if url.starts_with('/') {
+        url
+    } else {
+        let idx = url.find("/media/")?;
+        &url[idx..]
+    };
+    let rest = path.strip_prefix("/media/")?;
+    let id = rest.split(['/', '?', '#']).next()?;
+    if id.is_empty() || id == "default-avatar.png" {
+        return None;
+    }
+    id.parse::<nodus_server_core::Id>()
+        .ok()
+        .map(|parsed| parsed.to_string())
+}
+
+/// Sets `url` and `media_id` on an existing `custom_emoji` row after federation.
+pub async fn set_custom_emoji_media(
+    pool: &PgPool,
+    shortcode: &str,
+    host: &str,
+    url: &str,
+    media_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE custom_emoji SET url = $3, media_id = $4, updated_at = now() \
+         WHERE shortcode = $1 AND host = $2",
+    )
+    .bind(shortcode)
+    .bind(host)
+    .bind(url)
+    .bind(media_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Looks up `media_id` values for custom emojis matching `shortcodes` visible to
+/// `owner_account_id` (instance emojis with `owner_account_id IS NULL` plus the
+/// account's own personal emojis).
+pub async fn custom_emoji_media_ids_by_shortcodes(
+    pool: &PgPool,
+    shortcodes: &[String],
+    owner_account_id: Option<&str>,
+) -> Result<Vec<String>, sqlx::Error> {
+    if shortcodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT media_id FROM custom_emoji \
+         WHERE media_id IS NOT NULL \
+           AND shortcode = ANY($1) \
+           AND (owner_account_id IS NULL OR ($2::text IS NOT NULL AND owner_account_id = $2))",
+    )
+    .bind(shortcodes)
+    .bind(owner_account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// One `custom_emoji` row selected for backfill federation.
+#[derive(Debug, Clone, FromRow)]
+pub struct CustomEmojiBackfillRow {
+    pub shortcode: String,
+    pub host: String,
+    pub url: String,
+    pub media_id: Option<String>,
+    pub owner_account_id: Option<String>,
+}
+
+/// Lists `custom_emoji` rows for batch federation, ordered by `(shortcode, host)`.
+pub async fn list_custom_emojis_for_federation(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<CustomEmojiBackfillRow>, sqlx::Error> {
+    sqlx::query_as::<_, CustomEmojiBackfillRow>(
+        "SELECT shortcode, host, url, media_id, owner_account_id FROM custom_emoji \
+         ORDER BY shortcode ASC, host ASC \
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
 }

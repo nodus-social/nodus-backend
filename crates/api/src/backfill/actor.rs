@@ -217,6 +217,46 @@ pub(super) async fn fetch_and_store(
             budget,
         )
         .await;
+        let state_bg = state.clone();
+        let row_bg = row.clone();
+        tokio::spawn(async move {
+            let mut emojis = row_bg.emojis.clone();
+            let mut roles = row_bg.roles.clone();
+            let mut decorations = row_bg.avatar_decorations.clone();
+            let assets = crate::federated_media::federate_account_assets(
+                &state_bg,
+                &row_bg.id,
+                row_bg.avatar_url.as_deref(),
+                row_bg.header_url.as_deref(),
+                &mut emojis,
+                &mut roles,
+                &mut decorations,
+            )
+            .await;
+            let pool = state_bg.store().pool();
+            if assets.avatar_ref.is_some()
+                || assets.header_ref.is_some()
+                || assets.avatar_blurhash.is_some()
+                || assets.banner_blurhash.is_some()
+            {
+                let _ = accounts::set_profile_refs(
+                    pool,
+                    &row_bg.id,
+                    assets.avatar_ref.as_deref(),
+                    assets.header_ref.as_deref(),
+                    assets.avatar_blurhash.as_deref(),
+                    assets.banner_blurhash.as_deref(),
+                )
+                .await;
+            }
+            if assets.changed_json {
+                if let Some(uri) = row_bg.uri.as_deref() {
+                    let _ = accounts::set_emojis(pool, uri, &emojis).await;
+                    let _ = accounts::set_roles(pool, uri, &roles).await;
+                    let _ = accounts::set_avatar_decorations(pool, uri, &decorations).await;
+                }
+            }
+        });
     }
     Ok(saved)
 }

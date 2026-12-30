@@ -105,7 +105,105 @@ async fn stored_cards_for_ids(state: &AppState, ids: &[String]) -> RowMap<Value>
                 return RowMap::new();
             }
         };
-    filter_visible_rich_cards(state, cards).await
+    let mut cards = filter_visible_rich_cards(state, cards).await;
+    let instance = state.instance();
+    for card in cards.values_mut() {
+        scrub_external_card_urls(card, instance);
+    }
+    cards
+}
+
+fn scrub_json_url_field(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    blank_with_null: bool,
+    instance: &nodus_server_core::instance::InstanceConfig,
+) {
+    if let Some(Value::String(raw)) = obj.get_mut(key) {
+        if !raw.is_empty() && !crate::federated_media::is_local_url(raw, instance) {
+            if blank_with_null {
+                obj.insert(key.to_owned(), Value::Null);
+            } else {
+                raw.clear();
+            }
+        }
+    }
+}
+
+fn scrub_account_json(account: &mut Value, instance: &nodus_server_core::instance::InstanceConfig) {
+    let Some(obj) = account.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(raw)) = obj.get_mut("avatar") {
+        if !crate::federated_media::is_local_url(raw, instance) {
+            *raw = instance.url("/media/default-avatar.png");
+        }
+    }
+    if let Some(Value::String(raw)) = obj.get_mut("avatar_static") {
+        if !crate::federated_media::is_local_url(raw, instance) {
+            *raw = instance.url("/media/default-avatar.png");
+        }
+    }
+    scrub_json_url_field(obj, "header", false, instance);
+    scrub_json_url_field(obj, "header_static", false, instance);
+    if let Some(Value::Array(emojis)) = obj.get_mut("emojis") {
+        emojis.retain(|emoji| {
+            emoji
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| crate::federated_media::is_local_url(url, instance))
+        });
+    }
+    if let Some(Value::Array(roles)) = obj.get_mut("roles") {
+        for role in roles {
+            if let Some(map) = role.as_object_mut() {
+                scrub_json_url_field(map, "icon_url", true, instance);
+            }
+        }
+    }
+    if let Some(Value::Array(decos)) = obj.get_mut("avatar_decorations") {
+        decos.retain(|deco| {
+            deco.get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| crate::federated_media::is_local_url(url, instance))
+        });
+    }
+}
+
+/// Ensures link preview cards never expose un-federated external media URLs to clients.
+pub(crate) fn scrub_external_card_urls(
+    card: &mut Value,
+    instance: &nodus_server_core::instance::InstanceConfig,
+) {
+    let Some(obj) = card.as_object_mut() else {
+        return;
+    };
+    scrub_json_url_field(obj, "image", true, instance);
+    scrub_json_url_field(obj, "favicon", true, instance);
+    if let Some(account) = obj.get_mut("account") {
+        scrub_account_json(account, instance);
+    }
+    if let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
+        if let Some(account) = status.get_mut("account") {
+            scrub_account_json(account, instance);
+        }
+        if let Some(Value::Array(media)) = status.get_mut("media_attachments") {
+            for item in media {
+                if let Some(map) = item.as_object_mut() {
+                    scrub_json_url_field(map, "url", false, instance);
+                    scrub_json_url_field(map, "preview_url", false, instance);
+                }
+            }
+        }
+        if let Some(Value::Array(emojis)) = status.get_mut("emojis") {
+            emojis.retain(|emoji| {
+                emoji
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| crate::federated_media::is_local_url(url, instance))
+            });
+        }
+    }
 }
 
 /// The embedded target ids named by the rich cards in one read.

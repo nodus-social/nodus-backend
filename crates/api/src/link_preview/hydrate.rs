@@ -123,7 +123,7 @@ pub(super) async fn refresh_cards_for_rows(
             continue;
         }
         attempts += 1;
-        let resolved = resolve::resolve_link(state, &link, &budget).await;
+        let resolved = resolve::resolve_link(state, &row.account_id, &link, &budget).await;
         let old_card = previous
             .as_ref()
             .map(|previous| previous.card.clone())

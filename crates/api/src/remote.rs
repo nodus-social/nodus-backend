@@ -471,15 +471,15 @@ pub(crate) async fn fetch_media_bytes_guarded(state: &AppState, url: &str) -> Op
     fetch_media_bytes_inner(Some(state), url, MEDIA_FETCH_MAX, MEDIA_FETCH_TIMEOUT).await
 }
 
-/// Reads a remote attachment with a caller-supplied byte limit and timeout, charged to
-/// the request-triggered outbound budget.
-pub(crate) async fn fetch_media_bytes_capped(
+/// Reads a remote attachment along with its upstream `Content-Type` header (if sent),
+/// using the SSRF-pinned client, byte limit, timeout, and outbound fetch budget.
+pub(crate) async fn fetch_media_with_type_capped(
     state: &AppState,
     url: &str,
     max_bytes: usize,
     timeout: Duration,
-) -> Option<Vec<u8>> {
-    fetch_media_bytes_inner(Some(state), url, max_bytes, timeout).await
+) -> Option<(Vec<u8>, Option<String>)> {
+    fetch_media_with_type_inner(Some(state), url, max_bytes, timeout).await
 }
 
 async fn fetch_media_bytes_inner(
@@ -488,6 +488,17 @@ async fn fetch_media_bytes_inner(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
+    fetch_media_with_type_inner(state, url, max_bytes, timeout)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn fetch_media_with_type_inner(
+    state: Option<&AppState>,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<(Vec<u8>, Option<String>)> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let _permit = match state {
@@ -501,9 +512,10 @@ async fn fetch_media_bytes_inner(
             return None;
         }
     };
-    let request = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "image/*, video/*, */*;q=0.1");
+    let request = client.get(url).header(
+        reqwest::header::ACCEPT,
+        "image/*, video/*, audio/*, */*;q=0.1",
+    );
     let mut response = match tokio::time::timeout(timeout, request.send()).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -519,6 +531,11 @@ async fn fetch_media_bytes_inner(
         tracing::debug!(%url, status = %response.status(), "media host refused the read");
         return None;
     }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     if response.content_length().unwrap_or(0) > max_bytes as u64 {
         tracing::debug!(%url, "media is larger than the check will read");
         return None;
@@ -543,7 +560,7 @@ async fn fetch_media_bytes_inner(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Some((bytes, content_type))
 }
 
 /// Finds the actor document for `@user@host` through WebFinger.

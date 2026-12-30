@@ -127,7 +127,9 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
             _ = ticker.tick() => {}
             () = wake.notified() => {}
         }
-        runtime::prune_media(&store).await;
+        // Drop expired holders first so a single hourly sweep cascades dangling
+        // `media_reference` rows and frees unreferenced `media_attachment` rows,
+        // `federated_media_source` entries (`ON DELETE CASCADE`), and disk blobs.
         // Account tombstones share this clock: the grace window is checked hourly, and the
         // erasure is idempotent, so a wake-up between ticks costs one empty query.
         match nodus_server_store::accounts::purge_due(store.pool(), 100).await {
@@ -168,6 +170,7 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
                 }
             }
         }
+        runtime::prune_media(&store).await;
         // NSP v1 event log compaction: retain 7 days by default and atomically advance
         // `sync_meta.log_floor_seq` so `410 cursor_expired` stays exact.
         let sync_retention = sync_event_retention_secs();

@@ -1,0 +1,875 @@
+//! First-class federated media ingestion and cross-surface reference tracking.
+//!
+//! Instead of proxying origin servers on every client read, remote attachments, avatars,
+//! headers, custom emojis, role icons, avatar decorations, and link preview images are
+//! fetched once, validated, content-addressed under `<NODUS_MEDIA_DIR>/<digest>`, inserted
+//! into `media_attachment` with `remote = false`, and served locally via `/media/{id}`.
+//!
+//! `federated_media_source` deduplicates repeat references to the same source URL, and
+//! `media_reference` tracks every live non-attachment holder (including posts/reactions
+//! that use an emoji) so orphan pruning keeps referenced media alive.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+
+use nodus_server_core::id::Id;
+use nodus_server_core::instance::InstanceConfig;
+use nodus_server_store::media::{
+    self, MediaRow, HOLDER_ACCOUNT_DECORATION, HOLDER_ACCOUNT_EMOJI, HOLDER_ACCOUNT_ROLE_ICON,
+    HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_EMOJI, HOLDER_STATUS_REACTION_EMOJI,
+};
+
+use crate::state::AppState;
+
+/// Max size for profile images, emojis, role icons, decorations, and preview thumbnails (8 MiB).
+pub(crate) const ASSET_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Max size for federated post image attachments (16 MiB).
+pub(crate) const IMAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Max size for federated post video/audio attachments (32 MiB).
+pub(crate) const VIDEO_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Timeout for one outbound federated media fetch.
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+
+static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+
+fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard {
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = in_flight_map().lock() {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+enum FlightSlot {
+    Leader(InFlightGuard),
+    Follower(Arc<Notify>),
+}
+
+fn acquire_flight(key: &str) -> FlightSlot {
+    let mut map = in_flight_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(key) {
+        return FlightSlot::Follower(Arc::clone(existing));
+    }
+    let notify = Arc::new(Notify::new());
+    map.insert(key.to_owned(), Arc::clone(&notify));
+    FlightSlot::Leader(InFlightGuard {
+        key: key.to_owned(),
+        notify,
+    })
+}
+
+/// Returns `true` when `raw` is a relative path (`/…`) or already matches `instance`'s origin.
+#[must_use]
+pub fn is_local_url(raw: &str, instance: &InstanceConfig) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if let Ok(base) = url::Url::parse(&instance.base_url) {
+        if base.origin().is_tuple() && base.origin() == parsed.origin() {
+            return true;
+        }
+    }
+    parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(&instance.domain))
+}
+
+/// Returns `Some(raw)` only when `raw` is already local to `instance`.
+#[must_use]
+pub fn local_url_opt(raw: Option<&str>, instance: &InstanceConfig) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| is_local_url(value, instance))
+        .map(ToOwned::to_owned)
+}
+
+/// Extracts a local `media_attachment.id` ULID from `/media/{id}` or same-origin URL.
+#[must_use]
+pub fn extract_local_media_id(raw: &str, instance: &InstanceConfig) -> Option<String> {
+    if !is_local_url(raw, instance) {
+        return None;
+    }
+    let path = if raw.starts_with('/') {
+        raw.to_owned()
+    } else {
+        url::Url::parse(raw).ok()?.path().to_owned()
+    };
+    let rest = path.strip_prefix("/media/")?;
+    let id = rest.split(['/', '?', '#']).next()?;
+    if id.is_empty() || id == "default-avatar.png" {
+        return None;
+    }
+    id.parse::<Id>().ok().map(|parsed| parsed.to_string())
+}
+
+/// Extracts unique custom emoji shortcodes (`:name:` or `:name@host:`) from plain text or HTML.
+///
+/// Only shortcodes starting with an ASCII alphanumeric or `_` and containing ASCII
+/// alphanumeric, `_`, or `-` (length `2..=64`) are returned; `http://`, `https://`, and
+/// numeric ratios like `12:30` are naturally ignored.
+#[must_use]
+pub fn extract_shortcodes(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b':' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut valid = true;
+        while j < bytes.len() && bytes[j] != b':' {
+            let b = bytes[j];
+            if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'@' || b == b'.') {
+                valid = false;
+                break;
+            }
+            if j - start > 128 {
+                valid = false;
+                break;
+            }
+            j += 1;
+        }
+        if valid && j < bytes.len() && bytes[j] == b':' && j > start {
+            let raw_inner = &text[start..j];
+            let name = raw_inner.split('@').next().unwrap_or(raw_inner);
+            if name.len() >= 2
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && seen.insert(name.to_owned())
+            {
+                out.push(name.to_owned());
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Validates upstream MIME type or sniffs safe media magic bytes for generic streams.
+///
+/// Rejects active/scriptable formats (`text/html`, `image/svg+xml`, XML, JavaScript).
+fn validate_media_type(header_ct: Option<&str>, bytes: &[u8]) -> Option<String> {
+    let normalized = header_ct
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match normalized.as_str() {
+        "" | "application/octet-stream" | "binary/octet-stream" => {
+            sniff_magic(bytes).map(str::to_owned)
+        }
+        "text/html"
+        | "application/xhtml+xml"
+        | "image/svg+xml"
+        | "text/xml"
+        | "application/xml"
+        | "text/javascript"
+        | "application/javascript" => None,
+        ct if ct.starts_with("image/") || ct.starts_with("video/") || ct.starts_with("audio/") => {
+            Some(ct.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn sniff_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") {
+        if &bytes[8..12] == b"WEBP" {
+            return Some("image/webp");
+        }
+        if &bytes[8..12] == b"WAVE" {
+            return Some("audio/wav");
+        }
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("image/avif");
+        }
+        if brand == b"M4A " || brand == b"M4B " {
+            return Some("audio/mp4");
+        }
+        return Some("video/mp4");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return Some("audio/mpeg");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+async fn write_blob_atomically(root: &Path, digest: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let target = root.join(digest);
+    if tokio::fs::metadata(&target).await.is_ok() {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(root).await?;
+    let staged = root.join(format!(".{digest}.{}.part", Id::new()));
+    if let Err(error) = tokio::fs::write(&staged, bytes).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error);
+    }
+    if let Err(error) = tokio::fs::rename(&staged, &target).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Fetches a remote URL once (with single-flight coalescing, SSRF guard, pause check,
+/// MIME validation, content-addressed disk storage, and BlurHash computation) and returns
+/// its local `media_attachment.id`.
+///
+/// If `remote_url` is already local to `instance`, extracts and returns its ULID with
+/// zero network or DB writes. If `federated_media_source` already has it, returns the
+/// cached `media_id` with zero HTTP.
+pub(crate) async fn ingest_url(
+    state: &AppState,
+    owner_account_id: &str,
+    remote_url: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_local_url(trimmed, state.instance()) {
+        return extract_local_media_id(trimmed, state.instance());
+    }
+
+    let pool = state.store().pool();
+    if let Ok(Some(existing)) = media::federated_media_by_url(pool, trimmed).await {
+        return Some(existing);
+    }
+
+    let parsed = crate::activitypub::validate_remote_url(trimmed).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if nodus_server_store::pauses::in_force(pool, &host)
+        .await
+        .unwrap_or(false)
+    {
+        tracing::debug!(%host, url = %trimmed, "skipping federated media fetch for paused host");
+        return None;
+    }
+
+    let _guard = match acquire_flight(trimmed) {
+        FlightSlot::Leader(guard) => guard,
+        FlightSlot::Follower(notify) => {
+            notify.notified().await;
+            return media::federated_media_by_url(pool, trimmed)
+                .await
+                .ok()
+                .flatten();
+        }
+    };
+
+    // Re-check after winning leadership.
+    if let Ok(Some(existing)) = media::federated_media_by_url(pool, trimmed).await {
+        return Some(existing);
+    }
+
+    let (bytes, header_ct) =
+        crate::remote::fetch_media_with_type_capped(state, trimmed, max_bytes, FETCH_TIMEOUT)
+            .await?;
+    let content_type = validate_media_type(header_ct.as_deref(), &bytes)?;
+    let digest = hex_lower(&Sha256::digest(&bytes));
+    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    let media_root = crate::media::storage_dir();
+    if let Err(error) = write_blob_atomically(&media_root, &digest, &bytes).await {
+        tracing::warn!(%error, %digest, url = %trimmed, "could not store federated media blob");
+        return None;
+    }
+    let preview = crate::media_preview::compute_preview(&content_type, bytes).await;
+    let width = preview
+        .as_ref()
+        .and_then(|p| i32::try_from(p.width).ok())
+        .filter(|w| *w > 0);
+    let height = preview
+        .as_ref()
+        .and_then(|p| i32::try_from(p.height).ok())
+        .filter(|h| *h > 0);
+    let blurhash = preview.as_ref().map(|p| p.blurhash.as_str());
+
+    let media_id = Id::new().to_string();
+    if let Err(error) = media::insert_federated_asset(
+        pool,
+        &media_id,
+        owner_account_id,
+        trimmed,
+        &digest,
+        &content_type,
+        size,
+        width,
+        height,
+        blurhash,
+    )
+    .await
+    {
+        tracing::warn!(%error, url = %trimmed, "could not insert federated media_attachment");
+        return None;
+    }
+    if let Err(error) = media::record_federated_media_source(pool, trimmed, &media_id).await {
+        tracing::debug!(%error, url = %trimmed, "could not record federated_media_source");
+    }
+    Some(media_id)
+}
+
+/// Ingests `remote_url` and records a `media_reference` row for `(holder_kind, holder_id)`.
+pub(crate) async fn ingest_url_and_ref(
+    state: &AppState,
+    owner_account_id: &str,
+    remote_url: &str,
+    max_bytes: usize,
+    holder_kind: &str,
+    holder_id: &str,
+) -> Option<String> {
+    let media_id = ingest_url(state, owner_account_id, remote_url, max_bytes).await?;
+    if let Err(error) =
+        media::add_media_reference(state.store().pool(), &media_id, holder_kind, holder_id).await
+    {
+        tracing::debug!(%error, %media_id, %holder_kind, %holder_id, "could not record media_reference");
+    }
+    Some(media_id)
+}
+
+/// Promotes an existing `remote = true` `media_attachment` row into a local federated row
+/// by fetching its bytes, writing them to `<NODUS_MEDIA_DIR>/<digest>`, computing BlurHash
+/// and dimensions, and setting `remote = false`.
+pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) -> bool {
+    if !row.remote || row.quarantine_state == "quarantined" {
+        return false;
+    }
+    let Some(url) = row.remote_url.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = crate::activitypub::validate_remote_url(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let pool = state.store().pool();
+    if nodus_server_store::pauses::in_force(pool, &host)
+        .await
+        .unwrap_or(false)
+    {
+        tracing::debug!(media = %row.id, %host, "skipping attachment federation for paused host");
+        return false;
+    }
+
+    let max_bytes =
+        if row.content_type.starts_with("video/") || row.content_type.starts_with("audio/") {
+            VIDEO_MAX_BYTES
+        } else {
+            IMAGE_MAX_BYTES
+        };
+    let Some((bytes, header_ct)) =
+        crate::remote::fetch_media_with_type_capped(state, url, max_bytes, FETCH_TIMEOUT).await
+    else {
+        return false;
+    };
+    let Some(content_type) = validate_media_type(header_ct.as_deref(), &bytes) else {
+        tracing::debug!(media = %row.id, %url, header_ct = ?header_ct, "rejected unsupported federated attachment type");
+        return false;
+    };
+    let digest = hex_lower(&Sha256::digest(&bytes));
+    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    let media_root = crate::media::storage_dir();
+    if let Err(error) = write_blob_atomically(&media_root, &digest, &bytes).await {
+        tracing::warn!(%error, media = %row.id, %digest, "could not write federated attachment blob");
+        return false;
+    }
+    let preview = crate::media_preview::compute_preview(&content_type, bytes).await;
+    let width = preview
+        .as_ref()
+        .and_then(|p| i32::try_from(p.width).ok())
+        .filter(|w| *w > 0);
+    let height = preview
+        .as_ref()
+        .and_then(|p| i32::try_from(p.height).ok())
+        .filter(|h| *h > 0);
+    let blurhash = preview.as_ref().map(|p| p.blurhash.as_str());
+
+    if let Err(error) = media::promote_remote_attachment(
+        pool,
+        &row.id,
+        &digest,
+        &content_type,
+        size,
+        width,
+        height,
+        blurhash,
+    )
+    .await
+    {
+        tracing::warn!(%error, media = %row.id, "could not promote remote media_attachment");
+        return false;
+    }
+    let _ = media::record_federated_media_source(pool, url, &row.id).await;
+    true
+}
+
+/// Summary of assets federated for one account.
+#[derive(Debug, Default)]
+pub(crate) struct AccountAssetResult {
+    pub avatar_ref: Option<String>,
+    pub header_ref: Option<String>,
+    pub avatar_blurhash: Option<String>,
+    pub banner_blurhash: Option<String>,
+    pub changed_json: bool,
+}
+
+/// Federates an account's avatar/header URLs and its `emojis`, `roles[].icon_url`, and
+/// `avatar_decorations[].url` JSON arrays in place, recording `media_reference` rows.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn federate_account_assets(
+    state: &AppState,
+    account_id: &str,
+    avatar_url: Option<&str>,
+    header_url: Option<&str>,
+    emojis: &mut Value,
+    roles: &mut Value,
+    decorations: &mut Value,
+) -> AccountAssetResult {
+    let mut result = AccountAssetResult::default();
+    let pool = state.store().pool();
+
+    if let Some(url) = avatar_url.filter(|u| !u.trim().is_empty()) {
+        if let Some(media_id) = ingest_url(state, account_id, url, ASSET_MAX_BYTES).await {
+            result.avatar_blurhash = media::by_id(pool, &media_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.blurhash);
+            result.avatar_ref = Some(media_id);
+        }
+    }
+    if let Some(url) = header_url.filter(|u| !u.trim().is_empty()) {
+        if let Some(media_id) = ingest_url(state, account_id, url, ASSET_MAX_BYTES).await {
+            result.banner_blurhash = media::by_id(pool, &media_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.blurhash);
+            result.header_ref = Some(media_id);
+        }
+    }
+
+    let instance = state.instance();
+
+    // Emojis
+    let mut emoji_refs = Vec::new();
+    if let Some(items) = emojis.as_array_mut() {
+        for item in items {
+            let Some(map) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(raw) = map.get("url").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if let Some(media_id) = ingest_url(state, account_id, &raw, ASSET_MAX_BYTES).await {
+                let local_url = instance.url(&format!("/media/{media_id}"));
+                if raw != local_url {
+                    map.insert("url".to_owned(), Value::String(local_url));
+                    result.changed_json = true;
+                }
+                emoji_refs.push(media_id);
+            }
+        }
+    }
+    let _ =
+        media::replace_media_references(pool, HOLDER_ACCOUNT_EMOJI, account_id, &emoji_refs).await;
+
+    // Roles
+    let mut role_refs = Vec::new();
+    if let Some(items) = roles.as_array_mut() {
+        for item in items {
+            let Some(map) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(raw) = map
+                .get("icon_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if let Some(media_id) = ingest_url(state, account_id, &raw, ASSET_MAX_BYTES).await {
+                let local_url = instance.url(&format!("/media/{media_id}"));
+                if raw != local_url {
+                    map.insert("icon_url".to_owned(), Value::String(local_url));
+                    result.changed_json = true;
+                }
+                if map
+                    .get("icon_blurhash")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    if let Ok(Some(row)) = media::by_id(pool, &media_id).await {
+                        if let Some(hash) = row.blurhash {
+                            map.insert("icon_blurhash".to_owned(), Value::String(hash));
+                            result.changed_json = true;
+                        }
+                    }
+                }
+                role_refs.push(media_id);
+            }
+        }
+    }
+    let _ = media::replace_media_references(pool, HOLDER_ACCOUNT_ROLE_ICON, account_id, &role_refs)
+        .await;
+
+    // Avatar decorations
+    let mut deco_refs = Vec::new();
+    if let Some(items) = decorations.as_array_mut() {
+        for item in items {
+            let Some(map) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(raw) = map.get("url").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if let Some(media_id) = ingest_url(state, account_id, &raw, ASSET_MAX_BYTES).await {
+                let local_url = instance.url(&format!("/media/{media_id}"));
+                if raw != local_url {
+                    map.insert("url".to_owned(), Value::String(local_url));
+                    result.changed_json = true;
+                }
+                deco_refs.push(media_id);
+            }
+        }
+    }
+    let _ =
+        media::replace_media_references(pool, HOLDER_ACCOUNT_DECORATION, account_id, &deco_refs)
+            .await;
+
+    result
+}
+
+/// Parses `:shortcode:` tokens from `texts`, resolves matching `custom_emoji.media_id`
+/// rows visible to `account_id`, and records `media_reference` rows under
+/// `HOLDER_STATUS_EMOJI` so posts using an emoji keep its media referenced.
+pub(crate) async fn record_local_status_emoji_refs(
+    state: &AppState,
+    account_id: &str,
+    status_id: &str,
+    texts: &[&str],
+) {
+    let mut shortcodes = Vec::new();
+    let mut seen = HashSet::new();
+    for text in texts {
+        for code in extract_shortcodes(text) {
+            if seen.insert(code.clone()) {
+                shortcodes.push(code);
+            }
+        }
+    }
+    if shortcodes.is_empty() {
+        return;
+    }
+    let pool = state.store().pool();
+    let Ok(media_ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
+        pool,
+        &shortcodes,
+        Some(account_id),
+    )
+    .await
+    else {
+        return;
+    };
+    for media_id in media_ids {
+        let _ = media::add_media_reference(pool, &media_id, HOLDER_STATUS_EMOJI, status_id).await;
+    }
+}
+
+/// Resolves a reaction's `:shortcode:` key to `custom_emoji.media_id` and records a
+/// `media_reference` under `HOLDER_STATUS_REACTION_EMOJI`.
+pub(crate) async fn record_local_reaction_emoji_ref(
+    state: &AppState,
+    account_id: &str,
+    status_id: &str,
+    reaction: &str,
+) {
+    let shortcodes = extract_shortcodes(reaction);
+    if shortcodes.is_empty() {
+        return;
+    }
+    let pool = state.store().pool();
+    let Ok(media_ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
+        pool,
+        &shortcodes,
+        Some(account_id),
+    )
+    .await
+    else {
+        return;
+    };
+    for media_id in media_ids {
+        let _ =
+            media::add_media_reference(pool, &media_id, HOLDER_STATUS_REACTION_EMOJI, status_id)
+                .await;
+    }
+}
+
+/// Federates all `status_emoji` and `status.remote_reaction_emojis` URLs for `status_id`,
+/// rewriting their stored URLs to `/media/{id}` and updating `media_reference`.
+pub(crate) async fn federate_status_emoji_urls(
+    state: &AppState,
+    owner_account_id: &str,
+    status_id: &str,
+) {
+    let pool = state.store().pool();
+    let instance = state.instance();
+
+    // 1. status_emoji table
+    if let Ok(rows) = nodus_server_store::statuses::emojis_of(pool, status_id).await {
+        let mut refs = Vec::new();
+        for row in rows {
+            if let Some(media_id) =
+                ingest_url(state, owner_account_id, &row.url, ASSET_MAX_BYTES).await
+            {
+                let local_url = instance.url(&format!("/media/{media_id}"));
+                if row.url != local_url {
+                    let _ = sqlx::query(
+                        "UPDATE status_emoji SET url = $3 WHERE status_id = $1 AND shortcode = $2",
+                    )
+                    .bind(status_id)
+                    .bind(&row.shortcode)
+                    .bind(&local_url)
+                    .execute(pool)
+                    .await;
+                }
+                refs.push(media_id);
+            }
+        }
+        let _ = media::replace_media_references(pool, HOLDER_STATUS_EMOJI, status_id, &refs).await;
+    }
+
+    // 2. status.remote_reaction_emojis jsonb map
+    let map_opt: Option<Value> =
+        sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
+            .bind(status_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if let Some(Value::Object(mut map)) = map_opt {
+        let mut changed = false;
+        let mut refs = Vec::new();
+        for value in map.values_mut() {
+            let Some(raw) = value.as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(media_id) = ingest_url(state, owner_account_id, &raw, ASSET_MAX_BYTES).await
+            {
+                let local_url = instance.url(&format!("/media/{media_id}"));
+                if raw != local_url {
+                    *value = Value::String(local_url);
+                    changed = true;
+                }
+                refs.push(media_id);
+            }
+        }
+        if changed {
+            let _ = sqlx::query("UPDATE status SET remote_reaction_emojis = $2 WHERE id = $1")
+                .bind(status_id)
+                .bind(Value::Object(map))
+                .execute(pool)
+                .await;
+        }
+        let _ =
+            media::replace_media_references(pool, HOLDER_STATUS_REACTION_EMOJI, status_id, &refs)
+                .await;
+    }
+}
+
+/// Federates a link preview card's `image` and `favicon` URLs and records
+/// `HOLDER_LINK_PREVIEW_IMAGE` references against `link_url`.
+pub(crate) async fn federate_preview_image_fields(
+    state: &AppState,
+    owner_account_id: &str,
+    link_url: &str,
+    card: &mut Value,
+) -> bool {
+    let Some(obj) = card.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    let instance = state.instance();
+    for key in ["image", "favicon"] {
+        let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Some(media_id) = ingest_url_and_ref(
+            state,
+            owner_account_id,
+            &raw,
+            ASSET_MAX_BYTES,
+            HOLDER_LINK_PREVIEW_IMAGE,
+            link_url,
+        )
+        .await
+        {
+            let local_url = instance.url(&format!("/media/{media_id}"));
+            if raw != local_url {
+                obj.insert(key.to_owned(), Value::String(local_url));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_instance() -> InstanceConfig {
+        InstanceConfig {
+            domain: "nodus.example".to_owned(),
+            base_url: "https://nodus.example".to_owned(),
+            title: "Test".to_owned(),
+            description: String::new(),
+            contact_email: None,
+            api_version: "4.3.0".to_owned(),
+            version: "0.1.0".to_owned(),
+            registrations_open: false,
+        }
+    }
+
+    #[test]
+    fn is_local_url_and_media_id_extraction() {
+        let instance = test_instance();
+        let id = Id::new().to_string();
+        assert!(is_local_url(&format!("/media/{id}"), &instance));
+        assert!(is_local_url(
+            &format!("https://nodus.example/media/{id}/preview"),
+            &instance
+        ));
+        assert!(is_local_url(
+            &format!("https://NODUS.EXAMPLE/media/{id}"),
+            &instance
+        ));
+        assert!(!is_local_url("https://remote.example/a.png", &instance));
+        assert!(!is_local_url("//remote.example/a.png", &instance));
+        assert!(!is_local_url("", &instance));
+        assert_eq!(
+            extract_local_media_id(
+                &format!("https://nodus.example/media/{id}/avatar"),
+                &instance
+            ),
+            Some(id.clone())
+        );
+        assert_eq!(
+            extract_local_media_id(&format!("/media/{id}"), &instance),
+            Some(id)
+        );
+        assert_eq!(
+            extract_local_media_id("/media/default-avatar.png", &instance),
+            None
+        );
+        assert_eq!(
+            extract_local_media_id(
+                "https://remote.example/media/01J00000000000000000000000",
+                &instance
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_shortcodes_finds_custom_emoji_and_ignores_urls_and_times() {
+        let codes = extract_shortcodes(
+            "Hello :blob_cat: and :wave@misskey.test: at 12:30 https://example.com/:x: :a: :blob_cat:",
+        );
+        assert_eq!(codes, vec!["blob_cat".to_owned(), "wave".to_owned()]);
+    }
+
+    #[test]
+    fn validate_media_type_sniffs_safe_bytes_and_rejects_active_content() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+        assert_eq!(
+            validate_media_type(Some("image/png; charset=utf-8"), &png),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(
+            validate_media_type(Some("application/octet-stream"), &png),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(validate_media_type(Some("text/html"), &[]), None);
+        assert_eq!(validate_media_type(Some("image/svg+xml"), &[]), None);
+        assert_eq!(
+            validate_media_type(Some("application/octet-stream"), b"<html>"),
+            None
+        );
+    }
+}

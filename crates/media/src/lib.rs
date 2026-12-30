@@ -642,4 +642,76 @@ mod preview_tests {
     fn a_non_image_is_rejected() {
         assert_eq!(blurhash(b"not an image"), Err(Error::Image));
     }
+
+    #[test]
+    fn blurhash_preserves_color_for_rgb_rgba_and_grayscale_images() {
+        // Vivid RGB red
+        let rgb = image::RgbImage::from_pixel(16, 16, image::Rgb([230, 30, 40]));
+        let mut rgb_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut rgb_png, image::ImageFormat::Png)
+            .expect("rgb png");
+        let rgb_preview = blurhash(rgb_png.into_inner().as_slice()).expect("rgb blurhash");
+        let decoded = blurhash::decode(&rgb_preview.blurhash, 4, 4, 1.0).expect("decode rgb");
+        assert!(
+            decoded[0] > 180,
+            "expected strong red channel, got {:?}",
+            &decoded[..4]
+        );
+        assert!(
+            decoded[1] < 90 && decoded[2] < 90,
+            "expected non-gray RGB, got {:?}",
+            &decoded[..4]
+        );
+
+        // Vivid RGBA blue
+        let rgba = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 60, 235, 255]));
+        let mut rgba_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut rgba_png, image::ImageFormat::Png)
+            .expect("rgba png");
+        let rgba_preview = blurhash(rgba_png.into_inner().as_slice()).expect("rgba blurhash");
+        let decoded = blurhash::decode(&rgba_preview.blurhash, 4, 4, 1.0).expect("decode rgba");
+        assert!(
+            decoded[2] > 180,
+            "expected strong blue channel, got {:?}",
+            &decoded[..4]
+        );
+        assert!(
+            decoded[0] < 90,
+            "expected non-gray RGBA, got {:?}",
+            &decoded[..4]
+        );
+
+        // Vivid two-tone green/magenta image produces distinct components
+        let mut split = image::RgbImage::new(16, 16);
+        for (x, _, pixel) in split.enumerate_pixels_mut() {
+            *pixel = if x < 8 {
+                image::Rgb([20, 220, 50])
+            } else {
+                image::Rgb([210, 20, 200])
+            };
+        }
+        let mut split_jpg = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(split)
+            .write_to(&mut split_jpg, image::ImageFormat::Jpeg)
+            .expect("split jpg");
+        let split_preview = blurhash(split_jpg.into_inner().as_slice()).expect("split blurhash");
+        let decoded = blurhash::decode(&split_preview.blurhash, 8, 4, 1.0).expect("decode split");
+        assert_ne!(
+            &decoded[0..3],
+            &decoded[(7 * 4)..(7 * 4 + 3)],
+            "left and right halves should retain distinct colors"
+        );
+
+        // Grayscale still encodes cleanly without panicking
+        let gray = image::GrayImage::from_pixel(12, 12, image::Luma([140]));
+        let mut gray_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(gray)
+            .write_to(&mut gray_png, image::ImageFormat::Png)
+            .expect("gray png");
+        let gray_preview = blurhash(gray_png.into_inner().as_slice()).expect("gray blurhash");
+        assert_eq!((gray_preview.width, gray_preview.height), (12, 12));
+        assert!((4..=120).contains(&gray_preview.blurhash.len()));
+    }
 }
