@@ -364,16 +364,16 @@ impl AccountDto {
             Some(domain) => format!("{}@{domain}", row.username),
             None => row.username.clone(),
         };
-        let avatar = profile_picture_url(
-            row.avatar_ref.as_deref().unwrap_or(DEFAULT_AVATAR),
-            ProfileSlot::Avatar,
-            instance,
-        );
-        let header = row
-            .header_ref
-            .as_ref()
-            .map(|reference| profile_picture_url(reference, ProfileSlot::Header, instance))
-            .unwrap_or_default();
+        let avatar = match row.avatar_ref.as_deref() {
+            Some(reference) => profile_picture_url(reference, ProfileSlot::Avatar, instance),
+            None => row.avatar_url.clone().unwrap_or_else(|| {
+                profile_picture_url(DEFAULT_AVATAR, ProfileSlot::Avatar, instance)
+            }),
+        };
+        let header = match row.header_ref.as_deref() {
+            Some(reference) => profile_picture_url(reference, ProfileSlot::Header, instance),
+            None => row.header_url.clone().unwrap_or_default(),
+        };
         Self {
             id: row.id.clone(),
             username: row.username.clone(),
