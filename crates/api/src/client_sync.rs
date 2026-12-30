@@ -967,12 +967,8 @@ async fn handle_command(
                     *live_sub = Some(live::subscribe_account(id));
                 }
             }
-            if !active.is_empty()
-                && !send_frame(socket, &ServerSyncFrame::Subscribed { topics: active }).await
-            {
-                return false;
-            }
-            true
+            active.is_empty()
+                || send_frame(socket, &ServerSyncFrame::Subscribed { topics: active }).await
         }
         ClientSyncCommand::Unsubscribe {
             topics: removed_topics,
@@ -983,12 +979,8 @@ async fn handle_command(
                 topics.remove(key);
                 remote_workers.stop(key);
             }
-            if !removed.is_empty()
-                && !send_frame(socket, &ServerSyncFrame::Unsubscribed { topics: removed }).await
-            {
-                return false;
-            }
-            true
+            removed.is_empty()
+                || send_frame(socket, &ServerSyncFrame::Unsubscribed { topics: removed }).await
         }
         ClientSyncCommand::Ping { ts } => send_frame(socket, &ServerSyncFrame::Pong { ts }).await,
         ClientSyncCommand::Pong { .. } => true,
