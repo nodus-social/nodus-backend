@@ -2,14 +2,18 @@
 
 use std::time::Duration;
 
-use nodus_server_sdk::sync::{FilterMode, SyncFilter};
+use nodus_server_sdk::sync::{FilterMode, PayloadTier, SyncFilter};
 
 /// Transport selection for live Level 2 subscriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamTransport {
+    /// Tries `/session` multiplexed WS -> `/stream` WS -> `/stream` SSE -> HTTP `POST /delta`.
     #[default]
-    Sse,
+    Auto,
+    Session,
     WebSocket,
+    Sse,
+    Poll,
 }
 
 /// Optional peer seed parsed from `NODUS_SYNC_PEERS`.
@@ -30,6 +34,12 @@ pub struct ListenerConfig {
     pub seed_peers: Vec<SeedPeer>,
     pub suppress_ap_push: bool,
     pub transport: StreamTransport,
+    pub payload_tier: PayloadTier,
+    pub batch_window_ms: u64,
+    pub credit_frames: u64,
+    pub credit_bytes: u64,
+    pub max_events_per_sec: Option<u64>,
+    pub max_bytes_per_sec: Option<u64>,
     pub reconcile_interval: Duration,
 }
 
@@ -52,14 +62,31 @@ impl ListenerConfig {
         let suppress_ap_push = std::env::var("NODUS_SYNC_SUPPRESS_AP_PUSH").map_or(true, |v| {
             !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO")
         });
-        let transport = match std::env::var("NODUS_SYNC_TRANSPORT")
+        let transport = parse_transport(std::env::var("NODUS_SYNC_TRANSPORT").ok().as_deref());
+        let payload_tier =
+            parse_payload_tier(std::env::var("NODUS_SYNC_PAYLOAD_TIER").ok().as_deref());
+        let batch_window_ms = std::env::var("NODUS_SYNC_BATCH_WINDOW_MS")
             .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("ws" | "websocket") => StreamTransport::WebSocket,
-            _ => StreamTransport::Sse,
-        };
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(250, |v| v.min(10_000));
+        let credit_frames = std::env::var("NODUS_SYNC_CREDIT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(32);
+        let credit_bytes = std::env::var("NODUS_SYNC_CREDIT_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v >= 1_024)
+            .unwrap_or(524_288);
+        let max_events_per_sec = std::env::var("NODUS_SYNC_MAX_EVENTS_PER_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+        let max_bytes_per_sec = std::env::var("NODUS_SYNC_MAX_BYTES_PER_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
         let reconcile_secs = std::env::var("NODUS_SYNC_RECONCILE_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -74,6 +101,12 @@ impl ListenerConfig {
             seed_peers,
             suppress_ap_push,
             transport,
+            payload_tier,
+            batch_window_ms,
+            credit_frames,
+            credit_bytes,
+            max_events_per_sec,
+            max_bytes_per_sec,
             reconcile_interval: Duration::from_secs(reconcile_secs),
         }
     }
@@ -86,6 +119,25 @@ impl ListenerConfig {
             FilterMode::Watch => SyncFilter::default(),
         }
     }
+}
+
+/// Parses `NODUS_SYNC_TRANSPORT` into a [`StreamTransport`], defaulting to [`StreamTransport::Auto`].
+#[must_use]
+pub fn parse_transport(raw: Option<&str>) -> StreamTransport {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("session" | "mux" | "multiplexed") => StreamTransport::Session,
+        Some("ws" | "websocket") => StreamTransport::WebSocket,
+        Some("sse") => StreamTransport::Sse,
+        Some("poll" | "delta") => StreamTransport::Poll,
+        _ => StreamTransport::Auto,
+    }
+}
+
+/// Parses `NODUS_SYNC_PAYLOAD_TIER` into a [`PayloadTier`], defaulting to [`PayloadTier::InlineCompact`].
+#[must_use]
+pub fn parse_payload_tier(raw: Option<&str>) -> PayloadTier {
+    raw.and_then(PayloadTier::parse_str)
+        .unwrap_or(PayloadTier::InlineCompact)
 }
 
 fn load_private_key_pem() -> Option<String> {
@@ -155,5 +207,36 @@ mod tests {
         assert_eq!(peers[0].filter_mode, FilterMode::InstancePublic);
         assert_eq!(peers[1].domain, "peer-b.example");
         assert_eq!(peers[1].filter_mode, FilterMode::Watch);
+    }
+
+    #[test]
+    fn parses_transport_modes_defaulting_to_auto() {
+        assert_eq!(parse_transport(None), StreamTransport::Auto);
+        assert_eq!(parse_transport(Some("auto")), StreamTransport::Auto);
+        assert_eq!(parse_transport(Some("unknown")), StreamTransport::Auto);
+        assert_eq!(parse_transport(Some("session")), StreamTransport::Session);
+        assert_eq!(parse_transport(Some("mux")), StreamTransport::Session);
+        assert_eq!(parse_transport(Some("ws")), StreamTransport::WebSocket);
+        assert_eq!(
+            parse_transport(Some("websocket")),
+            StreamTransport::WebSocket
+        );
+        assert_eq!(parse_transport(Some("sse")), StreamTransport::Sse);
+        assert_eq!(parse_transport(Some("poll")), StreamTransport::Poll);
+        assert_eq!(parse_transport(Some("delta")), StreamTransport::Poll);
+    }
+
+    #[test]
+    fn parses_payload_tiers_defaulting_to_inline_compact() {
+        assert_eq!(parse_payload_tier(None), PayloadTier::InlineCompact);
+        assert_eq!(parse_payload_tier(Some("ref_only")), PayloadTier::RefOnly);
+        assert_eq!(
+            parse_payload_tier(Some("inline_full")),
+            PayloadTier::InlineFull
+        );
+        assert_eq!(
+            parse_payload_tier(Some("invalid")),
+            PayloadTier::InlineCompact
+        );
     }
 }

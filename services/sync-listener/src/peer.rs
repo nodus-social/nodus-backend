@@ -2,24 +2,29 @@
 //!
 //! Handles manifest discovery, Level 1 eventless dedup reconciliation
 //! (`reconcile/buckets` -> `inventory` -> `fetch`), Level 2 lease creation/renewal,
-//! cold-start `snapshot`, live SSE/WS tailing with `GapTracker`, local write batching,
-//! heartbeat drift checks, and jittered exponential backoff.
+//! cold-start `snapshot`, transport fallback ladder (`/session` -> `/stream` WS ->
+//! `/stream` SSE -> HTTP `POST /delta`), live `GapTracker` + ACK/NACK windows,
+//! credit-based flow control, `RelayGuard` validation, `payload_ref` batch fetches,
+//! local write batching, heartbeat drift checks, and jittered exponential backoff.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use nodus_server_sdk::sync::{
-    build_bucket_digests, diff_buckets, diff_inventory, BatchDecision, CreateLeaseRequest,
-    DeltaBatch, DeltaEvent, DeltaRequest, FetchRequest, FilterMode, GapAction, GapNotice,
-    GapTracker, HeartbeatFrame, Lease, PatchLeaseRequest, ReconcileBucketsRequest,
-    ReconcileInventoryRequest, SnapshotRequest, StartFrom, SyncScope, WsServerMessage,
-    DEFAULT_BUCKET_COUNT,
+    build_bucket_digests, decode_ws_frame, diff_buckets, diff_inventory, BatchDecision,
+    CompressionCodec, CreateLeaseRequest, CreditGrant, DeltaBatch, DeltaEvent, DeltaRequest,
+    FetchItemRef, FetchRequest, FilterMode, GapAction, GapNotice, GapTracker, HeartbeatFrame,
+    Lease, PatchLeaseRequest, ReconcileBucketsRequest, ReconcileInventoryRequest, RelayGuard,
+    SnapshotRequest, StartFrom, SyncScope, TransportCaps, WsClientMessage, WsServerMessage,
+    DEFAULT_BUCKET_COUNT, DEFAULT_MIN_COMPRESS_BYTES,
 };
 use nodus_server_store::sync::{self, SubscriptionRow};
 use nodus_server_store::Store;
 use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
 
 use crate::client::{ClientError, SyncClient};
@@ -31,6 +36,35 @@ const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const HEARTBEAT_DRIFT_GRACE: Duration = Duration::from_secs(30);
 const BACKOFF_BASE_SECS: u64 = 2;
 const BACKOFF_CAP_SECS: u64 = 60;
+const MAX_NACK_RANGES: usize = 8;
+
+/// Computes the ordered transport fallback ladder for `mode` given peer `caps`.
+#[must_use]
+pub fn transport_candidates(mode: StreamTransport, caps: &TransportCaps) -> Vec<StreamTransport> {
+    match mode {
+        StreamTransport::Auto => {
+            let mut out = Vec::with_capacity(4);
+            if caps.multiplexed_session && caps.websocket {
+                out.push(StreamTransport::Session);
+            }
+            if caps.websocket {
+                out.push(StreamTransport::WebSocket);
+            }
+            if caps.sse {
+                out.push(StreamTransport::Sse);
+            }
+            out.push(StreamTransport::Poll);
+            out
+        }
+        explicit => vec![explicit],
+    }
+}
+
+/// Returns whether a connection/upgrade error should trigger fallback to the next transport.
+#[must_use]
+pub fn should_fallback_transport(err: &ClientError) -> bool {
+    matches!(err, ClientError::Transport(_) | ClientError::Http { .. })
+}
 
 /// Runs the supervision loop for a single remote peer until cancelled.
 pub async fn run_peer_loop(
@@ -70,6 +104,7 @@ pub async fn run_peer_loop(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_peer_once(
     store: &Store,
     client: &SyncClient,
@@ -149,33 +184,90 @@ async fn run_peer_once(
         .unwrap_or(Duration::from_secs(3600))
         / 2;
     let renew_at = Instant::now() + ttl_half.max(Duration::from_secs(60));
-    match config.transport {
-        StreamTransport::Sse => {
-            tail_sse_stream(
-                store,
-                client,
-                sub,
-                &lease,
-                last_seq,
-                renew_at,
-                manifest.policy.max_fetch_items,
-                reconcile_wake,
-            )
-            .await
+    let candidates = transport_candidates(config.transport, &manifest.transports);
+    let mut last_err: Option<ClientError> = None;
+
+    for (idx, transport) in candidates.iter().copied().enumerate() {
+        let is_last = idx + 1 >= candidates.len();
+        let outcome = match transport {
+            StreamTransport::Session => {
+                tail_session_ws(
+                    store,
+                    client,
+                    config,
+                    sub,
+                    &lease,
+                    &mut last_seq,
+                    renew_at,
+                    manifest.policy.max_fetch_items,
+                    reconcile_wake,
+                )
+                .await
+            }
+            StreamTransport::WebSocket => {
+                tail_ws_stream(
+                    store,
+                    client,
+                    config,
+                    sub,
+                    &lease,
+                    &mut last_seq,
+                    renew_at,
+                    manifest.policy.max_fetch_items,
+                    reconcile_wake,
+                )
+                .await
+            }
+            StreamTransport::Sse => {
+                tail_sse_stream(
+                    store,
+                    client,
+                    config,
+                    sub,
+                    &lease,
+                    &mut last_seq,
+                    renew_at,
+                    manifest.policy.max_fetch_items,
+                    reconcile_wake,
+                )
+                .await
+            }
+            StreamTransport::Poll => {
+                tail_poll_loop(
+                    store,
+                    client,
+                    config,
+                    sub,
+                    &lease,
+                    &mut last_seq,
+                    renew_at,
+                    manifest.policy.max_fetch_items,
+                    reconcile_wake,
+                )
+                .await
+            }
+            StreamTransport::Auto => unreachable!("transport_candidates expands Auto"),
+        };
+
+        sub.last_applied_seq = i64::try_from(last_seq).unwrap_or(i64::MAX);
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(err) if !is_last && should_fallback_transport(&err) => {
+                warn!(
+                    peer = %sub.peer_domain,
+                    ?transport,
+                    %err,
+                    "sync transport failed; falling back to next candidate"
+                );
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
         }
-        StreamTransport::WebSocket => {
-            tail_ws_stream(
-                store,
-                client,
-                sub,
-                &lease,
-                last_seq,
-                renew_at,
-                manifest.policy.max_fetch_items,
-                reconcile_wake,
-            )
-            .await
-        }
+    }
+
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -192,6 +284,10 @@ async fn ensure_lease(
         if should_renew {
             let patch = PatchLeaseRequest {
                 requested_ttl_secs: Some(86_400),
+                batch_window_ms: Some(config.batch_window_ms),
+                payload_tier: Some(config.payload_tier),
+                max_events_per_sec: config.max_events_per_sec,
+                max_bytes_per_sec: config.max_bytes_per_sec,
                 ..PatchLeaseRequest::default()
             };
             match client.patch_lease(&sub.base_url, existing_id, &patch).await {
@@ -217,7 +313,7 @@ async fn ensure_lease(
         requested_scopes: SyncScope::ALL.to_vec(),
         filter: sub.filter.clone(),
         requested_ttl_secs: Some(86_400),
-        batch_window_ms: Some(0),
+        batch_window_ms: Some(config.batch_window_ms),
         suppress_ap_push: sub.suppress_ap_push && config.suppress_ap_push,
         start_from: if sub.last_applied_seq > 0 {
             StartFrom::Seq(u64::try_from(sub.last_applied_seq).unwrap_or(0))
@@ -226,6 +322,10 @@ async fn ensure_lease(
         } else {
             StartFrom::Now
         },
+        payload_tier: config.payload_tier,
+        max_inline_bytes: None,
+        max_events_per_sec: config.max_events_per_sec,
+        max_bytes_per_sec: config.max_bytes_per_sec,
     };
     let lease = client.create_lease(&sub.base_url, &req).await?;
     sub.lease_id = Some(lease.lease_id.clone());
@@ -311,6 +411,9 @@ fn snapshot_item_to_event(
         origin_host,
         version,
         payload,
+        payload_ref: None,
+        relay: None,
+        idempotency_key: None,
     })
 }
 
@@ -435,43 +538,445 @@ pub async fn reconcile_peer_dedup(
     Ok(reconcile_seq)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn tail_sse_stream(
+#[allow(clippy::too_many_arguments)]
+async fn tail_session_ws(
     store: &Store,
     client: &SyncClient,
+    config: &ListenerConfig,
     sub: &mut SubscriptionRow,
     lease: &Lease,
-    start_seq: u64,
+    last_seq: &mut u64,
     renew_at: Instant,
     max_fetch_items: usize,
     reconcile_wake: &Arc<Notify>,
 ) -> Result<(), ClientError> {
-    let resp = client
-        .open_sse_stream(&sub.base_url, &lease.lease_id, start_seq)
+    let ws = client.open_session_ws(&sub.base_url).await?;
+    drive_ws_stream(
+        ws,
+        true,
+        store,
+        client,
+        config,
+        sub,
+        lease,
+        last_seq,
+        renew_at,
+        max_fetch_items,
+        reconcile_wake,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn tail_ws_stream(
+    store: &Store,
+    client: &SyncClient,
+    config: &ListenerConfig,
+    sub: &mut SubscriptionRow,
+    lease: &Lease,
+    last_seq: &mut u64,
+    renew_at: Instant,
+    max_fetch_items: usize,
+    reconcile_wake: &Arc<Notify>,
+) -> Result<(), ClientError> {
+    let ws = client
+        .open_ws_stream(&sub.base_url, &lease.lease_id, *last_seq)
         .await?;
-    let mut bytes_stream = resp.bytes_stream();
-    let mut parser = SseParser::new();
-    let mut tracker = GapTracker::new(start_seq, 64);
+    drive_ws_stream(
+        ws,
+        false,
+        store,
+        client,
+        config,
+        sub,
+        lease,
+        last_seq,
+        renew_at,
+        max_fetch_items,
+        reconcile_wake,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn drive_ws_stream(
+    mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    is_session: bool,
+    store: &Store,
+    client: &SyncClient,
+    config: &ListenerConfig,
+    sub: &mut SubscriptionRow,
+    lease: &Lease,
+    last_seq: &mut u64,
+    renew_at: Instant,
+    max_fetch_items: usize,
+    reconcile_wake: &Arc<Notify>,
+) -> Result<(), ClientError> {
+    let hello = WsClientMessage::Hello {
+        encodings: vec![
+            CompressionCodec::Zstd,
+            CompressionCodec::Gzip,
+            CompressionCodec::Identity,
+        ],
+        min_compress_bytes: DEFAULT_MIN_COMPRESS_BYTES,
+    };
+    send_ws_client_msg(&mut ws, &hello).await?;
+
+    if is_session {
+        let attach = WsClientMessage::AttachLease {
+            lease_id: lease.lease_id.clone(),
+            after_seq: *last_seq,
+            credit_frames: config.credit_frames,
+            credit_bytes: config.credit_bytes,
+        };
+        send_ws_client_msg(&mut ws, &attach).await?;
+    }
+
+    let mut tracker = GapTracker::new(*last_seq, 64);
+    let mut relay_guard = RelayGuard::new(&config.domain, 1024);
     let mut write_buf: Vec<DeltaEvent> = Vec::with_capacity(MAX_WRITE_BATCH);
     let mut flush_tick = tokio::time::interval(WRITE_FLUSH_INTERVAL);
-    let mut drift_since: Option<Instant> = None;
+    let mut last_acked_seq = *last_seq;
+    let mut pending_credit_frames: u64 = 0;
+    let mut pending_credit_bytes: u64 = 0;
+    let frame_replenish_threshold = (config.credit_frames / 2).max(1);
+    let byte_replenish_threshold = (config.credit_bytes / 2).max(1_024);
 
     loop {
         if Instant::now() >= renew_at {
             flush_write_buf(
                 store,
+                client,
                 sub,
                 lease,
                 &mut write_buf,
+                &mut relay_guard,
                 tracker.last_applied_seq(),
+                max_fetch_items,
             )
             .await;
+            let ack = WsClientMessage::AckWindow {
+                ack: tracker.build_ack_window(&lease.lease_id, MAX_NACK_RANGES),
+            };
+            let _ = send_ws_client_msg(&mut ws, &ack).await;
+            *last_seq = tracker.last_applied_seq();
+            return Ok(());
+        }
+        tokio::select! {
+            msg = ws.next() => {
+                let Some(Ok(raw_msg)) = msg else {
+                    flush_write_buf(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        tracker.last_applied_seq(),
+                        max_fetch_items,
+                    )
+                    .await;
+                    *last_seq = tracker.last_applied_seq();
+                    return Ok(());
+                };
+                if matches!(raw_msg, WsMessage::Close(_)) {
+                    flush_write_buf(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        tracker.last_applied_seq(),
+                        max_fetch_items,
+                    )
+                    .await;
+                    *last_seq = tracker.last_applied_seq();
+                    return Ok(());
+                }
+                let Some(decoded) = decode_incoming_ws(raw_msg) else {
+                    continue;
+                };
+                let frame = match decoded {
+                    Ok(f) => f,
+                    Err(err) => {
+                        warn!(peer = %sub.peer_domain, %err, "failed decoding WS frame");
+                        continue;
+                    }
+                };
+                match frame {
+                    WsServerMessage::Welcome { encoding, min_compress_bytes } => {
+                        debug!(peer = %sub.peer_domain, ?encoding, min_compress_bytes, "WS codec negotiated");
+                    }
+                    WsServerMessage::LeaseAttached { lease_id, cursor_seq, head_seq } => {
+                        debug!(peer = %sub.peer_domain, %lease_id, cursor_seq, head_seq, "WS session lease attached");
+                    }
+                    WsServerMessage::LeaseDetached { lease_id } => {
+                        debug!(peer = %sub.peer_domain, %lease_id, "WS session lease detached");
+                        flush_write_buf(
+                            store,
+                            client,
+                            sub,
+                            lease,
+                            &mut write_buf,
+                            &mut relay_guard,
+                            tracker.last_applied_seq(),
+                            max_fetch_items,
+                        )
+                        .await;
+                        *last_seq = tracker.last_applied_seq();
+                        return Ok(());
+                    }
+                    WsServerMessage::Batch { batch } => {
+                        let wire_bytes = batch.wire_bytes.unwrap_or(128);
+                        handle_live_batch(
+                            store,
+                            client,
+                            sub,
+                            lease,
+                            &mut tracker,
+                            &mut write_buf,
+                            &mut relay_guard,
+                            batch,
+                            max_fetch_items,
+                        )
+                        .await?;
+                        *last_seq = tracker.last_applied_seq();
+                        if is_session {
+                            pending_credit_frames = pending_credit_frames.saturating_add(1);
+                            pending_credit_bytes = pending_credit_bytes.saturating_add(wire_bytes);
+                            if pending_credit_frames >= frame_replenish_threshold
+                                || pending_credit_bytes >= byte_replenish_threshold
+                            {
+                                let credit = WsClientMessage::Credit {
+                                    grant: CreditGrant {
+                                        lease_id: lease.lease_id.clone(),
+                                        add_frames: pending_credit_frames,
+                                        add_bytes: pending_credit_bytes,
+                                        max_rate_events_per_sec: config.max_events_per_sec,
+                                    },
+                                };
+                                send_ws_client_msg(&mut ws, &credit).await?;
+                                pending_credit_frames = 0;
+                                pending_credit_bytes = 0;
+                            }
+                        }
+                    }
+                    WsServerMessage::NackBatch { batch } => {
+                        let wire_bytes = batch.wire_bytes.unwrap_or(128);
+                        apply_nack_batch(
+                            store,
+                            client,
+                            sub,
+                            lease,
+                            &mut tracker,
+                            &mut write_buf,
+                            &mut relay_guard,
+                            batch,
+                            max_fetch_items,
+                        )
+                        .await;
+                        *last_seq = tracker.last_applied_seq();
+                        if is_session {
+                            pending_credit_frames = pending_credit_frames.saturating_add(1);
+                            pending_credit_bytes = pending_credit_bytes.saturating_add(wire_bytes);
+                        }
+                    }
+                    WsServerMessage::Paused { lease_id, head_seq, reason } => {
+                        debug!(peer = %sub.peer_domain, %lease_id, head_seq, %reason, "WS lease paused; flushing and granting credit");
+                        flush_write_buf(
+                            store,
+                            client,
+                            sub,
+                            lease,
+                            &mut write_buf,
+                            &mut relay_guard,
+                            tracker.last_applied_seq(),
+                            max_fetch_items,
+                        )
+                        .await;
+                        *last_seq = tracker.last_applied_seq();
+                        if is_session {
+                            let credit = WsClientMessage::Credit {
+                                grant: CreditGrant {
+                                    lease_id: lease.lease_id.clone(),
+                                    add_frames: config.credit_frames,
+                                    add_bytes: config.credit_bytes,
+                                    max_rate_events_per_sec: config.max_events_per_sec,
+                                },
+                            };
+                            send_ws_client_msg(&mut ws, &credit).await?;
+                            pending_credit_frames = 0;
+                            pending_credit_bytes = 0;
+                        }
+                    }
+                    WsServerMessage::Gap { notice } => {
+                        handle_gap_notice(
+                            store,
+                            client,
+                            sub,
+                            lease,
+                            &mut tracker,
+                            &mut write_buf,
+                            &mut relay_guard,
+                            notice,
+                            max_fetch_items,
+                        )
+                        .await?;
+                        *last_seq = tracker.last_applied_seq();
+                        let ack = WsClientMessage::AckWindow {
+                            ack: tracker.build_ack_window(&lease.lease_id, MAX_NACK_RANGES),
+                        };
+                        send_ws_client_msg(&mut ws, &ack).await?;
+                        last_acked_seq = tracker.last_applied_seq();
+                    }
+                    WsServerMessage::Heartbeat { .. } | WsServerMessage::Pong { .. } => {}
+                    WsServerMessage::Error { error } => {
+                        warn!(peer = %sub.peer_domain, ?error.code, %error.error, "WS server error");
+                        *last_seq = tracker.last_applied_seq();
+                        return Ok(());
+                    }
+                }
+            }
+            _ = flush_tick.tick() => {
+                if !write_buf.is_empty() {
+                    flush_write_buf(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        tracker.last_applied_seq(),
+                        max_fetch_items,
+                    )
+                    .await;
+                }
+                let ack = tracker.build_ack_window(&lease.lease_id, MAX_NACK_RANGES);
+                if ack.ack_through_seq > last_acked_seq || !ack.nack_ranges.is_empty() {
+                    last_acked_seq = ack.ack_through_seq;
+                    *last_seq = ack.ack_through_seq;
+                    let msg = WsClientMessage::AckWindow { ack };
+                    let _ = send_ws_client_msg(&mut ws, &msg).await;
+                }
+            }
+            () = reconcile_wake.notified() => {
+                flush_write_buf(
+                    store,
+                    client,
+                    sub,
+                    lease,
+                    &mut write_buf,
+                    &mut relay_guard,
+                    tracker.last_applied_seq(),
+                    max_fetch_items,
+                )
+                .await;
+                let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
+                tracker.set_watermark(rec_seq);
+                *last_seq = rec_seq;
+            }
+        }
+    }
+}
+
+/// Decodes an incoming WebSocket text or tagged binary frame into a [`WsServerMessage`].
+fn decode_incoming_ws(msg: WsMessage) -> Option<Result<WsServerMessage, String>> {
+    match msg {
+        WsMessage::Text(text) => {
+            Some(serde_json::from_str::<WsServerMessage>(&text).map_err(|e| e.to_string()))
+        }
+        WsMessage::Binary(bin) => {
+            let (_, raw) = match decode_ws_frame(&bin) {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            Some(serde_json::from_slice::<WsServerMessage>(&raw).map_err(|e| e.to_string()))
+        }
+        _ => None,
+    }
+}
+
+async fn send_ws_client_msg(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    msg: &WsClientMessage,
+) -> Result<(), ClientError> {
+    let text = serde_json::to_string(msg).map_err(|e| ClientError::Transport(e.to_string()))?;
+    ws.send(WsMessage::Text(text.into()))
+        .await
+        .map_err(|e| ClientError::Transport(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn tail_sse_stream(
+    store: &Store,
+    client: &SyncClient,
+    config: &ListenerConfig,
+    sub: &mut SubscriptionRow,
+    lease: &Lease,
+    last_seq: &mut u64,
+    renew_at: Instant,
+    max_fetch_items: usize,
+    reconcile_wake: &Arc<Notify>,
+) -> Result<(), ClientError> {
+    let resp = client
+        .open_sse_stream(&sub.base_url, &lease.lease_id, *last_seq)
+        .await?;
+    let mut bytes_stream = resp.bytes_stream();
+    let mut parser = SseParser::new();
+    let mut tracker = GapTracker::new(*last_seq, 64);
+    let mut relay_guard = RelayGuard::new(&config.domain, 1024);
+    let mut write_buf: Vec<DeltaEvent> = Vec::with_capacity(MAX_WRITE_BATCH);
+    let mut flush_tick = tokio::time::interval(WRITE_FLUSH_INTERVAL);
+    let mut drift_since: Option<Instant> = None;
+    let mut last_acked_seq = *last_seq;
+
+    loop {
+        if Instant::now() >= renew_at {
+            flush_write_buf(
+                store,
+                client,
+                sub,
+                lease,
+                &mut write_buf,
+                &mut relay_guard,
+                tracker.last_applied_seq(),
+                max_fetch_items,
+            )
+            .await;
+            let _ = send_sse_ack_window(
+                store,
+                client,
+                sub,
+                lease,
+                &mut tracker,
+                &mut write_buf,
+                &mut relay_guard,
+                max_fetch_items,
+            )
+            .await;
+            *last_seq = tracker.last_applied_seq();
             return Ok(());
         }
         tokio::select! {
             chunk = bytes_stream.next() => {
                 let Some(chunk) = chunk else {
-                    flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
+                    flush_write_buf(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        tracker.last_applied_seq(),
+                        max_fetch_items,
+                    )
+                    .await;
+                    *last_seq = tracker.last_applied_seq();
                     return Ok(());
                 };
                 let bytes = chunk.map_err(|e| ClientError::Transport(e.to_string()))?;
@@ -488,10 +993,12 @@ async fn tail_sse_stream(
                                     lease,
                                     &mut tracker,
                                     &mut write_buf,
+                                    &mut relay_guard,
                                     batch,
                                     max_fetch_items,
                                 )
                                 .await?;
+                                *last_seq = tracker.last_applied_seq();
                             }
                         }
                         "gap" => {
@@ -503,10 +1010,24 @@ async fn tail_sse_stream(
                                     lease,
                                     &mut tracker,
                                     &mut write_buf,
+                                    &mut relay_guard,
                                     notice,
                                     max_fetch_items,
                                 )
                                 .await?;
+                                send_sse_ack_window(
+                                    store,
+                                    client,
+                                    sub,
+                                    lease,
+                                    &mut tracker,
+                                    &mut write_buf,
+                                    &mut relay_guard,
+                                    max_fetch_items,
+                                )
+                                .await?;
+                                last_acked_seq = tracker.last_applied_seq();
+                                *last_seq = last_acked_seq;
                             }
                         }
                         "heartbeat" => {
@@ -524,6 +1045,7 @@ async fn tail_sse_stream(
                                         )
                                         .await?;
                                         tracker.set_watermark(caught);
+                                        *last_seq = caught;
                                         drift_since = None;
                                     }
                                 } else {
@@ -537,102 +1059,186 @@ async fn tail_sse_stream(
             }
             _ = flush_tick.tick() => {
                 if !write_buf.is_empty() {
-                    flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
+                    flush_write_buf(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        tracker.last_applied_seq(),
+                        max_fetch_items,
+                    )
+                    .await;
+                }
+                if tracker.last_applied_seq() > last_acked_seq || tracker.buffered_len() > 0 {
+                    send_sse_ack_window(
+                        store,
+                        client,
+                        sub,
+                        lease,
+                        &mut tracker,
+                        &mut write_buf,
+                        &mut relay_guard,
+                        max_fetch_items,
+                    )
+                    .await?;
+                    last_acked_seq = tracker.last_applied_seq();
+                    *last_seq = last_acked_seq;
                 }
             }
             () = reconcile_wake.notified() => {
-                flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
+                flush_write_buf(
+                    store,
+                    client,
+                    sub,
+                    lease,
+                    &mut write_buf,
+                    &mut relay_guard,
+                    tracker.last_applied_seq(),
+                    max_fetch_items,
+                )
+                .await;
                 let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
                 tracker.set_watermark(rec_seq);
+                *last_seq = rec_seq;
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tail_ws_stream(
+async fn tail_poll_loop(
     store: &Store,
     client: &SyncClient,
+    config: &ListenerConfig,
     sub: &mut SubscriptionRow,
     lease: &Lease,
-    start_seq: u64,
+    last_seq: &mut u64,
     renew_at: Instant,
     max_fetch_items: usize,
     reconcile_wake: &Arc<Notify>,
 ) -> Result<(), ClientError> {
-    let mut ws = client
-        .open_ws_stream(&sub.base_url, &lease.lease_id, start_seq)
-        .await?;
-    let mut tracker = GapTracker::new(start_seq, 64);
-    let mut write_buf: Vec<DeltaEvent> = Vec::with_capacity(MAX_WRITE_BATCH);
-    let mut flush_tick = tokio::time::interval(WRITE_FLUSH_INTERVAL);
-
+    let poll_interval = Duration::from_millis(config.batch_window_ms.clamp(250, 5_000));
     loop {
         if Instant::now() >= renew_at {
-            flush_write_buf(
-                store,
-                sub,
-                lease,
-                &mut write_buf,
-                tracker.last_applied_seq(),
-            )
-            .await;
             return Ok(());
         }
-        tokio::select! {
-            msg = ws.next() => {
-                let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = msg else {
-                    flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
-                    return Ok(());
-                };
-                if let Ok(frame) = serde_json::from_str::<WsServerMessage>(&text) {
-                    match frame {
-                        WsServerMessage::Batch { batch } => {
-                            handle_live_batch(
-                                store,
-                                client,
-                                sub,
-                                lease,
-                                &mut tracker,
-                                &mut write_buf,
-                                batch,
-                                max_fetch_items,
-                            )
-                            .await?;
-                        }
-                        WsServerMessage::Gap { notice } => {
-                            handle_gap_notice(
-                                store,
-                                client,
-                                sub,
-                                lease,
-                                &mut tracker,
-                                &mut write_buf,
-                                notice,
-                                max_fetch_items,
-                            )
-                            .await?;
-                        }
-                        WsServerMessage::Heartbeat { .. } | WsServerMessage::Pong { .. } => {}
-                        WsServerMessage::Error { error } => {
-                            warn!(peer = %sub.peer_domain, ?error.code, "WS server error");
-                            return Ok(());
-                        }
-                    }
+        match catch_up_delta(store, client, sub, &lease.lease_id, *last_seq, None).await {
+            Ok(new_seq) => {
+                if new_seq > *last_seq {
+                    *last_seq = new_seq;
+                    let _ = sync::update_subscription_progress(
+                        store.pool(),
+                        &sub.peer_domain,
+                        "poll",
+                        Some(&lease.lease_id),
+                        &lease.granted_scopes,
+                        Some(lease.expires_at),
+                        new_seq,
+                        false,
+                    )
+                    .await;
                 }
             }
-            _ = flush_tick.tick() => {
-                if !write_buf.is_empty() {
-                    flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
-                }
-            }
-            () = reconcile_wake.notified() => {
-                flush_write_buf(store, sub, lease, &mut write_buf, tracker.last_applied_seq()).await;
+            Err(ClientError::CursorExpired { .. }) => {
                 let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
-                tracker.set_watermark(rec_seq);
+                *last_seq =
+                    catch_up_delta(store, client, sub, &lease.lease_id, rec_seq, None).await?;
+            }
+            Err(ClientError::LeaseExpired) => {
+                sub.lease_id = None;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(poll_interval) => {}
+            () = reconcile_wake.notified() => {
+                let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
+                *last_seq = rec_seq;
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_sse_ack_window(
+    store: &Store,
+    client: &SyncClient,
+    sub: &SubscriptionRow,
+    lease: &Lease,
+    tracker: &mut GapTracker,
+    write_buf: &mut Vec<DeltaEvent>,
+    relay_guard: &mut RelayGuard,
+    max_fetch_items: usize,
+) -> Result<(), ClientError> {
+    let ack = tracker.build_ack_window(&lease.lease_id, MAX_NACK_RANGES);
+    match client.ack_window(&sub.base_url, &ack).await {
+        Ok(resp) => {
+            for batch in resp.nack_batches {
+                apply_nack_batch(
+                    store,
+                    client,
+                    sub,
+                    lease,
+                    tracker,
+                    write_buf,
+                    relay_guard,
+                    batch,
+                    max_fetch_items,
+                )
+                .await;
+            }
+            if let Some(gap) = resp.gap {
+                if gap.action == GapAction::Reconcile {
+                    let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
+                    tracker.set_watermark(rec_seq);
+                }
+            }
+            Ok(())
+        }
+        Err(ClientError::LeaseExpired) => Err(ClientError::LeaseExpired),
+        Err(ClientError::Http {
+            status: reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            ..
+        }) => Ok(()),
+        Err(err) => {
+            debug!(peer = %sub.peer_domain, %err, "SSE ack_window failed");
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_nack_batch(
+    store: &Store,
+    client: &SyncClient,
+    sub: &SubscriptionRow,
+    lease: &Lease,
+    tracker: &mut GapTracker,
+    write_buf: &mut Vec<DeltaEvent>,
+    relay_guard: &mut RelayGuard,
+    batch: DeltaBatch,
+    max_fetch_items: usize,
+) {
+    let to_seq = batch.to_seq;
+    write_buf.extend(batch.events);
+    let ready = tracker.complete_delta(to_seq);
+    for b in ready {
+        write_buf.extend(b.events);
+    }
+    flush_write_buf(
+        store,
+        client,
+        sub,
+        lease,
+        write_buf,
+        relay_guard,
+        tracker.last_applied_seq(),
+        max_fetch_items,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,6 +1249,7 @@ async fn handle_live_batch(
     lease: &Lease,
     tracker: &mut GapTracker,
     write_buf: &mut Vec<DeltaEvent>,
+    relay_guard: &mut RelayGuard,
     batch: DeltaBatch,
     max_fetch_items: usize,
 ) -> Result<(), ClientError> {
@@ -651,14 +1258,34 @@ async fn handle_live_batch(
         BatchDecision::ApplyNow(b) => {
             write_buf.extend(b.events);
             if write_buf.len() >= MAX_WRITE_BATCH {
-                flush_write_buf(store, sub, lease, write_buf, tracker.last_applied_seq()).await;
+                flush_write_buf(
+                    store,
+                    client,
+                    sub,
+                    lease,
+                    write_buf,
+                    relay_guard,
+                    tracker.last_applied_seq(),
+                    max_fetch_items,
+                )
+                .await;
             }
         }
         BatchDecision::NeedDelta {
             after_seq,
             up_to_seq,
         } => {
-            flush_write_buf(store, sub, lease, write_buf, after_seq).await;
+            flush_write_buf(
+                store,
+                client,
+                sub,
+                lease,
+                write_buf,
+                relay_guard,
+                after_seq,
+                max_fetch_items,
+            )
+            .await;
             let caught = catch_up_delta(
                 store,
                 client,
@@ -672,10 +1299,30 @@ async fn handle_live_batch(
             for b in ready {
                 write_buf.extend(b.events);
             }
-            flush_write_buf(store, sub, lease, write_buf, tracker.last_applied_seq()).await;
+            flush_write_buf(
+                store,
+                client,
+                sub,
+                lease,
+                write_buf,
+                relay_guard,
+                tracker.last_applied_seq(),
+                max_fetch_items,
+            )
+            .await;
         }
         BatchDecision::BufferOverflowReconcile => {
-            flush_write_buf(store, sub, lease, write_buf, tracker.last_applied_seq()).await;
+            flush_write_buf(
+                store,
+                client,
+                sub,
+                lease,
+                write_buf,
+                relay_guard,
+                tracker.last_applied_seq(),
+                max_fetch_items,
+            )
+            .await;
             let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
             tracker.set_watermark(rec_seq);
         }
@@ -691,10 +1338,21 @@ async fn handle_gap_notice(
     lease: &Lease,
     tracker: &mut GapTracker,
     write_buf: &mut Vec<DeltaEvent>,
+    relay_guard: &mut RelayGuard,
     notice: GapNotice,
     max_fetch_items: usize,
 ) -> Result<(), ClientError> {
-    flush_write_buf(store, sub, lease, write_buf, tracker.last_applied_seq()).await;
+    flush_write_buf(
+        store,
+        client,
+        sub,
+        lease,
+        write_buf,
+        relay_guard,
+        tracker.last_applied_seq(),
+        max_fetch_items,
+    )
+    .await;
     match notice.action {
         GapAction::PullDelta => {
             let caught = catch_up_delta(
@@ -710,7 +1368,17 @@ async fn handle_gap_notice(
             for b in ready {
                 write_buf.extend(b.events);
             }
-            flush_write_buf(store, sub, lease, write_buf, tracker.last_applied_seq()).await;
+            flush_write_buf(
+                store,
+                client,
+                sub,
+                lease,
+                write_buf,
+                relay_guard,
+                tracker.last_applied_seq(),
+                max_fetch_items,
+            )
+            .await;
         }
         GapAction::Reconcile => {
             let rec_seq = reconcile_peer_dedup(store, client, sub, max_fetch_items).await?;
@@ -720,22 +1388,86 @@ async fn handle_gap_notice(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_write_buf(
     store: &Store,
+    client: &SyncClient,
     sub: &SubscriptionRow,
     lease: &Lease,
     write_buf: &mut Vec<DeltaEvent>,
+    relay_guard: &mut RelayGuard,
     watermark: u64,
+    max_fetch_items: usize,
 ) {
     if write_buf.is_empty() {
         return;
     }
     let drained = std::mem::take(write_buf);
+    let count = drained.len();
+    let now = Utc::now();
+    let mut ref_batches: BTreeMap<(String, String), Vec<FetchItemRef>> = BTreeMap::new();
+
     for ev in &drained {
+        if let Some(ref relay) = ev.relay {
+            if !relay_guard.accept_and_mark(relay, now) {
+                debug!(
+                    peer = %sub.peer_domain,
+                    origin = %ev.origin_host,
+                    uri = %ev.entity_uri,
+                    "dropped relayed event rejected by RelayGuard"
+                );
+                continue;
+            }
+        }
+        if ev.payload.is_null() && ev.payload_ref.is_some() {
+            let origin_host = ev.origin_host.to_ascii_lowercase();
+            let base_url = if origin_host.eq_ignore_ascii_case(&sub.peer_domain) {
+                sub.base_url.clone()
+            } else {
+                format!("https://{origin_host}")
+            };
+            ref_batches
+                .entry((origin_host, base_url))
+                .or_default()
+                .push(FetchItemRef {
+                    entity_kind: ev.entity_kind,
+                    entity_uri: ev.entity_uri.clone(),
+                });
+            continue;
+        }
         if let Err(error) = sync::apply_remote_event(store.pool(), &sub.peer_domain, ev).await {
             warn!(peer = %sub.peer_domain, seq = ev.seq, %error, "failed applying live event");
         }
     }
+
+    let chunk_size = max_fetch_items.clamp(1, 100);
+    for ((origin_host, base_url), items) in ref_batches {
+        for chunk in items.chunks(chunk_size) {
+            match client
+                .fetch_entities(
+                    &base_url,
+                    &FetchRequest {
+                        items: chunk.to_vec(),
+                    },
+                )
+                .await
+            {
+                Ok(resp) => {
+                    for entity in resp.entities {
+                        if let Err(error) =
+                            sync::apply_remote_entity(store.pool(), &origin_host, &entity).await
+                        {
+                            warn!(origin = %origin_host, uri = %entity.entity_uri, %error, "failed applying fetched payload_ref entity");
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(origin = %origin_host, count = chunk.len(), %error, "failed batch-fetching payload_ref entities from origin");
+                }
+            }
+        }
+    }
+
     let _ = sync::update_subscription_progress(
         store.pool(),
         &sub.peer_domain,
@@ -747,7 +1479,7 @@ async fn flush_write_buf(
         false,
     )
     .await;
-    debug!(peer = %sub.peer_domain, count = drained.len(), watermark, "flushed sync write batch");
+    debug!(peer = %sub.peer_domain, count, watermark, "flushed sync write batch");
 }
 
 /// Computes bounded exponential backoff (`2s, 4s, 8s, ..., 60s`).
@@ -762,6 +1494,7 @@ pub fn backoff_secs(attempt: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodus_server_sdk::sync::encode_ws_frame;
 
     #[test]
     fn backoff_scales_exponentially_and_caps_at_60s() {
@@ -784,5 +1517,94 @@ mod tests {
         assert_eq!(ev.entity_uri, "https://a.example/statuses/1");
         assert_eq!(ev.version, 4);
         assert_eq!(ev.origin_host, "a.example");
+        assert!(ev.payload_ref.is_none());
+        assert!(ev.relay.is_none());
+        assert!(ev.idempotency_key.is_none());
+    }
+
+    #[test]
+    fn transport_fallback_ladder_respects_peer_capabilities() {
+        let full_caps = TransportCaps::default();
+        assert_eq!(
+            transport_candidates(StreamTransport::Auto, &full_caps),
+            vec![
+                StreamTransport::Session,
+                StreamTransport::WebSocket,
+                StreamTransport::Sse,
+                StreamTransport::Poll,
+            ]
+        );
+
+        let no_mux = TransportCaps {
+            multiplexed_session: false,
+            ..TransportCaps::default()
+        };
+        assert_eq!(
+            transport_candidates(StreamTransport::Auto, &no_mux),
+            vec![
+                StreamTransport::WebSocket,
+                StreamTransport::Sse,
+                StreamTransport::Poll,
+            ]
+        );
+
+        let sse_only = TransportCaps {
+            multiplexed_session: false,
+            websocket: false,
+            sse: true,
+            ..TransportCaps::default()
+        };
+        assert_eq!(
+            transport_candidates(StreamTransport::Auto, &sse_only),
+            vec![StreamTransport::Sse, StreamTransport::Poll]
+        );
+
+        assert_eq!(
+            transport_candidates(StreamTransport::Sse, &full_caps),
+            vec![StreamTransport::Sse]
+        );
+    }
+
+    #[test]
+    fn fallback_skips_backoff_and_lease_errors() {
+        assert!(should_fallback_transport(&ClientError::Transport(
+            "upgrade failed".to_owned()
+        )));
+        assert!(should_fallback_transport(&ClientError::Http {
+            status: reqwest::StatusCode::NOT_FOUND,
+            message: "not found".to_owned(),
+        }));
+        assert!(!should_fallback_transport(&ClientError::Backoff {
+            retry_after_secs: 60
+        }));
+        assert!(!should_fallback_transport(&ClientError::LeaseExpired));
+        assert!(!should_fallback_transport(&ClientError::CursorExpired {
+            floor: 1,
+            head: 10
+        }));
+    }
+
+    #[test]
+    fn decode_incoming_ws_handles_text_and_compressed_binary_frames() {
+        let msg = WsServerMessage::LeaseAttached {
+            lease_id: "nsp_test".to_owned(),
+            cursor_seq: 12,
+            head_seq: 20,
+        };
+        let raw = serde_json::to_vec(&msg).expect("serialize");
+        let text_decoded = decode_incoming_ws(WsMessage::Text(
+            String::from_utf8(raw.clone()).expect("utf8").into(),
+        ))
+        .expect("some")
+        .expect("ok");
+        assert_eq!(text_decoded, msg);
+
+        for codec in [CompressionCodec::Zstd, CompressionCodec::Gzip] {
+            let (_, framed) = encode_ws_frame(&raw, codec, 1).expect("encode");
+            let bin_decoded = decode_incoming_ws(WsMessage::Binary(framed.into()))
+                .expect("some")
+                .expect("ok");
+            assert_eq!(bin_decoded, msg);
+        }
     }
 }

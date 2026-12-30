@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod hub;
 pub mod routes;
+pub mod session;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

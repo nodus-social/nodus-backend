@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use nodus_server_core::Id;
 use nodus_server_sdk::sync::{
     DeltaEvent, EntityKind, FetchEntity, FetchItemRef, FetchResponse, FilterMode, InventoryEntry,
-    Lease, ReconcileCheckItem, ReconcileCheckResponse, SyncFilter, SyncOp, SyncScope,
+    Lease, PayloadTier, ReconcileCheckItem, ReconcileCheckResponse, SyncFilter, SyncOp, SyncScope,
 };
 use serde_json::{json, Value};
 use sqlx::types::Json;
@@ -36,6 +36,10 @@ pub struct LeaseRow {
     pub filter: SyncFilter,
     pub batch_window_ms: i32,
     pub suppress_ap_push: bool,
+    pub payload_tier: String,
+    pub max_inline_bytes: i32,
+    pub max_events_per_sec: Option<i32>,
+    pub max_bytes_per_sec: Option<i32>,
     pub cursor_seq: i64,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -51,6 +55,7 @@ impl LeaseRow {
             .iter()
             .filter_map(|s| SyncScope::parse_str(s))
             .collect();
+        let payload_tier = PayloadTier::parse_str(&self.payload_tier).unwrap_or_default();
         Lease {
             lease_id: self.id.clone(),
             peer_domain: self.peer_domain.clone(),
@@ -59,6 +64,10 @@ impl LeaseRow {
             filter: self.filter.clone(),
             batch_window_ms: u64::try_from(self.batch_window_ms.max(0)).unwrap_or(0),
             suppress_ap_push: self.suppress_ap_push,
+            payload_tier,
+            max_inline_bytes: u64::try_from(self.max_inline_bytes.max(0)).unwrap_or(16_384),
+            max_events_per_sec: self.max_events_per_sec.and_then(|v| u64::try_from(v).ok()),
+            max_bytes_per_sec: self.max_bytes_per_sec.and_then(|v| u64::try_from(v).ok()),
             created_at: self.created_at,
             expires_at: self.expires_at,
             cursor_seq: u64::try_from(self.cursor_seq.max(0)).unwrap_or(0),
@@ -195,6 +204,15 @@ pub async fn record_event(
         origin_host: origin_host.to_owned(),
         version: u64::try_from(version.max(0)).unwrap_or(0),
         payload,
+        payload_ref: None,
+        relay: None,
+        idempotency_key: Some(format!(
+            "{}:{}:{}:{}",
+            origin_host.to_ascii_lowercase(),
+            entity_kind.as_str(),
+            entity_uri,
+            version.max(0)
+        )),
     })
 }
 
@@ -225,6 +243,10 @@ pub async fn create_lease(
     filter: &SyncFilter,
     batch_window_ms: i32,
     suppress_ap_push: bool,
+    payload_tier: PayloadTier,
+    max_inline_bytes: i32,
+    max_events_per_sec: Option<i32>,
+    max_bytes_per_sec: Option<i32>,
     cursor_seq: u64,
     expires_at: DateTime<Utc>,
 ) -> Result<LeaseRow, sqlx::Error> {
@@ -233,26 +255,14 @@ pub async fn create_lease(
         .map(|s| s.as_str().to_owned())
         .collect();
     let cursor_i64 = i64::try_from(cursor_seq).unwrap_or(i64::MAX);
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            Vec<String>,
-            Json<SyncFilter>,
-            i32,
-            bool,
-            i64,
-            DateTime<Utc>,
-            DateTime<Utc>,
-            Option<DateTime<Utc>>,
-        ),
-    >(
+    let row = sqlx::query_as::<_, LeaseTuple>(
         "INSERT INTO sync_lease \
              (id, peer_domain, granted_scopes, filter, batch_window_ms, suppress_ap_push, \
+              payload_tier, max_inline_bytes, max_events_per_sec, max_bytes_per_sec, \
               cursor_seq, expires_at) \
-         VALUES ($1, lower($2), $3, $4, $5, $6, $7, $8) \
+         VALUES ($1, lower($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          RETURNING id, peer_domain, granted_scopes, filter, batch_window_ms, suppress_ap_push, \
+                   payload_tier, max_inline_bytes, max_events_per_sec, max_bytes_per_sec, \
                    cursor_seq, created_at, expires_at, revoked_at",
     )
     .bind(id)
@@ -261,6 +271,10 @@ pub async fn create_lease(
     .bind(Json(filter.clone()))
     .bind(batch_window_ms)
     .bind(suppress_ap_push)
+    .bind(payload_tier.as_str())
+    .bind(max_inline_bytes)
+    .bind(max_events_per_sec)
+    .bind(max_bytes_per_sec)
     .bind(cursor_i64)
     .bind(expires_at)
     .fetch_one(pool)
@@ -270,22 +284,9 @@ pub async fn create_lease(
 
 /// Fetches a provider lease by id.
 pub async fn get_lease(pool: &PgPool, lease_id: &str) -> Result<Option<LeaseRow>, sqlx::Error> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            Vec<String>,
-            Json<SyncFilter>,
-            i32,
-            bool,
-            i64,
-            DateTime<Utc>,
-            DateTime<Utc>,
-            Option<DateTime<Utc>>,
-        ),
-    >(
+    let row = sqlx::query_as::<_, LeaseTuple>(
         "SELECT id, peer_domain, granted_scopes, filter, batch_window_ms, suppress_ap_push, \
+                payload_tier, max_inline_bytes, max_events_per_sec, max_bytes_per_sec, \
                 cursor_seq, created_at, expires_at, revoked_at \
            FROM sync_lease \
           WHERE id = $1",
@@ -306,34 +307,30 @@ pub async fn patch_lease(
     filter: Option<&SyncFilter>,
     batch_window_ms: Option<i32>,
     suppress_ap_push: Option<bool>,
+    payload_tier: Option<PayloadTier>,
+    max_inline_bytes: Option<i32>,
+    max_events_per_sec: Option<i32>,
+    max_bytes_per_sec: Option<i32>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Option<LeaseRow>, sqlx::Error> {
     let scopes_arg: Option<Vec<String>> =
         granted_scopes.map(|s| s.iter().map(|v| v.as_str().to_owned()).collect());
     let filter_arg: Option<Json<SyncFilter>> = filter.cloned().map(Json);
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            Vec<String>,
-            Json<SyncFilter>,
-            i32,
-            bool,
-            i64,
-            DateTime<Utc>,
-            DateTime<Utc>,
-            Option<DateTime<Utc>>,
-        ),
-    >(
+    let tier_arg: Option<&str> = payload_tier.map(PayloadTier::as_str);
+    let row = sqlx::query_as::<_, LeaseTuple>(
         "UPDATE sync_lease SET \
              granted_scopes = COALESCE($3, granted_scopes), \
              filter = COALESCE($4, filter), \
              batch_window_ms = COALESCE($5, batch_window_ms), \
              suppress_ap_push = COALESCE($6, suppress_ap_push), \
-             expires_at = COALESCE($7, expires_at) \
+             payload_tier = COALESCE($7, payload_tier), \
+             max_inline_bytes = COALESCE($8, max_inline_bytes), \
+             max_events_per_sec = COALESCE($9, max_events_per_sec), \
+             max_bytes_per_sec = COALESCE($10, max_bytes_per_sec), \
+             expires_at = COALESCE($11, expires_at) \
           WHERE id = $1 AND lower(peer_domain) = lower($2) AND revoked_at IS NULL \
           RETURNING id, peer_domain, granted_scopes, filter, batch_window_ms, suppress_ap_push, \
+                    payload_tier, max_inline_bytes, max_events_per_sec, max_bytes_per_sec, \
                     cursor_seq, created_at, expires_at, revoked_at",
     )
     .bind(lease_id)
@@ -342,6 +339,10 @@ pub async fn patch_lease(
     .bind(filter_arg)
     .bind(batch_window_ms)
     .bind(suppress_ap_push)
+    .bind(tier_arg)
+    .bind(max_inline_bytes)
+    .bind(max_events_per_sec)
+    .bind(max_bytes_per_sec)
     .bind(expires_at)
     .fetch_optional(pool)
     .await?;
@@ -438,14 +439,45 @@ pub async fn events_after(
             scope,
             op,
             entity_kind,
-            entity_uri: uri,
+            entity_uri: uri.clone(),
             actor_uri,
-            origin_host,
+            origin_host: origin_host.clone(),
             version: u64::try_from(version.max(0)).unwrap_or(0),
             payload: payload.0,
+            payload_ref: None,
+            relay: None,
+            idempotency_key: Some(format!(
+                "{}:{}:{}:{}",
+                origin_host.to_ascii_lowercase(),
+                entity_kind.as_str(),
+                uri,
+                version.max(0)
+            )),
         });
     }
     Ok(out)
+}
+
+/// Fetches an inclusive sequence range `[from_seq, to_seq]` filtered for one lease,
+/// used by selective NACK retransmission and credit-resume catch-up.
+pub async fn fetch_events_range<S: std::hash::BuildHasher>(
+    pool: &PgPool,
+    scopes: &HashSet<SyncScope, S>,
+    filter: &SyncFilter,
+    publisher_host: &str,
+    from_seq: u64,
+    to_seq: u64,
+    limit: i64,
+) -> Result<Vec<DeltaEvent>, sqlx::Error> {
+    if from_seq > to_seq {
+        return Ok(Vec::new());
+    }
+    let after = from_seq.saturating_sub(1);
+    let raw = events_after(pool, after, Some(to_seq), limit).await?;
+    Ok(raw
+        .into_iter()
+        .filter(|ev| scopes.contains(&ev.scope) && filter.matches_event(ev, publisher_host))
+        .collect())
 }
 
 /// Returns lowercased peer domains with an active `suppress_ap_push = true` lease covering
@@ -1616,6 +1648,10 @@ type LeaseTuple = (
     Json<SyncFilter>,
     i32,
     bool,
+    String,
+    i32,
+    Option<i32>,
+    Option<i32>,
     i64,
     DateTime<Utc>,
     DateTime<Utc>,
@@ -1630,10 +1666,14 @@ fn lease_from_tuple(t: LeaseTuple) -> LeaseRow {
         filter: t.3 .0,
         batch_window_ms: t.4,
         suppress_ap_push: t.5,
-        cursor_seq: t.6,
-        created_at: t.7,
-        expires_at: t.8,
-        revoked_at: t.9,
+        payload_tier: t.6,
+        max_inline_bytes: t.7,
+        max_events_per_sec: t.8,
+        max_bytes_per_sec: t.9,
+        cursor_seq: t.10,
+        created_at: t.11,
+        expires_at: t.12,
+        revoked_at: t.13,
     }
 }
 

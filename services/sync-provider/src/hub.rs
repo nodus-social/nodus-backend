@@ -363,6 +363,9 @@ mod tests {
             origin_host: "a.example".to_owned(),
             version: seq,
             payload: json!({"seq": seq}),
+            payload_ref: None,
+            relay: None,
+            idempotency_key: None,
         }
     }
 

@@ -5,12 +5,13 @@ use std::time::Duration;
 use chrono::Utc;
 use nodus_server_federation::sign;
 use nodus_server_sdk::sync::{
-    CreateLeaseRequest, DeltaRequest, DeltaResponse, FetchRequest, FetchResponse, Lease,
-    PatchLeaseRequest, ReconcileBucketsRequest, ReconcileBucketsResponse, ReconcileCheckRequest,
+    decompress_bytes, AckWindowRequest, AckWindowResponse, CompressionCodec, CreateLeaseRequest,
+    DeltaRequest, DeltaResponse, FetchRequest, FetchResponse, Lease, PatchLeaseRequest,
+    ReconcileBucketsRequest, ReconcileBucketsResponse, ReconcileCheckRequest,
     ReconcileCheckResponse, ReconcileInventoryRequest, ReconcileInventoryResponse, SnapshotRequest,
     SnapshotResponse, SyncErrorBody, SyncErrorCode, SyncManifest, API_PREFIX, WELL_KNOWN_PATH,
 };
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -125,6 +126,17 @@ impl SyncClient {
         }
     }
 
+    /// Sends a deterministic ACK window and optional selective NACK ranges via
+    /// `POST /federation/sync/v1/leases/{lease_id}/ack`.
+    pub async fn ack_window(
+        &self,
+        base_url: &str,
+        req: &AckWindowRequest,
+    ) -> Result<AckWindowResponse, ClientError> {
+        let path = format!("{API_PREFIX}/leases/{}/ack", req.lease_id);
+        self.post_json(base_url, &path, req).await
+    }
+
     /// Fetches a coalesced catch-up range via `POST /federation/sync/v1/delta`.
     pub async fn delta(
         &self,
@@ -217,7 +229,21 @@ impl SyncClient {
         Ok(resp)
     }
 
-    /// Opens a signed WebSocket live stream when `NODUS_SYNC_TRANSPORT=ws`.
+    /// Opens a signed multiplexed WebSocket session (`GET /federation/sync/v1/session`).
+    pub async fn open_session_ws(
+        &self,
+        base_url: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        ClientError,
+    > {
+        let http_url = format!("{}{API_PREFIX}/session", base_url.trim_end_matches('/'));
+        self.connect_ws(&http_url).await
+    }
+
+    /// Opens a signed WebSocket live stream (`GET /federation/sync/v1/stream`).
     pub async fn open_ws_stream(
         &self,
         base_url: &str,
@@ -233,13 +259,25 @@ impl SyncClient {
             "{}{API_PREFIX}/stream?lease_id={lease_id}&after_seq={after_seq}",
             base_url.trim_end_matches('/')
         );
+        self.connect_ws(&http_url).await
+    }
+
+    async fn connect_ws(
+        &self,
+        http_url: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        ClientError,
+    > {
         let ws_url = http_url
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
         let mut req = ws_url
             .into_client_request()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
-        let sig_headers = self.signing_headers("GET", &http_url, b"")?;
+        let sig_headers = self.signing_headers("GET", http_url, b"")?;
         for (name, value) in &sig_headers {
             if let Ok(val) = value.to_str() {
                 if let (Ok(ws_name), Ok(ws_val)) = (
@@ -254,7 +292,7 @@ impl SyncClient {
         }
         let (ws, _) = tokio_tungstenite::connect_async(req)
             .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(classify_ws_error)?;
         Ok(ws)
     }
 
@@ -281,6 +319,7 @@ impl SyncClient {
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"));
         let resp = self
             .http
             .request(method, &url)
@@ -292,9 +331,17 @@ impl SyncClient {
         if !resp.status().is_success() {
             return Err(classify_error(resp).await);
         }
-        resp.json::<R>()
+        let content_encoding = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let raw_bytes = resp
+            .bytes()
             .await
-            .map_err(|e| ClientError::Transport(e.to_string()))
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let decoded = decode_response_body(content_encoding.as_deref(), &raw_bytes)?;
+        serde_json::from_slice::<R>(&decoded).map_err(|e| ClientError::Transport(e.to_string()))
     }
 
     fn signing_headers(
@@ -327,6 +374,42 @@ impl SyncClient {
         }
         Ok(headers)
     }
+}
+
+/// Decompresses an HTTP response body according to its `Content-Encoding` header.
+pub fn decode_response_body(
+    content_encoding: Option<&str>,
+    bytes: &[u8],
+) -> Result<Vec<u8>, ClientError> {
+    let raw_enc = content_encoding.map_or("identity", str::trim);
+    let codec = CompressionCodec::parse_str(raw_enc).ok_or_else(|| {
+        ClientError::Transport(format!("unsupported Content-Encoding: {raw_enc}"))
+    })?;
+    if codec == CompressionCodec::Identity {
+        return Ok(bytes.to_vec());
+    }
+    decompress_bytes(bytes, codec).map_err(|e| ClientError::Transport(e.to_string()))
+}
+
+fn classify_ws_error(err: tokio_tungstenite::tungstenite::Error) -> ClientError {
+    if let tokio_tungstenite::tungstenite::Error::Http(resp) = err {
+        let code = resp.status().as_u16();
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            return ClientError::Backoff {
+                retry_after_secs: clamp_retry_after(retry_after, None),
+            };
+        }
+        return ClientError::Http {
+            status,
+            message: format!("WebSocket upgrade rejected with HTTP {code}"),
+        };
+    }
+    ClientError::Transport(err.to_string())
 }
 
 /// Parses and clamps `Retry-After` seconds into `30..=900`.
@@ -388,5 +471,24 @@ mod tests {
         assert_eq!(clamp_retry_after(Some("5000"), None), RETRY_AFTER_MAX_SECS);
         assert_eq!(clamp_retry_after(None, Some(90)), 90);
         assert_eq!(clamp_retry_after(None, None), 60);
+    }
+
+    #[test]
+    fn decode_response_body_handles_zstd_gzip_and_identity() {
+        let sample = br#"{"hello":"nodus sync compression test payload"}"#.repeat(16);
+        assert_eq!(decode_response_body(None, &sample).expect("id"), sample);
+        assert_eq!(
+            decode_response_body(Some("identity"), &sample).expect("id"),
+            sample
+        );
+        for codec in [CompressionCodec::Zstd, CompressionCodec::Gzip] {
+            let (used, compressed) =
+                nodus_server_sdk::sync::compress_bytes(&sample, codec, 64).expect("compress");
+            assert_eq!(used, codec);
+            let decoded =
+                decode_response_body(Some(codec.as_str()), &compressed).expect("decompress");
+            assert_eq!(decoded, sample);
+        }
+        assert!(decode_response_body(Some("br"), &sample).is_err());
     }
 }

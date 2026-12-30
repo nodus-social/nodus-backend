@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -16,22 +16,25 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::Stream;
 use nodus_server_sdk::sync::{
-    build_bucket_digests, coalesce_events, CreateLeaseRequest, DeltaBatch, DeltaRequest,
-    DeltaResponse, FetchRequest, FilterMode, GapAction, GapNotice, HeartbeatFrame,
-    PatchLeaseRequest, ReconcileBucketsRequest, ReconcileBucketsResponse, ReconcileCheckRequest,
+    apply_payload_tier, build_bucket_digests, coalesce_events, compress_bytes, decode_ws_frame,
+    decompress_bytes, negotiate_accept_encoding, negotiate_codec, AckWindowRequest,
+    CompressionCodec, CreateLeaseRequest, DeltaBatch, DeltaEvent, DeltaRequest, DeltaResponse,
+    FetchRequest, FilterMode, GapAction, GapNotice, HeartbeatFrame, LiveBatcher, PatchLeaseRequest,
+    PayloadTier, ReconcileBucketsRequest, ReconcileBucketsResponse, ReconcileCheckRequest,
     ReconcileInventoryRequest, ReconcileInventoryResponse, SnapshotRequest, SnapshotResponse,
     StartFrom, SyncErrorBody, SyncErrorCode, SyncFilter, SyncManifest, SyncScope, WsClientMessage,
-    WsServerMessage, API_PREFIX, DEFAULT_BUCKET_COUNT, MAX_BUCKET_COUNT, WELL_KNOWN_PATH,
+    WsServerMessage, API_PREFIX, DEFAULT_BUCKET_COUNT, DEFAULT_MIN_COMPRESS_BYTES,
+    MAX_BUCKET_COUNT, WELL_KNOWN_PATH,
 };
 use nodus_server_store::{sync, Store};
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt as _;
 use ulid::Ulid;
 
 use crate::auth::{PeerAuth, VerifiedPeer};
 use crate::config::ProviderConfig;
 use crate::hub::{HubMsg, SyncHub};
+use crate::session;
 
 /// Shared provider router state.
 #[derive(Clone)]
@@ -53,8 +56,13 @@ pub fn router(state: ProviderState) -> Router {
             &format!("{API_PREFIX}/leases/{{lease_id}}"),
             get(get_lease).patch(patch_lease).delete(delete_lease),
         )
+        .route(
+            &format!("{API_PREFIX}/leases/{{lease_id}}/ack"),
+            post(ack_lease),
+        )
         .route(&format!("{API_PREFIX}/delta"), post(delta))
         .route(&format!("{API_PREFIX}/stream"), get(stream))
+        .route(&format!("{API_PREFIX}/session"), get(multiplexed_session))
         .route(&format!("{API_PREFIX}/snapshot"), post(snapshot))
         .route(
             &format!("{API_PREFIX}/reconcile/check"),
@@ -165,6 +173,148 @@ fn validate_filter_policy(
     Ok(())
 }
 
+fn decode_request_body(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, Response> {
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map_or("identity", str::trim);
+    let Some(codec) = CompressionCodec::parse_str(encoding) else {
+        return Err(simple_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            SyncErrorCode::InvalidRequest,
+            format!("unsupported Content-Encoding: {encoding}"),
+        ));
+    };
+    if codec == CompressionCodec::Identity {
+        return Ok(body.to_vec());
+    }
+    decompress_bytes(body, codec).map_err(|e| {
+        simple_error(
+            StatusCode::BAD_REQUEST,
+            SyncErrorCode::InvalidRequest,
+            format!("failed to decompress request body: {e}"),
+        )
+    })
+}
+
+fn json_compressed<T: serde::Serialize>(headers: &HeaderMap, value: &T) -> Response {
+    let raw = match serde_json::to_vec(value) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return simple_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                SyncErrorCode::SyncUnavailable,
+                format!("serialization failed: {e}"),
+            );
+        }
+    };
+    let requested = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map_or(CompressionCodec::Identity, negotiate_accept_encoding);
+    let (used, payload) = compress_bytes(&raw, requested, DEFAULT_MIN_COMPRESS_BYTES)
+        .unwrap_or((CompressionCodec::Identity, raw));
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        payload,
+    )
+        .into_response();
+    if used != CompressionCodec::Identity {
+        resp.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(used.as_str()),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    resp
+}
+
+async fn multiplexed_session(
+    State(state): State<ProviderState>,
+    req: axum::http::Request<axum::body::Body>,
+) -> Response {
+    let (mut parts, _body) = req.into_parts();
+    let target = parts.uri.path_and_query().map_or_else(
+        || format!("{API_PREFIX}/session"),
+        |pq| pq.as_str().to_owned(),
+    );
+    let peer = match verify_peer(&state, &Method::GET, &target, &parts.headers, b"").await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Ok(ws_upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        let store = state.store.clone();
+        let hub = state.hub.clone();
+        let config = Arc::clone(&state.config);
+        let peer_domain = peer.domain;
+        return ws_upgrade
+            .on_upgrade(move |socket| {
+                session::handle_session(socket, store, hub, config, peer_domain)
+            })
+            .into_response();
+    }
+    simple_error(
+        StatusCode::BAD_REQUEST,
+        SyncErrorCode::InvalidRequest,
+        "multiplexed /session requires WebSocket upgrade",
+    )
+}
+
+async fn ack_lease(
+    State(state): State<ProviderState>,
+    Path(lease_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let target = format!("{API_PREFIX}/leases/{lease_id}/ack");
+    let peer = match verify_peer(&state, &Method::POST, &target, &headers, &body).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let mut req: AckWindowRequest = match serde_json::from_slice(&decoded) {
+        Ok(r) => r,
+        Err(e) => {
+            return simple_error(
+                StatusCode::BAD_REQUEST,
+                SyncErrorCode::InvalidRequest,
+                format!("invalid JSON: {e}"),
+            );
+        }
+    };
+    req.lease_id = lease_id.clone();
+    let lease = match load_owned_lease(&state, &lease_id, &peer.domain).await {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let scopes: HashSet<SyncScope> = lease
+        .granted_scopes
+        .iter()
+        .filter_map(|s| SyncScope::parse_str(s))
+        .collect();
+    let payload_tier = PayloadTier::parse_str(&lease.payload_tier).unwrap_or_default();
+    let max_inline_bytes = usize::try_from(lease.max_inline_bytes.max(0)).unwrap_or_else(|_| {
+        usize::try_from(state.config.policy.max_inline_bytes).unwrap_or(16_384)
+    });
+    let resp = session::process_ack_window(
+        &state.store,
+        &state.config,
+        &req,
+        &scopes,
+        &lease.filter,
+        payload_tier,
+        max_inline_bytes,
+    )
+    .await;
+    json_compressed(&headers, &resp)
+}
+
+#[allow(clippy::too_many_lines)]
 async fn create_lease(
     State(state): State<ProviderState>,
     headers: HeaderMap,
@@ -182,7 +332,11 @@ async fn create_lease(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: CreateLeaseRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: CreateLeaseRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -238,15 +392,31 @@ async fn create_lease(
     let batch_i32 = i32::try_from(batch_window_ms).unwrap_or(0);
     let expires_at = sync::lease_expires_at(Utc::now(), ttl);
     let lease_id = format!("nsp_{}", Ulid::new());
+    let max_inline_i32 = i32::try_from(
+        req.max_inline_bytes
+            .unwrap_or(state.config.policy.max_inline_bytes)
+            .min(65_536),
+    )
+    .unwrap_or(16_384);
+    let max_events_rate_i32 = req.max_events_per_sec.and_then(|v| i32::try_from(v).ok());
+    let max_bytes_rate_i32 = req.max_bytes_per_sec.and_then(|v| i32::try_from(v).ok());
+    let mut filter = req.filter.clone();
+    filter.max_relay_hops = filter
+        .max_relay_hops
+        .min(state.config.policy.max_relay_hops);
 
     let row = match sync::create_lease(
         state.store.pool(),
         &lease_id,
         &peer.domain,
         &req.requested_scopes,
-        &req.filter,
+        &filter,
         batch_i32,
         req.suppress_ap_push,
+        req.payload_tier,
+        max_inline_i32,
+        max_events_rate_i32,
+        max_bytes_rate_i32,
         cursor_seq,
         expires_at,
     )
@@ -293,7 +463,11 @@ async fn patch_lease(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: PatchLeaseRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: PatchLeaseRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -315,6 +489,11 @@ async fn patch_lease(
     let batch_i32 = req
         .batch_window_ms
         .map(|ms| i32::try_from(ms.min(state.config.policy.max_batch_window_ms)).unwrap_or(0));
+    let max_inline_i32 = req
+        .max_inline_bytes
+        .map(|v| i32::try_from(v.min(65_536)).unwrap_or(16_384));
+    let max_events_rate_i32 = req.max_events_per_sec.and_then(|v| i32::try_from(v).ok());
+    let max_bytes_rate_i32 = req.max_bytes_per_sec.and_then(|v| i32::try_from(v).ok());
 
     let updated = match sync::patch_lease(
         state.store.pool(),
@@ -324,6 +503,10 @@ async fn patch_lease(
         req.filter.as_ref(),
         batch_i32,
         req.suppress_ap_push,
+        req.payload_tier,
+        max_inline_i32,
+        max_events_rate_i32,
+        max_bytes_rate_i32,
         expires_at,
     )
     .await
@@ -386,7 +569,11 @@ async fn delta(State(state): State<ProviderState>, headers: HeaderMap, body: Byt
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: DeltaRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: DeltaRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -462,23 +649,32 @@ async fn delta(State(state): State<ProviderState>, headers: HeaderMap, body: Byt
             scopes.contains(&ev.scope) && lease.filter.matches_event(ev, &state.config.domain)
         })
         .collect();
-    let events = if req.coalesce {
+    let payload_tier = PayloadTier::parse_str(&lease.payload_tier).unwrap_or_default();
+    let max_inline_bytes = usize::try_from(lease.max_inline_bytes.max(0)).unwrap_or_else(|_| {
+        usize::try_from(state.config.policy.max_inline_bytes).unwrap_or(16_384)
+    });
+    let events: Vec<_> = if req.coalesce {
         coalesce_events(filtered)
     } else {
         filtered
-    };
+    }
+    .into_iter()
+    .map(|ev| apply_payload_tier(ev, payload_tier, max_inline_bytes))
+    .collect();
     let _ = sync::touch_lease_cursor(state.store.pool(), &lease.id, next_after_seq).await;
 
-    Json(DeltaResponse {
-        lease_id: lease.id,
-        after_seq: req.after_seq,
-        next_after_seq,
-        head_seq: head,
-        has_more,
-        coalesced: req.coalesce,
-        events,
-    })
-    .into_response()
+    json_compressed(
+        &headers,
+        &DeltaResponse {
+            lease_id: lease.id,
+            after_seq: req.after_seq,
+            next_after_seq,
+            head_seq: head,
+            has_more,
+            coalesced: req.coalesce,
+            events,
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +684,7 @@ struct StreamQuery {
     after_seq: Option<u64>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn stream(
     State(state): State<ProviderState>,
     Query(query): Query<StreamQuery>,
@@ -526,7 +723,7 @@ async fn stream(
         .hub
         .register(
             peer.domain,
-            scopes,
+            scopes.clone(),
             lease.filter.clone(),
             state.config.policy.max_active_streams_per_peer,
         )
@@ -540,6 +737,12 @@ async fn stream(
     };
 
     let lease_id = lease.id.clone();
+    let batch_window_ms = u64::try_from(lease.batch_window_ms.max(0)).unwrap_or(0);
+    let payload_tier = PayloadTier::parse_str(&lease.payload_tier).unwrap_or_default();
+    let max_inline_bytes = usize::try_from(lease.max_inline_bytes.max(0)).unwrap_or_else(|_| {
+        usize::try_from(state.config.policy.max_inline_bytes).unwrap_or(16_384)
+    });
+    let filter = lease.filter;
     let wants_ws = parts
         .headers
         .get(header::UPGRADE)
@@ -549,9 +752,23 @@ async fn stream(
         if let Ok(ws_upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
             let hub = state.hub.clone();
             let store = state.store.clone();
+            let config = Arc::clone(&state.config);
             return ws_upgrade
                 .on_upgrade(move |socket| {
-                    handle_ws(socket, store, hub, sub_id, lease_id, start_seq, rx)
+                    handle_ws(
+                        socket,
+                        store,
+                        hub,
+                        config,
+                        sub_id,
+                        lease_id,
+                        start_seq,
+                        scopes,
+                        filter,
+                        payload_tier,
+                        max_inline_bytes,
+                        rx,
+                    )
                 })
                 .into_response();
         }
@@ -566,9 +783,13 @@ async fn stream(
     let sse_stream = build_sse_stream(
         state.store.clone(),
         state.hub.clone(),
+        &state.config,
         sub_id,
         lease_id,
         start_seq,
+        batch_window_ms,
+        payload_tier,
+        max_inline_bytes,
         rx,
     );
     let mut resp = Sse::new(sse_stream)
@@ -582,81 +803,144 @@ async fn stream(
     resp
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_sse_stream(
     store: Store,
     hub: SyncHub,
+    config: &ProviderConfig,
     sub_id: u64,
     lease_id: String,
     start_seq: u64,
-    rx: tokio::sync::mpsc::Receiver<HubMsg>,
+    batch_window_ms: u64,
+    payload_tier: PayloadTier,
+    max_inline_bytes: usize,
+    mut rx: tokio::sync::mpsc::Receiver<HubMsg>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    let prev_to_seq = Arc::new(std::sync::atomic::AtomicU64::new(start_seq));
-    let events = ReceiverStream::new(rx);
-    let heartbeats =
-        tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(15)));
-
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let guard = UnregisterGuard { hub, sub_id };
+    let max_events = usize::try_from(config.policy.max_batch_events).unwrap_or(100);
+    let max_bytes = usize::try_from(config.policy.max_batch_bytes).unwrap_or(262_144);
 
-    enum Tick {
-        Msg(HubMsg),
-        Heartbeat,
-    }
+    tokio::spawn(async move {
+        let _keep_guard = guard;
+        let mut batcher =
+            LiveBatcher::new(lease_id, batch_window_ms, max_events, max_bytes, start_seq);
+        let mut last_seq = start_seq;
+        let mut heartbeats = tokio::time::interval(Duration::from_secs(15));
+        heartbeats.tick().await;
 
-    let merged = events
-        .map(Tick::Msg)
-        .merge(heartbeats.map(|_| Tick::Heartbeat));
-
-    merged.then(move |tick| {
-        let store = store.clone();
-        let lease_id = lease_id.clone();
-        let prev_to_seq = Arc::clone(&prev_to_seq);
-        let _keep_guard = guard.clone();
-        async move {
-            match tick {
-                Tick::Msg(HubMsg::Event { seq, raw_json }) => {
-                    let prev = prev_to_seq.fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
-                    let envelope = format!(
-                        "{{\"lease_id\":{},\"from_seq\":{seq},\"to_seq\":{seq},\"prev_to_seq\":{prev},\"coalesced\":false,\"events\":[{raw_json}]}}",
-                        serde_json::to_string(&lease_id).unwrap_or_else(|_| "\"\"".to_owned())
-                    );
-                    Ok(Event::default()
-                        .id(seq.to_string())
-                        .event("batch")
-                        .data(envelope))
-                }
-                Tick::Msg(HubMsg::Gap {
-                    missed_from_seq,
-                    missed_to_seq,
-                }) => {
-                    let (floor, head) = sync::log_bounds(store.pool()).await.unwrap_or((0, 0));
-                    let action = if missed_from_seq < floor {
-                        GapAction::Reconcile
-                    } else {
-                        GapAction::PullDelta
+        loop {
+            let flush_wait = batcher.time_until_flush(Instant::now());
+            tokio::select! {
+                () = tx.closed() => break,
+                msg = rx.recv() => {
+                    let Some(msg) = msg else {
+                        if let Some(batch) = batcher.flush() {
+                            if let Ok(data) = serde_json::to_string(&batch) {
+                                let ev = Event::default()
+                                    .id(batch.to_seq.to_string())
+                                    .event("batch")
+                                    .data(data);
+                                let _ = tx.send(Ok(ev)).await;
+                            }
+                        }
+                        break;
                     };
-                    let notice = GapNotice {
-                        missed_from_seq,
-                        missed_to_seq,
-                        action,
-                        log_floor_seq: floor,
-                        head_seq: head,
-                    };
-                    let data = serde_json::to_string(&notice).unwrap_or_default();
-                    Ok(Event::default().event("gap").data(data))
+                    match msg {
+                        HubMsg::Event { seq, raw_json } => {
+                            last_seq = last_seq.max(seq);
+                            if let Ok(ev) = serde_json::from_str::<DeltaEvent>(&raw_json) {
+                                let shaped = apply_payload_tier(ev, payload_tier, max_inline_bytes);
+                                let est_bytes = serde_json::to_vec(&shaped)
+                                    .map_or(128, |b| b.len());
+                                if let Some(batch) = batcher.push(shaped, est_bytes, Instant::now()) {
+                                    last_seq = last_seq.max(batch.to_seq);
+                                    if let Ok(data) = serde_json::to_string(&batch) {
+                                        let ev = Event::default()
+                                            .id(batch.to_seq.to_string())
+                                            .event("batch")
+                                            .data(data);
+                                        if tx.send(Ok(ev)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HubMsg::Gap {
+                            missed_from_seq,
+                            missed_to_seq,
+                        } => {
+                            if let Some(batch) = batcher.flush() {
+                                last_seq = last_seq.max(batch.to_seq);
+                                if let Ok(data) = serde_json::to_string(&batch) {
+                                    let ev = Event::default()
+                                        .id(batch.to_seq.to_string())
+                                        .event("batch")
+                                        .data(data);
+                                    if tx.send(Ok(ev)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let (floor, head) =
+                                sync::log_bounds(store.pool()).await.unwrap_or((0, last_seq));
+                            let action = if missed_from_seq < floor {
+                                GapAction::Reconcile
+                            } else {
+                                GapAction::PullDelta
+                            };
+                            let notice = GapNotice {
+                                missed_from_seq,
+                                missed_to_seq,
+                                action,
+                                log_floor_seq: floor,
+                                head_seq: head,
+                            };
+                            let data = serde_json::to_string(&notice).unwrap_or_default();
+                            let ev = Event::default().event("gap").data(data);
+                            if tx.send(Ok(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
-                Tick::Heartbeat => {
-                    let fallback = prev_to_seq.load(std::sync::atomic::Ordering::Relaxed);
-                    let (_, head) = sync::log_bounds(store.pool()).await.unwrap_or((0, fallback));
+                () = async {
+                    match flush_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(batch) = batcher.flush() {
+                        last_seq = last_seq.max(batch.to_seq);
+                        if let Ok(data) = serde_json::to_string(&batch) {
+                            let ev = Event::default()
+                                .id(batch.to_seq.to_string())
+                                .event("batch")
+                                .data(data);
+                            if tx.send(Ok(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = heartbeats.tick() => {
+                    let (_, head) = sync::log_bounds(store.pool()).await.unwrap_or((0, last_seq));
                     let frame = HeartbeatFrame {
                         head_seq: head,
                         ts: Utc::now(),
                     };
                     let data = serde_json::to_string(&frame).unwrap_or_default();
-                    Ok(Event::default().event("heartbeat").data(data))
+                    let ev = Event::default().event("heartbeat").data(data);
+                    if tx.send(Ok(ev)).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
-    })
+    });
+
+    ReceiverStream::new(out_rx)
 }
 
 #[derive(Clone)]
@@ -675,15 +959,29 @@ impl Drop for UnregisterGuard {
     }
 }
 
+const SUPPORTED_CODECS: [CompressionCodec; 3] = [
+    CompressionCodec::Zstd,
+    CompressionCodec::Gzip,
+    CompressionCodec::Identity,
+];
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_ws(
     mut socket: WebSocket,
     store: Store,
     hub: SyncHub,
+    config: Arc<ProviderConfig>,
     sub_id: u64,
     lease_id: String,
     start_seq: u64,
+    scopes: HashSet<SyncScope>,
+    mut filter: SyncFilter,
+    payload_tier: PayloadTier,
+    max_inline_bytes: usize,
     mut rx: tokio::sync::mpsc::Receiver<HubMsg>,
 ) {
+    let mut codec = CompressionCodec::Identity;
+    let mut min_compress_bytes = DEFAULT_MIN_COMPRESS_BYTES;
     let mut prev_to_seq = start_seq;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     loop {
@@ -694,7 +992,8 @@ async fn handle_ws(
                     HubMsg::Event { seq, raw_json } => {
                         let prev = prev_to_seq;
                         prev_to_seq = prev_to_seq.max(seq);
-                        if let Ok(event) = serde_json::from_str::<nodus_server_sdk::sync::DeltaEvent>(&raw_json) {
+                        if let Ok(event) = serde_json::from_str::<DeltaEvent>(&raw_json) {
+                            let shaped = apply_payload_tier(event, payload_tier, max_inline_bytes);
                             let frame = WsServerMessage::Batch {
                                 batch: DeltaBatch {
                                     lease_id: lease_id.clone(),
@@ -702,13 +1001,16 @@ async fn handle_ws(
                                     to_seq: seq,
                                     prev_to_seq: prev,
                                     coalesced: false,
-                                    events: vec![event],
+                                    encoding: Some(codec),
+                                    wire_bytes: None,
+                                    events: vec![shaped],
                                 },
                             };
-                            if let Ok(text) = serde_json::to_string(&frame) {
-                                if socket.send(Message::Text(text.into())).await.is_err() {
-                                    break;
-                                }
+                            if session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes)
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }
@@ -728,10 +1030,11 @@ async fn handle_ws(
                                 head_seq: head,
                             },
                         };
-                        if let Ok(text) = serde_json::to_string(&frame) {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes)
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                 }
@@ -744,34 +1047,106 @@ async fn handle_ws(
                         ts: Utc::now(),
                     },
                 };
-                if let Ok(text) = serde_json::to_string(&frame) {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                if session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes)
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
             incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(cmd) = serde_json::from_str::<WsClientMessage>(&text) {
-                            match cmd {
-                                WsClientMessage::Ack { seq } => {
-                                    let _ = sync::touch_lease_cursor(store.pool(), &lease_id, seq).await;
-                                }
-                                WsClientMessage::Ping { ts } => {
-                                    let pong = WsServerMessage::Pong { ts };
-                                    if let Ok(raw) = serde_json::to_string(&pong) {
-                                        let _ = socket.send(Message::Text(raw.into())).await;
-                                    }
-                                }
-                                WsClientMessage::PatchFilter { filter } => {
-                                    hub.update_filter(sub_id, filter).await;
-                                }
+                let text = match incoming {
+                    Some(Ok(Message::Text(text))) => text.to_string(),
+                    Some(Ok(Message::Binary(bin))) => match decode_ws_frame(&bin) {
+                        Ok((_, raw)) => match String::from_utf8(raw) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        },
+                        Err(err) => {
+                            let frame = WsServerMessage::Error {
+                                error: SyncErrorBody::new(
+                                    SyncErrorCode::InvalidRequest,
+                                    err.to_string(),
+                                ),
+                            };
+                            let _ = session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes).await;
+                            continue;
+                        }
+                    },
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    _ => continue,
+                };
+                let Ok(cmd) = serde_json::from_str::<WsClientMessage>(&text) else {
+                    continue;
+                };
+                match cmd {
+                    WsClientMessage::Hello {
+                        encodings,
+                        min_compress_bytes: requested_min,
+                    } => {
+                        codec = negotiate_codec(&encodings, &SUPPORTED_CODECS);
+                        min_compress_bytes = requested_min.max(128);
+                        let welcome = WsServerMessage::Welcome {
+                            encoding: codec,
+                            min_compress_bytes,
+                        };
+                        if session::send_ws_frame(
+                            &mut socket,
+                            &welcome,
+                            CompressionCodec::Identity,
+                            min_compress_bytes,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WsClientMessage::Ack { seq } => {
+                        let _ = sync::touch_lease_cursor(store.pool(), &lease_id, seq).await;
+                    }
+                    WsClientMessage::Ping { ts } => {
+                        let pong = WsServerMessage::Pong { ts };
+                        let _ = session::send_ws_frame(&mut socket, &pong, codec, min_compress_bytes).await;
+                    }
+                    WsClientMessage::PatchFilter { filter: new_filter } => {
+                        filter = new_filter.clone();
+                        hub.update_filter(sub_id, new_filter).await;
+                    }
+                    WsClientMessage::AckWindow { mut ack } => {
+                        ack.lease_id = lease_id.clone();
+                        let resp = session::process_ack_window(
+                            &store,
+                            &config,
+                            &ack,
+                            &scopes,
+                            &filter,
+                            payload_tier,
+                            max_inline_bytes,
+                        )
+                        .await;
+                        if let Some(gap) = resp.gap {
+                            let frame = WsServerMessage::Gap { notice: gap };
+                            if session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        for batch in resp.nack_batches {
+                            let frame = WsServerMessage::NackBatch { batch };
+                            if session::send_ws_frame(&mut socket, &frame, codec, min_compress_bytes)
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    _ => {}
+                    WsClientMessage::AttachLease { .. }
+                    | WsClientMessage::DetachLease { .. }
+                    | WsClientMessage::Credit { .. } => {}
                 }
             }
         }
@@ -792,7 +1167,11 @@ async fn snapshot(State(state): State<ProviderState>, headers: HeaderMap, body: 
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: SnapshotRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: SnapshotRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -832,15 +1211,17 @@ async fn snapshot(State(state): State<ProviderState>, headers: HeaderMap, body: 
     )
     .await
     {
-        Ok((items, next_cursor)) => Json(SnapshotResponse {
-            lease_id: lease.id,
-            scope: req.scope,
-            snapshot_seq,
-            has_more: next_cursor.is_some(),
-            next_cursor,
-            items,
-        })
-        .into_response(),
+        Ok((items, next_cursor)) => json_compressed(
+            &headers,
+            &SnapshotResponse {
+                lease_id: lease.id,
+                scope: req.scope,
+                snapshot_seq,
+                has_more: next_cursor.is_some(),
+                next_cursor,
+                items,
+            },
+        ),
         Err(e) => simple_error(
             StatusCode::SERVICE_UNAVAILABLE,
             SyncErrorCode::SyncUnavailable,
@@ -865,7 +1246,11 @@ async fn reconcile_check(
     {
         return resp;
     }
-    let req: ReconcileCheckRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: ReconcileCheckRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -883,7 +1268,7 @@ async fn reconcile_check(
         );
     }
     match sync::reconcile_check(state.store.pool(), &req.items, &state.config.domain).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => json_compressed(&headers, &resp),
         Err(e) => simple_error(
             StatusCode::SERVICE_UNAVAILABLE,
             SyncErrorCode::SyncUnavailable,
@@ -909,7 +1294,11 @@ async fn reconcile_buckets(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: ReconcileBucketsRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: ReconcileBucketsRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -935,13 +1324,15 @@ async fn reconcile_buckets(
     )
     .await
     {
-        Ok(entries) => Json(ReconcileBucketsResponse {
-            scope: req.scope,
-            bucket_count,
-            reconcile_seq: head_seq,
-            buckets: build_bucket_digests(&entries, bucket_count),
-        })
-        .into_response(),
+        Ok(entries) => json_compressed(
+            &headers,
+            &ReconcileBucketsResponse {
+                scope: req.scope,
+                bucket_count,
+                reconcile_seq: head_seq,
+                buckets: build_bucket_digests(&entries, bucket_count),
+            },
+        ),
         Err(e) => simple_error(
             StatusCode::SERVICE_UNAVAILABLE,
             SyncErrorCode::SyncUnavailable,
@@ -967,7 +1358,11 @@ async fn reconcile_inventory(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: ReconcileInventoryRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: ReconcileInventoryRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -1001,12 +1396,14 @@ async fn reconcile_inventory(
                     ))
                 })
                 .collect();
-            Json(ReconcileInventoryResponse {
-                scope: req.scope,
-                reconcile_seq: head_seq,
-                entries,
-            })
-            .into_response()
+            json_compressed(
+                &headers,
+                &ReconcileInventoryResponse {
+                    scope: req.scope,
+                    reconcile_seq: head_seq,
+                    entries,
+                },
+            )
         }
         Err(e) => simple_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1032,7 +1429,11 @@ async fn fetch_entities(
     {
         return resp;
     }
-    let req: FetchRequest = match serde_json::from_slice(&body) {
+    let decoded = match decode_request_body(&headers, &body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: FetchRequest = match serde_json::from_slice(&decoded) {
         Ok(r) => r,
         Err(e) => {
             return simple_error(
@@ -1050,7 +1451,7 @@ async fn fetch_entities(
         );
     }
     match sync::fetch_entities(state.store.pool(), &req.items, &state.config.domain).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => json_compressed(&headers, &resp),
         Err(e) => simple_error(
             StatusCode::SERVICE_UNAVAILABLE,
             SyncErrorCode::SyncUnavailable,
@@ -1131,6 +1532,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_compressed_negotiates_zstd_gzip_and_identity() {
+        let payload = serde_json::json!({
+            "items": vec!["nodus sync compression check payload"; 80],
+        });
+
+        for (accept, expected) in [
+            ("zstd, gzip", CompressionCodec::Zstd),
+            ("gzip, identity", CompressionCodec::Gzip),
+            ("identity", CompressionCodec::Identity),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(accept));
+            let resp = json_compressed(&headers, &payload);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let enc = resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            if expected == CompressionCodec::Identity {
+                assert!(enc.is_none());
+            } else {
+                assert_eq!(enc, Some(expected.as_str()));
+                assert_eq!(
+                    resp.headers()
+                        .get(header::VARY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("accept-encoding")
+                );
+            }
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let raw = decompress_bytes(&body, expected).expect("decompress");
+            let decoded: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+            assert_eq!(decoded, payload);
+        }
+    }
+
+    #[tokio::test]
     async fn router_mounts_all_protocol_json_endpoints() {
         use axum::body::Body;
         use axum::http::Request;
@@ -1154,6 +1594,28 @@ mod tests {
             config: Arc::new(cfg),
             hub: SyncHub::new("nodus.example"),
         });
+
+        for (method, uri) in [
+            (Method::GET, format!("{API_PREFIX}/session")),
+            (Method::POST, format!("{API_PREFIX}/leases/nsp_test/ack")),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(&uri)
+                .body(Body::empty())
+                .expect("request");
+            let resp = app.clone().oneshot(req).await.expect("response");
+            assert_ne!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "missing extension route for {method} {uri}"
+            );
+            assert_ne!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "wrong method for {method} {uri}"
+            );
+        }
 
         let schema = nodus_server_sdk::sync::schema::load_protocol_schema();
         let mut checked = 0usize;
