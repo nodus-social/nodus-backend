@@ -19,8 +19,6 @@ nodus-propagator = { path = "../propagator" }
 nodus-sync-listener = { path = "../sync-listener" }
 nodus-sync-provider = { path = "../sync-provider" }
 nodus-server-api.workspace = true
-nodus-server-calc = { path = "../../crates/calc" }
-nodus-server-feed = { path = "../../crates/feed" }
 nodus-server-media = { path = "../../crates/media" }
 nodus-server-proto = { path = "../../crates/proto" }
 nodus-server-prune = { path = "../../crates/prune" }

@@ -135,8 +135,8 @@ discovered in a browser.
   browser share nothing else. A change to `AppState` cannot affect a server render,
   which is what keeps the SSR path from needing the browser's lifecycle guarantees.
 - **Cards and crawlers work without JavaScript**, including `og:`/`twitter:` tags
-  built from sanitised status HTML — which is what `nodus-recommender`'s `/s/` route
-  does today for shared links, so that renderer can retire once this lands.
+  built from sanitised status HTML. The legacy recommender's `/s/` unfurl route was
+  retired with `nodus-feed`; shared-link rendering belongs here.
 - **The dev loop needs two builds.** `trunk serve` runs the CSR app and proxies
   `/api` to the server; `cargo run -p nodus-server` runs the SSR router. The client
   API is the contract between them, so the two loops cannot drift.

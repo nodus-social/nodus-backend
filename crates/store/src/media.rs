@@ -495,43 +495,50 @@ pub async fn mark_preview_attempted(pool: &PgPool, id: &str) -> Result<(), sqlx:
     Ok(())
 }
 
-/// Atomically claims up to `limit` remote image or video attachments missing preview
-/// metadata so concurrent workers do not fetch the same remote URL at once.
+/// Claims remote attachments that still need local bytes, regardless of whether the peer
+/// already supplied dimensions or a blurhash.
+///
+/// Never-attempted rows come before retries so a short retry window cannot let a small set
+/// of repeatedly failing newer rows starve the older backlog. Retries become due again after
+/// `15 minutes`, short enough to recover from a peer's temporary `429` without hammering it.
+const CLAIM_PENDING_REMOTE_PREVIEWS_SQL: &str = "WITH claimed AS ( \
+     SELECT id FROM media_attachment \
+     WHERE remote = true \
+       AND NULLIF(BTRIM(COALESCE(meta->>'url', '')), '') IS NOT NULL \
+       AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%' \
+            OR content_type LIKE 'audio/%') \
+       AND quarantine_state <> 'quarantined' \
+       AND ( \
+           NULLIF(meta->>'preview_attempted_at', '') IS NULL \
+           OR NULLIF(meta->>'preview_attempted_at', '')::timestamptz < now() - interval '15 minutes' \
+       ) \
+     ORDER BY (NULLIF(meta->>'preview_attempted_at', '') IS NOT NULL) ASC, created_at DESC \
+     LIMIT $1 \
+     FOR UPDATE SKIP LOCKED \
+ ) \
+ UPDATE media_attachment m \
+ SET meta = COALESCE(m.meta, '{}'::jsonb) \
+     || jsonb_build_object('preview_attempted_at', to_jsonb(now())) \
+ FROM claimed \
+ WHERE m.id = claimed.id \
+ RETURNING m.id, m.account_id, m.status_id, m.digest, m.content_type, m.size, \
+           m.width, m.height, m.blurhash, m.description, m.sensitive, m.lossless, \
+           m.processing_state, m.processing_progress, m.processing_error, \
+           m.original_pruned, m.remote, NULLIF(m.meta->>'url', '') AS remote_url, \
+           m.content_hash, m.perceptual_hash, m.quarantine_state, \
+           m.quarantine_set, m.created_at";
+
+/// Atomically claims up to `limit` remote image, video, or audio attachments that still
+/// need local federation, marking the attempt so concurrent workers do not fetch the same
+/// remote URL at once.
 pub async fn claim_pending_remote_previews(
     pool: &PgPool,
     limit: i64,
 ) -> Result<Vec<MediaRow>, sqlx::Error> {
-    sqlx::query_as::<_, MediaRow>(
-        "WITH claimed AS ( \
-             SELECT id FROM media_attachment \
-             WHERE remote = true \
-               AND meta->>'url' IS NOT NULL \
-               AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') \
-               AND (blurhash IS NULL OR width IS NULL OR height IS NULL) \
-               AND quarantine_state <> 'quarantined' \
-               AND ( \
-                   meta->>'preview_attempted_at' IS NULL \
-                   OR NULLIF(meta->>'preview_attempted_at', '')::timestamptz < now() - interval '24 hours' \
-               ) \
-             ORDER BY created_at DESC \
-             LIMIT $1 \
-             FOR UPDATE SKIP LOCKED \
-         ) \
-         UPDATE media_attachment m \
-         SET meta = COALESCE(m.meta, '{}'::jsonb) \
-             || jsonb_build_object('preview_attempted_at', to_jsonb(now())) \
-         FROM claimed \
-         WHERE m.id = claimed.id \
-         RETURNING m.id, m.account_id, m.status_id, m.digest, m.content_type, m.size, \
-                   m.width, m.height, m.blurhash, m.description, m.sensitive, m.lossless, \
-                   m.processing_state, m.processing_progress, m.processing_error, \
-                   m.original_pruned, m.remote, NULLIF(m.meta->>'url', '') AS remote_url, \
-                   m.content_hash, m.perceptual_hash, m.quarantine_state, \
-                   m.quarantine_set, m.created_at",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+    sqlx::query_as::<_, MediaRow>(CLAIM_PENDING_REMOTE_PREVIEWS_SQL)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 /// A produced variant row.
@@ -907,6 +914,42 @@ pub async fn delete(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod claim_pending_remote_previews_tests {
+    use super::CLAIM_PENDING_REMOTE_PREVIEWS_SQL;
+
+    #[test]
+    fn claim_query_selects_all_remote_media_types_without_requiring_missing_metadata() {
+        let sql = CLAIM_PENDING_REMOTE_PREVIEWS_SQL;
+        assert!(sql.contains("remote = true"));
+        assert!(sql.contains("COALESCE(meta->>'url', '')"));
+        assert!(sql.contains("content_type LIKE 'image/%'"));
+        assert!(sql.contains("content_type LIKE 'video/%'"));
+        assert!(sql.contains("content_type LIKE 'audio/%'"));
+        assert!(sql.contains("quarantine_state <> 'quarantined'"));
+        assert!(
+            !sql.to_ascii_lowercase().contains("blurhash is null"),
+            "full-metadata peer placeholders must still be claimed"
+        );
+        assert!(
+            !sql.to_ascii_lowercase().contains("width is null")
+                && !sql.to_ascii_lowercase().contains("height is null"),
+            "rows with dimensions must still be claimed"
+        );
+        assert!(sql.contains("interval '15 minutes'"));
+        assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(sql.contains("created_at DESC"));
+        assert!(sql.contains("RETURNING"));
+    }
+
+    #[test]
+    fn claim_query_prioritizes_never_attempted_rows() {
+        assert!(CLAIM_PENDING_REMOTE_PREVIEWS_SQL.contains(
+            "ORDER BY (NULLIF(meta->>'preview_attempted_at', '') IS NOT NULL) ASC, created_at DESC"
+        ));
+    }
+}
 
 #[cfg(test)]
 mod url_path_key_tests {

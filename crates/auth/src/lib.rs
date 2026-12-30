@@ -21,6 +21,7 @@ use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{DateTime, Duration, Utc};
 use leptos::prelude::*;
+use nodus_server_store::registration::RegistrationPolicy;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -200,8 +201,12 @@ pub struct Config {
     /// Whether a stranger may create an account from `/auth/register`.
     ///
     /// Off unless the operator says otherwise: an instance that is reachable before
-    /// anyone has decided to open it should not be fillable by a script.
+    /// anyone has decided to open it should not be fillable by a script. This is the
+    /// fallback default for the runtime policy when no row has been saved.
     pub registrations_open: bool,
+    /// Whether an unconfirmed address is refused at login. This is the fallback default
+    /// for the runtime policy when no row has been saved.
+    pub require_email_confirmation: bool,
 }
 
 /// Where a confirmation link points, and the base every link must use.
@@ -222,6 +227,7 @@ impl Config {
             domain,
             secure_cookies: true,
             registrations_open: false,
+            require_email_confirmation: false,
         }
     }
 }
@@ -247,6 +253,29 @@ impl<S: AuthStore> AppState<S> {
     pub fn with_email_confirmation(mut self, confirmation: EmailConfirmation) -> Self {
         self.email_confirmation = Some(confirmation);
         self
+    }
+}
+
+/// Reads the runtime registration policy, falling back to the configured defaults when
+/// the database cannot answer. A login page or sign-up form must still render during a
+/// database outage; the write path reports its own errors.
+async fn effective_policy<S: AuthStore>(state: &AppState<S>) -> RegistrationPolicy {
+    match state
+        .store
+        .registration_policy(
+            state.config.registrations_open,
+            state.config.require_email_confirmation,
+        )
+        .await
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::warn!(%error, "registration policy could not be read; using configured defaults");
+            RegistrationPolicy::fallback(
+                state.config.registrations_open,
+                state.config.require_email_confirmation,
+            )
+        }
     }
 }
 
@@ -369,6 +398,7 @@ async fn auth_openapi_spec() -> axum::Json<serde_json::Value> {
 #[derive(Debug, Deserialize)]
 struct LoginQuery {
     return_to: Option<String>,
+    invite: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,12 +416,13 @@ async fn login_page<S: AuthStore>(
     jar: CookieJar,
 ) -> (CookieJar, Html<String>) {
     let signed_in = jar.get(SESSION_COOKIE).is_some();
+    let policy = effective_policy(&state).await;
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     (
         jar,
         Html(render_login(LoginView {
             domain: &state.config.domain,
-            registrations_open: state.config.registrations_open,
+            registrations_open: policy.registrations_open,
             return_to: query.return_to.as_deref(),
             signed_in,
             error: None,
@@ -399,6 +430,31 @@ async fn login_page<S: AuthStore>(
             csrf_token: &csrf_token,
         })),
     )
+}
+
+/// Re-renders the sign-in form with the reason the password alone was not enough.
+fn login_error<S: AuthStore>(
+    state: &AppState<S>,
+    jar: CookieJar,
+    registrations_open: bool,
+    return_to: Option<&str>,
+    email: &str,
+    message: &str,
+) -> Response {
+    let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
+    (
+        jar,
+        Html(render_login(LoginView {
+            domain: &state.config.domain,
+            registrations_open,
+            return_to,
+            signed_in: false,
+            error: Some(message),
+            filled: Some(email),
+            csrf_token: &csrf_token,
+        })),
+    )
+        .into_response()
 }
 
 fn verify_login_password(credential: Option<&Credential>, password: &str) -> bool {
@@ -423,6 +479,7 @@ async fn login_submit<S: AuthStore>(
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
+    let policy = effective_policy(&state).await;
     let credential = state
         .store
         .credential_by_email(form.email.trim())
@@ -430,24 +487,38 @@ async fn login_submit<S: AuthStore>(
         .ok()
         .flatten();
     if !verify_login_password(credential.as_ref(), &form.password) {
-        let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
-        return (
+        return login_error(
+            &state,
             jar,
-            Html(render_login(LoginView {
-                domain: &state.config.domain,
-                registrations_open: state.config.registrations_open,
-                return_to: form.return_to.as_deref(),
-                signed_in: false,
-                error: Some("Wrong email or password."),
-                filled: Some(form.email.trim()),
-                csrf_token: &csrf_token,
-            })),
-        )
-            .into_response();
+            policy.registrations_open,
+            form.return_to.as_deref(),
+            form.email.trim(),
+            "Wrong email or password.",
+        );
     }
     let Some(credential) = credential else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "credential missing").into_response();
     };
+    if !credential.approved {
+        return login_error(
+            &state,
+            jar,
+            policy.registrations_open,
+            form.return_to.as_deref(),
+            form.email.trim(),
+            "Your account is waiting for approval. You can sign in once a moderator has approved it.",
+        );
+    }
+    if policy.require_email_confirmation && !credential.confirmed {
+        return login_error(
+            &state,
+            jar,
+            policy.registrations_open,
+            form.return_to.as_deref(),
+            form.email.trim(),
+            "Confirm your email address before signing in. Open the link in the message we sent you.",
+        );
+    }
 
     // A confirmed authenticator moves the login to a challenge: the password alone must
     // not mint a session, and the challenge expires independently of this request.
@@ -626,6 +697,7 @@ struct RegisterForm {
     password: String,
     password_confirmation: String,
     return_to: Option<String>,
+    invite: Option<String>,
     #[serde(default)]
     csrf_token: String,
 }
@@ -729,17 +801,37 @@ fn plausible_email(value: &str) -> bool {
     !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
 }
 
+fn normalized_invite(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|code| !code.is_empty())
+}
+
 async fn register_page<S: AuthStore>(
     State(state): State<AppState<S>>,
     Query(query): Query<LoginQuery>,
     jar: CookieJar,
 ) -> (CookieJar, Html<String>) {
+    let policy = effective_policy(&state).await;
+    let invite = normalized_invite(query.invite.as_deref());
+    let invite_valid = match invite {
+        Some(code) if policy.invites_enabled => match state.store.invite_valid(code).await {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(%error, "invite validity check failed");
+                false
+            }
+        },
+        _ => false,
+    };
+    let open = policy.registrations_open || (policy.invites_enabled && invite_valid);
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
     (
         jar,
         Html(render_register(RegisterView {
             domain: &state.config.domain,
-            open: state.config.registrations_open,
+            open,
+            invites_enabled: policy.invites_enabled,
+            require_email_confirmation: policy.require_email_confirmation,
+            invite,
             return_to: query.return_to.as_deref(),
             error: None,
             filled: None,
@@ -778,6 +870,31 @@ fn queued_confirmation<S: AuthStore>(
     })
 }
 
+fn registration_notice(
+    jar: CookieJar,
+    title: &str,
+    heading: &str,
+    message: &str,
+    sign_in_href: &str,
+) -> Response {
+    let heading = heading.to_owned();
+    let message = message.to_owned();
+    let sign_in_href = sign_in_href.to_owned();
+    (
+        jar,
+        Html(shell(
+            title,
+            None,
+            view! {
+                <h1>{heading}</h1>
+                <p class="muted">{message}</p>
+                <p><a href=sign_in_href>"Sign in"</a></p>
+            },
+        )),
+    )
+        .into_response()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one handler checks invite/policy, creates account, and issues session"
@@ -789,7 +906,43 @@ async fn register_submit<S: AuthStore>(
     peer: Peer,
     Form(form): Form<RegisterForm>,
 ) -> Response {
-    if !state.config.registrations_open {
+    let policy = effective_policy(&state).await;
+    let invite = normalized_invite(form.invite.as_deref());
+    let mut invite_valid = false;
+    if let Some(code) = invite {
+        if !policy.invites_enabled {
+            return registration_error(
+                &state,
+                jar,
+                &form,
+                &policy,
+                policy.registrations_open,
+                "Invitation links are not enabled on this instance.",
+            );
+        }
+        match state.store.invite_valid(code).await {
+            Ok(true) => invite_valid = true,
+            Ok(false) => {
+                return registration_error(
+                    &state,
+                    jar,
+                    &form,
+                    &policy,
+                    policy.registrations_open,
+                    "That invitation link is not valid, has expired, or has been used up.",
+                );
+            }
+            Err(error) => {
+                tracing::error!(%error, "invite validation failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the invitation could not be checked",
+                )
+                    .into_response();
+            }
+        }
+    }
+    if !policy.registrations_open && !invite_valid {
         return (
             StatusCode::FORBIDDEN,
             "registration is closed on this instance",
@@ -799,6 +952,7 @@ async fn register_submit<S: AuthStore>(
     if !has_valid_csrf(&jar, Some(form.csrf_token.as_str()), None) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
+    let open = policy.registrations_open || invite_valid;
     let verdict = sign_up_verdict(&state, peer.0).await;
     if matches!(
         verdict,
@@ -808,17 +962,32 @@ async fn register_submit<S: AuthStore>(
             &state,
             jar,
             &form,
+            &policy,
+            open,
             "Registration is not available from this network.",
         );
     }
     // An address that must be reviewed still registers: the account exists and the
     // moderator's queue is where it waits. Refusing it here would put the decision in a
     // block table instead of the approval queue that already exists for exactly this.
-    let approved = !matches!(verdict, Some(IpBlockVerdict::RequiresApproval));
+    // A valid invitation is an explicit approval by whoever issued it, so it overrides
+    // both the global approval gate and an IP approval verdict.
+    let approved = if invite_valid {
+        true
+    } else {
+        !policy.approval_required && !matches!(verdict, Some(IpBlockVerdict::RequiresApproval))
+    };
     let registration = match normalized_registration(&form) {
         Ok(registration) => registration,
-        Err(message) => return registration_error(&state, jar, &form, message),
+        Err(message) => return registration_error(&state, jar, &form, &policy, open, message),
     };
+    if policy.require_email_confirmation && state.email_confirmation.is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "email confirmation is required, but this instance has no mail sender configured",
+        )
+            .into_response();
+    }
     let Ok(password_hash) = hash_password(&registration.password) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -827,6 +996,7 @@ async fn register_submit<S: AuthStore>(
             .into_response();
     };
     let confirmation = queued_confirmation(&state, &registration);
+    let invite_code = invite.filter(|_| invite_valid);
     let account = match state
         .store
         .register_local(
@@ -835,19 +1005,39 @@ async fn register_submit<S: AuthStore>(
             &password_hash,
             approved,
             confirmation,
+            invite_code,
         )
         .await
     {
         Ok(account) => account,
         Err(RegisterError::UsernameTaken) => {
-            return registration_error(&state, jar, &form, "That username is already taken.");
+            return registration_error(
+                &state,
+                jar,
+                &form,
+                &policy,
+                open,
+                "That username is already taken.",
+            );
         }
         Err(RegisterError::EmailTaken) => {
             return registration_error(
                 &state,
                 jar,
                 &form,
+                &policy,
+                open,
                 "That email address already has a login.",
+            );
+        }
+        Err(RegisterError::InviteInvalid) => {
+            return registration_error(
+                &state,
+                jar,
+                &form,
+                &policy,
+                open,
+                "That invitation link is not valid, has expired, or has been used up.",
             );
         }
         Err(RegisterError::Database(error)) => {
@@ -859,6 +1049,32 @@ async fn register_submit<S: AuthStore>(
                 .into_response();
         }
     };
+
+    let sign_in_href = with_return("/auth/login", form.return_to.as_deref());
+    if !approved {
+        return registration_notice(
+            jar,
+            "Account awaiting approval · Nodus",
+            "Your account is waiting for approval",
+            &format!(
+                "Thanks, @{}. A moderator needs to approve this account before you can sign in.",
+                account.username
+            ),
+            &sign_in_href,
+        );
+    }
+    if policy.require_email_confirmation {
+        return registration_notice(
+            jar,
+            "Confirm your email · Nodus",
+            "Check your email to confirm your address",
+            &format!(
+                "We sent a confirmation link to {}. Open it to activate your account, then sign in.",
+                registration.email
+            ),
+            &sign_in_href,
+        );
+    }
 
     // A new account arrives signed in: making someone type the password they just chose
     // into the same page is a step that only exists to be clicked past.
@@ -993,6 +1209,8 @@ fn registration_error<S: AuthStore>(
     state: &AppState<S>,
     jar: CookieJar,
     form: &RegisterForm,
+    policy: &RegistrationPolicy,
+    open: bool,
     message: &str,
 ) -> Response {
     let (jar, csrf_token) = ensure_csrf(jar, None, state.config.secure_cookies);
@@ -1000,7 +1218,10 @@ fn registration_error<S: AuthStore>(
         jar,
         Html(render_register(RegisterView {
             domain: &state.config.domain,
-            open: true,
+            open,
+            invites_enabled: policy.invites_enabled,
+            require_email_confirmation: policy.require_email_confirmation,
+            invite: normalized_invite(form.invite.as_deref()),
             return_to: form.return_to.as_deref(),
             error: Some(message),
             filled: Some(RegisterFilled {
@@ -3430,35 +3651,51 @@ struct RegisterFilled<'a> {
 struct RegisterView<'a> {
     domain: &'a str,
     open: bool,
+    invites_enabled: bool,
+    require_email_confirmation: bool,
+    invite: Option<&'a str>,
     return_to: Option<&'a str>,
     error: Option<&'a str>,
     filled: Option<RegisterFilled<'a>>,
     csrf_token: &'a str,
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one page renders both the closed notice and the full registration form"
+)]
 fn render_register(view: RegisterView<'_>) -> String {
     let domain = view.domain.to_owned();
     let sign_in_href = with_return("/auth/login", view.return_to);
     let nav = Some((sign_in_href.clone(), "Sign in".to_owned()));
+    let error = view.error.map(str::to_owned);
+    let invites_enabled = view.invites_enabled;
 
     if !view.open {
+        let closed_message = if invites_enabled {
+            format!(
+                "{domain} is not accepting open sign-ups right now. If you have been given an invitation link, open it to create an account.",
+            )
+        } else {
+            format!(
+                "{domain} is not accepting new accounts right now. Ask an administrator to create one for you.",
+            )
+        };
         return shell(
             "Create account · Nodus",
             nav,
             view! {
                 <h1>"Registration is closed"</h1>
-                <p class="muted">
-                    {format!(
-                        "{domain} is not accepting new accounts right now. Ask an administrator to create one for you.",
-                    )}
-                </p>
+                {error.map(|message| view! { <div class="alert" role="alert">{message}</div> })}
+                <p class="muted">{closed_message}</p>
             },
         );
     }
 
     let return_to = view.return_to.unwrap_or("/").to_owned();
     let csrf_token = view.csrf_token.to_owned();
-    let error = view.error.map(str::to_owned);
+    let invite = view.invite.map(str::to_owned);
+    let require_email_confirmation = view.require_email_confirmation;
     let (username, email) = view.filled.map_or_else(
         || (String::new(), String::new()),
         |filled| (filled.username.to_owned(), filled.email.to_owned()),
@@ -3467,6 +3704,11 @@ fn render_register(view: RegisterView<'_>) -> String {
         "name".to_owned()
     } else {
         username.clone()
+    };
+    let email_hint = if require_email_confirmation {
+        "We will email you a link to confirm this address."
+    } else {
+        "Used to sign in. Nothing is sent to it."
     };
     shell(
         "Create account · Nodus",
@@ -3478,6 +3720,7 @@ fn render_register(view: RegisterView<'_>) -> String {
             <form method="post" action="/auth/register">
                 <input type="hidden" name="return_to" value=return_to/>
                 <input type="hidden" name="csrf_token" value=csrf_token/>
+                {invite.map(|code| view! { <input type="hidden" name="invite" value=code/> })}
                 <div class="field">
                     <label for="username">"Username"</label>
                     <input
@@ -3505,7 +3748,7 @@ fn render_register(view: RegisterView<'_>) -> String {
                         value=email
                         required
                     />
-                    <p class="hint">"Used to sign in. Nothing is sent to it."</p>
+                    <p class="hint">{email_hint}</p>
                 </div>
                 <div class="field">
                     <label for="password">"Password"</label>
@@ -3646,13 +3889,38 @@ mod tests {
         let html = render_register(RegisterView {
             domain: "social.test",
             open: false,
+            invites_enabled: true,
+            require_email_confirmation: false,
+            invite: None,
             return_to: None,
             error: None,
             filled: None,
             csrf_token: "csrf-sample",
         });
         assert!(html.contains("Registration is closed"));
+        assert!(html.contains("invitation link"));
         assert!(!html.contains("action=\"/auth/register\""));
+    }
+
+    #[test]
+    fn an_invitation_is_preserved_in_the_form_and_confirmation_is_explained() {
+        let html = render_register(RegisterView {
+            domain: "social.test",
+            open: true,
+            invites_enabled: true,
+            require_email_confirmation: true,
+            invite: Some("invite-code"),
+            return_to: Some("/home"),
+            error: Some("That username is already taken."),
+            filled: None,
+            csrf_token: "csrf-sample",
+        });
+        assert!(
+            html.contains("name=\"invite\" value=\"invite-code\""),
+            "{html}"
+        );
+        assert!(html.contains("confirm this address"), "{html}");
+        assert!(html.contains("That username is already taken."), "{html}");
     }
 
     #[test]
@@ -3663,6 +3931,7 @@ mod tests {
             password: "correct horse".to_owned(),
             password_confirmation: "correct horse".to_owned(),
             return_to: None,
+            invite: None,
             csrf_token: String::new(),
         };
         let registration = normalized_registration(&form).expect("valid form");
@@ -3679,6 +3948,7 @@ mod tests {
             password: password.to_owned(),
             password_confirmation: password.to_owned(),
             return_to: None,
+            invite: None,
             csrf_token: String::new(),
         };
         assert!(normalized_registration(&base("ab", "a@b.test", "longenough")).is_err());

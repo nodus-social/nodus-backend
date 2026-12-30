@@ -22,10 +22,12 @@ use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 /// reports" while appeals, the instance rules, the spam autopilot, quarantined media and the
 /// block-list transfer were all served and all unannounced.
 ///
-/// The first three are the recommender's (`feed_accounts`, `events`, `sync_token`), served by
-/// this instance's `nodus-feed` process on the same origin. The rest are answered by this
-/// API. `tests/capabilities.rs` holds the feature-to-path table and fails when a name here
-/// stops answering or a route appears that no name covers.
+/// The legacy recommender (`nodus-feed`/`nodus-calc`) and its three flags
+/// (`feed_accounts`, `events`, `sync_token`) are retired pending redesign and are no
+/// longer advertised here. Every name below is answered by this API (or the shell, as
+/// documented in `tests/capabilities.rs`). `tests/capabilities.rs` holds the
+/// feature-to-path table and fails when a name here stops answering or a route appears
+/// that no name covers.
 ///
 /// `admin` and `moderation` stay: they mean "this instance has an administration (or
 /// moderation) area at all". The pages inside those areas are named separately at the end
@@ -33,12 +35,7 @@ use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 /// have without losing the area's door — and a peer that serves them all must draw every
 /// one. New names are appended rather than sorted: clients compare the array, so a reorder
 /// is churn with no meaning.
-pub const FEATURES: [&str; 75] = [
-    // Recommender (`nodus-feed`), same origin: `/api/v1/feed/accounts`, `/api/v1/events`,
-    // `/api/v1/sync/token`.
-    "feed_accounts",
-    "events",
-    "sync_token",
+pub const FEATURES: [&str; 72] = [
     // This API's own doors, in the order they were published.
     "admin",
     "moderation",

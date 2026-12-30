@@ -527,8 +527,23 @@ async fn fetch_media_with_type_inner(
             return None;
         }
     };
-    if !response.status().is_success() {
-        tracing::debug!(%url, status = %response.status(), "media host refused the read");
+    let status = response.status();
+    if !status.is_success() {
+        if status.is_client_error() || status.is_server_error() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            tracing::warn!(
+                %url,
+                %status,
+                retry_after,
+                "media host refused the read"
+            );
+        } else {
+            tracing::debug!(%url, %status, "media host returned a non-success status");
+        }
         return None;
     }
     let content_type = response

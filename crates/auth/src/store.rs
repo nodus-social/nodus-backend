@@ -7,6 +7,7 @@
 use std::future::Future;
 
 use chrono::{DateTime, Duration, Utc};
+use nodus_server_store::registration::RegistrationPolicy;
 use sqlx::PgPool;
 use thiserror::Error;
 
@@ -38,6 +39,8 @@ pub enum RegisterError {
     UsernameTaken,
     #[error("that email address already has a login")]
     EmailTaken,
+    #[error("that invitation link is not valid")]
+    InviteInvalid,
     #[error(transparent)]
     Database(#[from] Error),
 }
@@ -80,6 +83,8 @@ pub struct Credential {
     pub display_name: String,
     pub email: String,
     pub password_hash: String,
+    pub approved: bool,
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +151,17 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         &self,
         account_id: &str,
     ) -> impl Future<Output = Result<Option<Credential>, Error>> + Send;
+
+    /// The effective runtime registration policy, or the configured defaults when no row
+    /// has been saved.
+    fn registration_policy(
+        &self,
+        default_open: bool,
+        default_require_email_confirmation: bool,
+    ) -> impl Future<Output = Result<RegistrationPolicy, Error>> + Send;
+
+    /// Whether a code names a live, unexhausted invitation.
+    fn invite_valid(&self, code: &str) -> impl Future<Output = Result<bool, Error>> + Send;
 
     fn account_overview(
         &self,
@@ -302,6 +318,7 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         password_hash: &str,
         approved: bool,
         confirmation: Option<Confirmation>,
+        invite: Option<&str>,
     ) -> impl Future<Output = Result<SessionAccount, RegisterError>> + Send;
 
     /// Marks an address confirmed and returns the username, or `None` when the token is
@@ -569,6 +586,7 @@ impl PgAuthStore {
         password_hash: &str,
         approved: bool,
         confirmation: Option<Confirmation>,
+        invite: Option<&str>,
     ) -> Result<SessionAccount, RegisterError> {
         let mut tx = pool.begin().await?;
 
@@ -589,6 +607,12 @@ impl PgAuthStore {
                 .await?;
         if email_taken {
             return Err(RegisterError::EmailTaken);
+        }
+
+        if let Some(code) = invite {
+            if !nodus_server_store::invites::consume_in(&mut *tx, code).await? {
+                return Err(RegisterError::InviteInvalid);
+            }
         }
 
         let id = ulid::Ulid::new().to_string();
@@ -678,8 +702,9 @@ fn name_clash(error: sqlx::Error) -> RegisterError {
 
 impl AuthStore for PgAuthStore {
     async fn credential_by_email(&self, email: &str) -> Result<Option<Credential>, Error> {
-        let row = sqlx::query_as::<_, (String, String, String, String, String)>(
-            "SELECT c.account_id, a.username::text, a.display_name, c.email::text, c.password_hash \
+        let row = sqlx::query_as::<_, (String, String, String, String, String, bool, bool)>(
+            "SELECT c.account_id, a.username::text, a.display_name, c.email::text, c.password_hash, \
+                    a.approved, c.confirmed_at IS NOT NULL \
              FROM account_credential c JOIN account a ON a.id = c.account_id \
              WHERE c.email = $1 AND a.suspended_at IS NULL AND a.deleted_at IS NULL",
         )
@@ -687,19 +712,24 @@ impl AuthStore for PgAuthStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
-            |(account_id, username, display_name, email, password_hash)| Credential {
-                account_id,
-                username,
-                display_name,
-                email,
-                password_hash,
+            |(account_id, username, display_name, email, password_hash, approved, confirmed)| {
+                Credential {
+                    account_id,
+                    username,
+                    display_name,
+                    email,
+                    password_hash,
+                    approved,
+                    confirmed,
+                }
             },
         ))
     }
 
     async fn credential_by_account(&self, account_id: &str) -> Result<Option<Credential>, Error> {
-        let row = sqlx::query_as::<_, (String, String, String, String, String)>(
-            "SELECT c.account_id, a.username::text, a.display_name, c.email::text, c.password_hash \
+        let row = sqlx::query_as::<_, (String, String, String, String, String, bool, bool)>(
+            "SELECT c.account_id, a.username::text, a.display_name, c.email::text, c.password_hash, \
+                    a.approved, c.confirmed_at IS NOT NULL \
              FROM account_credential c JOIN account a ON a.id = c.account_id \
              WHERE c.account_id = $1 AND a.suspended_at IS NULL AND a.deleted_at IS NULL",
         )
@@ -707,14 +737,35 @@ impl AuthStore for PgAuthStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(
-            |(account_id, username, display_name, email, password_hash)| Credential {
-                account_id,
-                username,
-                display_name,
-                email,
-                password_hash,
+            |(account_id, username, display_name, email, password_hash, approved, confirmed)| {
+                Credential {
+                    account_id,
+                    username,
+                    display_name,
+                    email,
+                    password_hash,
+                    approved,
+                    confirmed,
+                }
             },
         ))
+    }
+
+    async fn registration_policy(
+        &self,
+        default_open: bool,
+        default_require_email_confirmation: bool,
+    ) -> Result<RegistrationPolicy, Error> {
+        Ok(nodus_server_store::registration::load(
+            &self.pool,
+            default_open,
+            default_require_email_confirmation,
+        )
+        .await?)
+    }
+
+    async fn invite_valid(&self, code: &str) -> Result<bool, Error> {
+        Ok(nodus_server_store::invites::is_valid(&self.pool, code).await?)
     }
 
     async fn account_overview(&self, account_id: &str) -> Result<Option<AccountOverview>, Error> {
@@ -758,6 +809,7 @@ impl AuthStore for PgAuthStore {
         password_hash: &str,
         approved: bool,
         confirmation: Option<Confirmation>,
+        invite: Option<&str>,
     ) -> Result<SessionAccount, RegisterError> {
         Self::register_local_with(
             &self.pool,
@@ -766,6 +818,7 @@ impl AuthStore for PgAuthStore {
             password_hash,
             approved,
             confirmation,
+            invite,
         )
         .await
     }

@@ -1,39 +1,39 @@
 # syntax=docker/dockerfile:1
 
-# nodus-backend binaries: one shared workspace build of all six role binaries.
+# nodus-backend binaries: one shared workspace build of all eight role binaries.
 #
 # The build runs from a multi-repo, superproject-style context root, not from
 # this repository alone. Every tree is one Cargo dependency graph: nodus-backend
-# reaches sdk/, server-sdk/ and recommender/ by path, so all four must sit next
-# to each other under the context root:
+# reaches sdk/ and server-sdk/ by path, so all three must sit next to each other
+# under the context root:
 #
 #     <context>/
 #       nodus-backend/   this repository (the Cargo workspace)
 #       sdk/             nodus-social/nodus-sdk
 #       server-sdk/      nodus-social/nodus-server-sdk
-#       recommender/     nodus-social/nodus-recommender
 #
 # This file compiles the binaries and exports them; `Dockerfile.runtime` beside
 # it layers each role's runtime image on top of them, so a change to a runtime
-# package never recompiles Rust and the six binaries compile once for all six
-# images. Build the binaries from the directory that holds those four trees:
+# package never recompiles Rust and the eight binaries compile once for all eight
+# images. Build the binaries from the directory that holds those three trees:
 #
 #     docker buildx build --target binaries \
 #       --output type=local,dest=dist -f nodus-backend/Dockerfile .
 #
-# That writes nodus-{api,media,feed,scan,prune,calc} into dist/. Then build a
-# role against that directory as the `binaries` build context:
+# That writes nodus-{api,media,scan,prune,docs,propagator,sync-provider,
+# sync-listener} into dist/. Then build a role against that directory as the
+# `binaries` build context:
 #
 #     docker buildx build -f nodus-backend/Dockerfile.runtime \
 #       --build-context binaries=dist --target runtime-api \
 #       -t nodus-backend-api:dev .
 #
-# The six published images are ghcr.io/nodus-social/nodus-backend-{api,media,
-# feed,scan,prune,calc}.
+# The eight published images are ghcr.io/nodus-social/nodus-backend-{api,media,
+# scan,prune,docs,propagator,sync-provider,sync-listener}.
 #
-# Dockerfile.dockerignore beside this file keeps that context to the four trees
+# Dockerfile.dockerignore beside this file keeps that context to the three trees
 # (no target/, dist/, .git/, docs or local .env files). The workflow checks the
-# three sibling repositories out beside nodus-backend and builds this target
+# two sibling repositories out beside nodus-backend and builds this target
 # from the root directory as the context.
 
 ARG RUST_VERSION=1-bookworm
@@ -63,17 +63,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=nodus-cargo-registry 
     --mount=type=cache,target=/usr/local/cargo/git,id=nodus-cargo-git \
     --mount=type=cache,target=/src/nodus-backend/target,id=nodus-server-target \
     cargo build --release \
-      --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan \
-      --bin nodus-prune --bin nodus-calc --bin nodus-docs --bin nodus-propagator \
+      --bin nodus-api --bin nodus-media --bin nodus-scan \
+      --bin nodus-prune --bin nodus-docs --bin nodus-propagator \
+      --bin nodus-sync-provider --bin nodus-sync-listener \
  && mkdir -p /out \
- && cp target/release/nodus-api target/release/nodus-media target/release/nodus-feed \
-       target/release/nodus-scan target/release/nodus-prune target/release/nodus-calc \
-       target/release/nodus-docs target/release/nodus-propagator /out/
+ && cp target/release/nodus-api target/release/nodus-media \
+       target/release/nodus-scan target/release/nodus-prune \
+       target/release/nodus-docs target/release/nodus-propagator \
+       target/release/nodus-sync-provider target/release/nodus-sync-listener /out/
 
 # The exported artifact of this file: every role binary at the root of a scratch
-# image, so `--output type=local,dest=dist` writes `dist/nodus-api` and its five
+# image, so `--output type=local,dest=dist` writes `dist/nodus-api` and its seven
 # siblings and `--from=binaries` in Dockerfile.runtime reads them back. Runtime
-# stages live in Dockerfile.runtime so the six images can be built (and rebuilt)
+# stages live in Dockerfile.runtime so the eight images can be built (and rebuilt)
 # without touching the workspace compile above.
 FROM scratch AS binaries
 COPY --from=build /out/ /

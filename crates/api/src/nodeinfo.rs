@@ -50,6 +50,7 @@ async fn discovery(State(state): State<AppState>) -> Json<Value> {
 /// a crawler's poll costs one round trip.
 async fn document(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let usage = state.store().nodeinfo_usage().await?;
+    let policy = state.effective_registration_policy().await;
     let instance = state.instance();
     Ok(Json(json!({
         "version": "2.0",
@@ -59,7 +60,7 @@ async fn document(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         },
         "protocols": ["activitypub"],
         "services": { "inbound": [], "outbound": [] },
-        "openRegistrations": instance.registrations_open,
+        "openRegistrations": policy.registrations_open,
         "usage": {
             "users": {
                 "total": usage.users_total,

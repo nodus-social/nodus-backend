@@ -14,6 +14,15 @@ use crate::config::{Bootstrap, Config};
 /// one: a service that dies during start-up is exactly the one whose log matters.
 #[must_use]
 pub fn init(node: &str) -> std::sync::Arc<Agent> {
+    init_with_default_filter(node, "info,tower_http=info")
+}
+
+/// The same, with the filter used when `RUST_LOG` is unset.
+///
+/// `docs` and `propagator` only log their own crate at `info` by default, and a service
+/// that adopts telemetry must not quietly start logging every dependency at `info`.
+#[must_use]
+pub fn init_with_default_filter(node: &str, default_filter: &str) -> std::sync::Arc<Agent> {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -24,7 +33,7 @@ pub fn init(node: &str) -> std::sync::Arc<Agent> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,tower_http=info".into()),
+                .unwrap_or_else(|_| default_filter.to_owned().into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .with(TelemetryLayer::new(agent.ring(), agent.live()))

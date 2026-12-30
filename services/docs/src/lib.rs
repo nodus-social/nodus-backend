@@ -22,6 +22,7 @@ use nodus_server_proto::docs::{
     DeregisterInstanceRequest, DeregisterInstanceResponse, RegisterSpecRequest,
     RegisterSpecResponse,
 };
+use nodus_server_runtime as runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, RwLock};
@@ -202,14 +203,25 @@ pub fn plan_on(var: &str, default_http: &str) -> (&'static str, &'static str, St
 
 /// Runs `nodus-docs` standalone, reading bind addresses from the environment.
 pub async fn run() -> anyhow::Result<()> {
+    let agent = runtime::init_with_default_filter("docs", "nodus_docs=info");
     let http_bind: SocketAddr = std::env::var("NODUS_BIND")
         .unwrap_or_else(|_| DEFAULT_HTTP_BIND.to_owned())
         .parse()?;
     let grpc_bind: SocketAddr = std::env::var("NODUS_DOCS_GRPC_BIND")
         .unwrap_or_else(|_| DEFAULT_GRPC_BIND.to_owned())
         .parse()?;
-    let (_tx, rx) = watch::channel(false);
-    run_until(http_bind, grpc_bind, rx).await
+    let telemetry = runtime::read_telemetry()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .map(|address| runtime::serve_telemetry(address, agent));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let shutdown = tokio::spawn(async move {
+        runtime::shutdown().await;
+        let _ = stop_tx.send(true);
+    });
+    let result = run_until(http_bind, grpc_bind, stop_rx).await;
+    shutdown.abort();
+    runtime::stop_telemetry(telemetry).await;
+    result
 }
 
 /// Runs `nodus-docs` on explicit HTTP and gRPC addresses until `stop` becomes `true`.

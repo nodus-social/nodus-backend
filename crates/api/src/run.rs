@@ -129,6 +129,7 @@ where
     )
     .with_authorized_fetch(config.authorized_fetch)
     .with_require_email_confirmation(config.require_email_confirmation)
+    .with_mail_configured(mail.is_some())
     .with_account_delete_grace_days(config.account_delete_grace_days)
     .with_home(home.clone())
     .with_vapid(config.vapid.clone().map(Arc::new))
@@ -252,6 +253,7 @@ fn router(
         )
         .with_authorized_fetch(config.authorized_fetch)
         .with_require_email_confirmation(config.require_email_confirmation)
+        .with_mail_configured(mail.is_some())
         .with_account_delete_grace_days(config.account_delete_grace_days)
         .with_home(home)
         .with_vapid(config.vapid.clone().map(Arc::new))
@@ -265,6 +267,7 @@ fn router(
             issuer: config.instance.base_url.clone(),
             secure_cookies: config.secure_cookies,
             registrations_open: config.registrations_open,
+            require_email_confirmation: config.require_email_confirmation,
         },
     );
     if mail.is_some() {

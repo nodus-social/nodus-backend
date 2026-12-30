@@ -26,8 +26,8 @@ const RECOMPUTE_CONCURRENCY: usize = 4;
 const RECOMPUTE_BATCH: i64 = 50;
 const RECOMPUTE_REMOTE_SPACING: Duration = Duration::from_millis(100);
 const STARTUP_DELAY: Duration = Duration::from_secs(15);
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
-const SWEEP_BATCH: i64 = 8;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+const SWEEP_BATCH: i64 = 16;
 const FETCH_SPACING: Duration = Duration::from_millis(250);
 
 static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
@@ -57,7 +57,10 @@ pub struct RecomputeReport {
 /// Whether a media row is eligible for background federation / preview enrichment.
 pub(crate) fn needs_preview(row: &MediaRow) -> bool {
     row.remote
-        && row.remote_url.is_some()
+        && row
+            .remote_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
         && row.quarantine_state != "quarantined"
         && (row.content_type.starts_with("image/")
             || row.content_type.starts_with("video/")
@@ -109,7 +112,15 @@ async fn enrich_row(state: &AppState, row: &MediaRow) {
     if !needs_preview(row) {
         return;
     }
-    let _ = federated_media::federate_attachment_row(state, row).await;
+    if !federated_media::federate_attachment_row(state, row).await {
+        tracing::warn!(
+            media = %row.id,
+            status = ?row.status_id,
+            url = row.remote_url.as_deref().unwrap_or_default(),
+            content_type = %row.content_type,
+            "background federated media fetch failed"
+        );
+    }
 }
 
 /// Schedules a non-blocking background task to federate and enrich any remote attachments
@@ -660,6 +671,14 @@ mod tests {
         let mut no_url = base.clone();
         no_url.remote_url = None;
         assert!(!needs_preview(&no_url));
+
+        let mut empty_url = base.clone();
+        empty_url.remote_url = Some(String::new());
+        assert!(!needs_preview(&empty_url));
+
+        let mut blank_url = base.clone();
+        blank_url.remote_url = Some("   ".to_owned());
+        assert!(!needs_preview(&blank_url));
 
         let mut quarantined = base.clone();
         quarantined.quarantine_state = "quarantined".to_owned();

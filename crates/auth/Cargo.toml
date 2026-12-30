@@ -17,6 +17,7 @@ data-encoding = "2"
 hmac = "0.12"
 leptos = { workspace = true }
 nodus-mail = { workspace = true }
+nodus-server-store = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

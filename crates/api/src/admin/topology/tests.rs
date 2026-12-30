@@ -1,13 +1,16 @@
-//! The log collector against streams that end, fail, or stay open forever.
+//! The log collector against streams that end, fail, or stay open forever, and the
+//! target list the topology view builds from the process environment.
 
+use std::path::Path;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use futures_util::{stream, StreamExt};
 use nodus_server_proto::telemetry::LogEntry;
+use nodus_server_transport::Address;
 use tonic::Status;
 
-use super::collect_logs;
+use super::{collect_logs, resolve_targets, Target};
 
 fn sample_entry(message: &str) -> LogEntry {
     LogEntry {
@@ -16,6 +19,124 @@ fn sample_entry(message: &str) -> LogEntry {
         target: "nodus_server_api".to_owned(),
         message: message.to_owned(),
     }
+}
+
+fn names(targets: &[Target]) -> Vec<&str> {
+    targets.iter().map(Target::name).collect()
+}
+
+fn socket<'a>(targets: &'a [Target], name: &str) -> &'a Path {
+    match targets.iter().find(|target| target.name() == name) {
+        Some(Target::Socket { path, .. }) => path,
+        other => panic!("{name} is not a socket target: {other:?}"),
+    }
+}
+
+fn url<'a>(targets: &'a [Target], name: &str) -> &'a str {
+    match targets.iter().find(|target| target.name() == name) {
+        Some(Target::Http { url, .. }) => url,
+        other => panic!("{name} is not an HTTP target: {other:?}"),
+    }
+}
+
+#[test]
+fn an_unconfigured_process_has_no_nodes() {
+    assert!(resolve_targets("", None, None).is_empty());
+}
+
+#[test]
+fn a_process_with_its_own_socket_shows_itself_sorted_with_the_others() {
+    let self_address = Address::Path("/run/nodus/api-telemetry.sock".into());
+    let targets = resolve_targets("", Some(&self_address), None);
+    assert_eq!(names(&targets), vec!["api"]);
+    assert_eq!(
+        socket(&targets, "api"),
+        Path::new("/run/nodus/api-telemetry.sock")
+    );
+
+    let targets = resolve_targets(
+        "scan=unix:/run/nodus/scan.sock",
+        Some(&self_address),
+        Some("api2"),
+    );
+    assert_eq!(names(&targets), vec!["api2", "scan"]);
+}
+
+#[test]
+fn a_self_tcp_bind_is_probed_on_loopback() {
+    let v4 = Address::Tcp("0.0.0.0:9091".parse().expect("IPv4 socket"));
+    let targets = resolve_targets("", Some(&v4), Some("api"));
+    assert_eq!(names(&targets), vec!["api"]);
+    assert_eq!(url(&targets, "api"), "http://127.0.0.1:9091");
+
+    let v6 = Address::Tcp("[::]:9092".parse().expect("IPv6 socket"));
+    let targets = resolve_targets("", Some(&v6), Some("api"));
+    assert_eq!(url(&targets, "api"), "http://[::1]:9092");
+}
+
+#[test]
+fn the_full_union_is_complete_and_sorted() {
+    let listed = "propagator=unix:/run/propagator.sock,api2=unix:/run/api2.sock,\
+                  scan=unix:/run/scan.sock,media=unix:/run/media.sock,\
+                  docs=http://docs:3006,prune=unix:/run/prune.sock,\
+                  media2=unix:/run/media2.sock,api=unix:/run/api.sock";
+    let self_address = Address::Path("/run/api.sock".into());
+    let targets = resolve_targets(listed, Some(&self_address), Some("api"));
+    assert_eq!(
+        names(&targets),
+        vec![
+            "api",
+            "api2",
+            "docs",
+            "media",
+            "media2",
+            "propagator",
+            "prune",
+            "scan"
+        ]
+    );
+    assert_eq!(targets.len(), 8);
+}
+
+#[test]
+fn unix_and_http_addresses_keep_their_transport() {
+    let targets = resolve_targets(
+        "a=unix:/run/a.sock,b=unix:///run/b.sock,c=http://host:9091,\
+         d=https://host:9092,e=tcp://host:9093",
+        None,
+        None,
+    );
+    assert_eq!(names(&targets), vec!["a", "b", "c", "d", "e"]);
+    assert_eq!(socket(&targets, "a"), Path::new("/run/a.sock"));
+    assert_eq!(socket(&targets, "b"), Path::new("/run/b.sock"));
+    assert_eq!(url(&targets, "c"), "http://host:9091");
+    assert_eq!(url(&targets, "d"), "https://host:9092");
+    assert_eq!(url(&targets, "e"), "tcp://host:9093");
+    assert_eq!(targets[0].transport(), "unix");
+    assert_eq!(targets[2].transport(), "http");
+}
+
+#[test]
+fn duplicate_names_keep_the_first_entry() {
+    let targets = resolve_targets(
+        "api=unix:/first.sock,media=unix:/media.sock,api=unix:/second.sock",
+        None,
+        None,
+    );
+    assert_eq!(names(&targets), vec!["api", "media"]);
+    assert_eq!(socket(&targets, "api"), Path::new("/first.sock"));
+}
+
+#[test]
+fn malformed_entries_are_skipped_without_dropping_valid_ones() {
+    let targets = resolve_targets(
+        ",,missing-equals,=unix:/empty.sock,api=,api=unix:,scan=ftp://bad,\
+         prune = unix:/run/prune.sock ",
+        None,
+        None,
+    );
+    assert_eq!(names(&targets), vec!["prune"]);
+    assert_eq!(socket(&targets, "prune"), Path::new("/run/prune.sock"));
 }
 
 #[tokio::test]

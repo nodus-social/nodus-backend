@@ -8,7 +8,7 @@ Instance server backend (Rust **edition 2021**). Owns HTTP/ActivityPub API, auth
 - **Warnings & CI**: `warnings = { level = "deny", priority = -1 }` in `Cargo.toml` and `RUSTFLAGS: -D warnings` in `.github/workflows/docker.yml`. Keep `#[cfg(test)] mod tests` at the **bottom** of source files (`clippy::items_after_test_module`).
 - **Version tags only**: pin GitHub Actions and Docker base images to verified latest version tags (never commit hashes or `@sha256:` digests) with `Swatinem/rust-cache`.
 - **Never run `cargo test -p nodus-server-api` without `--lib`** (integration tests require a live Postgres DB).
-- **Services & images**: 8 published role images (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`) plus umbrella binary `services/nodus`.
+- **Services & images**: 8 published role images (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`) plus umbrella binary `services/nodus`.
 - **Auth, invites, OIDC & session security**:
   - Built-in OAuth 2.1 + optional custom OIDC provider and account invitations/approvals (`0086_invites_and_oidc.sql`).
   - Extract real client IPs only through `NODUS_TRUSTED_PROXIES`.

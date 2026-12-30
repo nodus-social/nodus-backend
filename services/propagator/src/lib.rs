@@ -19,6 +19,7 @@ use axum::Router;
 use futures_util::Stream;
 use nodus_server_proto::events::event_propagator_server::{EventPropagator, EventPropagatorServer};
 use nodus_server_proto::events::{PublishAck, UpdateBatch, UpdateEvent};
+use nodus_server_runtime as runtime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
@@ -177,14 +178,25 @@ pub fn plan_on(var: &str, default_http: &str) -> (&'static str, &'static str, St
 
 /// Runs `nodus-propagator` standalone, reading bind addresses from the environment.
 pub async fn run() -> anyhow::Result<()> {
+    let agent = runtime::init_with_default_filter("propagator", "nodus_propagator=info");
     let http_bind: SocketAddr = std::env::var("NODUS_BIND")
         .unwrap_or_else(|_| DEFAULT_HTTP_BIND.to_owned())
         .parse()?;
     let grpc_bind: SocketAddr = std::env::var("NODUS_PROPAGATOR_GRPC_BIND")
         .unwrap_or_else(|_| DEFAULT_GRPC_BIND.to_owned())
         .parse()?;
-    let (_tx, rx) = watch::channel(false);
-    run_until(http_bind, grpc_bind, rx).await
+    let telemetry = runtime::read_telemetry()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .map(|address| runtime::serve_telemetry(address, agent));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let shutdown = tokio::spawn(async move {
+        runtime::shutdown().await;
+        let _ = stop_tx.send(true);
+    });
+    let result = run_until(http_bind, grpc_bind, stop_rx).await;
+    shutdown.abort();
+    runtime::stop_telemetry(telemetry).await;
+    result
 }
 
 /// Runs `nodus-propagator` on explicit HTTP and gRPC addresses until `stop` becomes `true`.

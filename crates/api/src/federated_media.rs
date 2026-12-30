@@ -456,7 +456,7 @@ pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) ->
         .filter(|h| *h > 0);
     let blurhash = preview.as_ref().map(|p| p.blurhash.as_str());
 
-    if let Err(error) = media::promote_remote_attachment(
+    match media::promote_remote_attachment(
         pool,
         &row.id,
         &digest,
@@ -468,8 +468,15 @@ pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) ->
     )
     .await
     {
-        tracing::warn!(%error, media = %row.id, "could not promote remote media_attachment");
-        return false;
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(media = %row.id, "remote media_attachment disappeared before promotion");
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(%error, media = %row.id, "could not promote remote media_attachment");
+            return false;
+        }
     }
     let _ = media::record_federated_media_source(pool, url, &row.id).await;
     true

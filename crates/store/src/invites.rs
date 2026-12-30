@@ -59,9 +59,39 @@ pub async fn revoke(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
     Ok(result.rows_affected() > 0)
 }
 
+/// Whether a code currently names an unexpired invite with a use left.
+///
+/// This is the read-only check a page makes before it renders a form. Committing the use
+/// is still [`consume`]/[`consume_in`], which repeats the same predicates atomically.
+pub async fn is_valid(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM invites
+             WHERE code = $1
+               AND uses < max_uses
+               AND (expires_at IS NULL OR expires_at > now())
+         )",
+    )
+    .bind(code.trim())
+    .fetch_one(pool)
+    .await?;
+    Ok(valid)
+}
+
 /// Atomically consumes one use of a valid, non-expired invite code.
 /// Returns `true` if a use was consumed, `false` if the code is missing, exhausted, or expired.
 pub async fn consume(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
+    consume_in(pool, code).await
+}
+
+/// The same consumption on a caller's connection or transaction.
+///
+/// Registration calls this inside the transaction that creates the account, so a refused
+/// username or a rolled-back account cannot burn a use.
+pub async fn consume_in<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    code: &str,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE invites
          SET uses = uses + 1
@@ -70,7 +100,7 @@ pub async fn consume(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
            AND (expires_at IS NULL OR expires_at > now())",
     )
     .bind(code.trim())
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
 }

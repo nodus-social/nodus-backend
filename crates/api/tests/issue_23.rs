@@ -92,7 +92,14 @@ async fn a_tcp_listener_enforces_no_access_and_records_the_session_network() {
         let password = "correct horse battery";
         let hash = nodus_auth::hash_password(password).expect("hash password");
         let account = PgAuthStore::new(pool.clone())
-            .register_local("ipblocked", "ipblocked@example.test", &hash, true, None)
+            .register_local(
+                "ipblocked",
+                "ipblocked@example.test",
+                &hash,
+                true,
+                None,
+                None,
+            )
             .await
             .expect("register account");
 

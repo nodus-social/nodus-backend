@@ -70,12 +70,8 @@ struct ReplyTask {
 /// one bounded background task (single-flight per focal status, inside the shared
 /// background permit pool). The caller serves whatever ancestors and replies are already
 /// stored instead of waiting on the peer. Every failure is recorded against the focal
-/// status and the new rows are published as live `update` events.
-pub(crate) async fn prepare_thread(
-    state: &AppState,
-    row: &StatusRow,
-    viewer: Option<&str>,
-) -> ApiResult<bool> {
+/// status; the stored rows are historical backfill, not per-row live updates.
+pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResult<bool> {
     let focal = focal_status(state, row).await?;
     if focal.local {
         return Ok(false);
@@ -90,7 +86,6 @@ pub(crate) async fn prepare_thread(
     let state = state.clone();
     let row = row.clone();
     let focal_id = focal.id.clone();
-    let viewer = viewer.map(str::to_owned);
     tokio::spawn(async move {
         let gate = state
             .remote_budget()
@@ -106,7 +101,7 @@ pub(crate) async fn prepare_thread(
             Ok(true) => {}
             _ => return,
         }
-        if let Err(error) = prepare_thread_inline(&state, &row, viewer.as_deref()).await {
+        if let Err(error) = prepare_thread_inline(&state, &row).await {
             tracing::warn!(status = %focal_id, message = error.message(), "remote thread backfill failed");
         }
     });
@@ -114,11 +109,7 @@ pub(crate) async fn prepare_thread(
 }
 
 /// One bounded crawl, recorded against the focal status.
-async fn prepare_thread_inline(
-    state: &AppState,
-    row: &StatusRow,
-    viewer: Option<&str>,
-) -> ApiResult<()> {
+async fn prepare_thread_inline(state: &AppState, row: &StatusRow) -> ApiResult<()> {
     let focal = focal_status(state, row).await?;
     if focal.local {
         return Ok(());
@@ -131,7 +122,6 @@ async fn prepare_thread_inline(
     let budget = Budget::start(THREAD_REQUEST_BUDGET);
     let mut crawl = Crawl::new(state, signer.as_ref(), &budget);
     run(&mut crawl, focal_uri).await;
-    let new_status_ids = std::mem::take(&mut crawl.new_status_ids);
     if crawl.failed {
         let reason = crawl.failure.unwrap_or("remote thread backfill failed");
         tracing::warn!(
@@ -145,7 +135,6 @@ async fn prepare_thread_inline(
         remote_thread_backfill::mark_complete(pool, &focal.id).await?;
         crate::client_sync::notify_backfill_done(&format!("thread:{}", focal.id));
     }
-    crate::backfill::publish_backfilled_statuses(state, viewer, &new_status_ids).await;
     Ok(())
 }
 

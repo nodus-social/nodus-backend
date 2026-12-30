@@ -19,6 +19,7 @@ pub mod invites;
 mod ip_blocks;
 mod media;
 mod moderation_rules;
+mod registration_policy;
 mod relays;
 mod reports;
 mod rules;
@@ -959,6 +960,7 @@ pub fn router() -> Router<AppState> {
         .merge(forwarded::router())
         .merge(ip_blocks::router())
         .merge(invites::router())
+        .merge(registration_policy::router())
         .merge(scanners::router())
         .merge(media::router())
         .merge(rules::router())

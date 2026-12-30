@@ -417,10 +417,12 @@ workspace build stage and carrying only that role's binary:
 | --- | --- | --- |
 | API | `ghcr.io/nodus-social/nodus-backend-api` | `nodus-api` (with `ffmpeg`/`ffprobe`) |
 | media | `ghcr.io/nodus-social/nodus-backend-media` | `nodus-media` (with `ffmpeg`/`ffprobe`) |
-| feed | `ghcr.io/nodus-social/nodus-backend-feed` | `nodus-feed` |
 | scan | `ghcr.io/nodus-social/nodus-backend-scan` | `nodus-scan` |
 | prune | `ghcr.io/nodus-social/nodus-backend-prune` | `nodus-prune` |
-| calc | `ghcr.io/nodus-social/nodus-backend-calc` | `nodus-calc` |
+| docs | `ghcr.io/nodus-social/nodus-backend-docs` | `nodus-docs` |
+| propagator | `ghcr.io/nodus-social/nodus-backend-propagator` | `nodus-propagator` |
+| sync-provider | `ghcr.io/nodus-social/nodus-backend-sync-provider` | `nodus-sync-provider` |
+| sync-listener | `ghcr.io/nodus-social/nodus-backend-sync-listener` | `nodus-sync-listener` |
 
 The entrypoint is `tini` and each image's default command is its binary, so no command
 override is needed:
@@ -430,21 +432,21 @@ docker run -d --env-file nodus.env ghcr.io/nodus-social/nodus-backend-api
 ```
 
 The API and media images carry `ffmpeg`/`ffprobe`; the API spawns them in-process when
-it renders uploaded image and video variants, and the `feed`, `scan`, `prune` and `calc`
-images do not carry them.
+it renders uploaded image and video variants, and the `scan`, `prune`, `docs`,
+`propagator`, `sync-provider` and `sync-listener` images do not carry them.
 
 `latest` and `main` follow the main branch and `sha-<short>` pins a commit; a `v*` tag
 publishes the semver tags (`1.2`, `1.2.3`) beside the literal tag on every role image.
 The `nodus.pins` label names the trees the image was built from, in the order
-`nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>,recommender@<sha>`.
+`nodus-backend@<sha>,sdk@<sha>,server-sdk@<sha>`.
 
 ### Building the images
 
 The compile and the runtime layer are two Dockerfiles. `Dockerfile` compiles the whole
-Cargo workspace once and exports all six binaries from its `binaries` target;
+Cargo workspace once and exports all eight binaries from its `binaries` target;
 `Dockerfile.runtime` holds every runtime stage and reads its binary from a `binaries`
 build context, so a runtime package change never recompiles Rust. Build one role from
-the context root that holds the four trees:
+the context root that holds the three trees:
 
 ```bash
 docker buildx build --target binaries --output type=local,dest=dist \
@@ -459,13 +461,18 @@ then builds its runtime image in parallel from that artifact and pushes only on 
 or a `v*` tag.
 
 Every role reads `NODUS_DATABASE_URL`; the API also needs `NODUS_DOMAIN` and
-`NODUS_BASE_URL`, and `nodus-feed` and `nodus-calc` need `TOKEN_ENC_KEY` (see
-`docs/entrypoints.md`). The container runs as uid 10001 and keeps its state under
-`/var/lib/nodus` (media defaults to `/var/lib/nodus/media`), so mount a volume there
-whenever the container's state should outlive it. Every image declares port 3000:
-`nodus-api`, `nodus-media` and `nodus-feed` bind `NODUS_BIND` (default `0.0.0.0:3000`),
-while `scan`, `prune` and `calc` listen only when `NODUS_TELEMETRY_SOCKET` or
-`NODUS_TELEMETRY_BIND` is set.
+`NODUS_BASE_URL` (see `docs/entrypoints.md`). The container runs as uid 10001 and
+keeps its state under `/var/lib/nodus` (media defaults to `/var/lib/nodus/media`), so
+mount a volume there whenever the container's state should outlive it. Every image
+declares port 3000: `nodus-api` and `nodus-media` bind `NODUS_BIND` (default
+`0.0.0.0:3000`), `nodus-docs` binds `NODUS_BIND` (`:3006`) and
+`NODUS_DOCS_GRPC_BIND` (`:3007`), `nodus-propagator` binds `NODUS_BIND` (`:3008`) and
+`NODUS_PROPAGATOR_GRPC_BIND` (`:3009`), `nodus-sync-provider` binds
+`NODUS_SYNC_PROVIDER_BIND` (`:3010`), and `scan`, `prune` and `sync-listener` listen
+only when `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` is set. `docs` and
+`propagator` serve telemetry on the same variables; every API replica needs
+`NODUS_TELEMETRY` naming the full active role set (the list is in
+`docs/entrypoints.md`).
 
 ## Kubernetes shape
 

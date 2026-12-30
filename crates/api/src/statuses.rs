@@ -1121,8 +1121,8 @@ pub async fn context(
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let row = visible_status(&state, auth.as_ref(), &id).await?;
     // A remote post's replies and ancestors crawl in the background when due; the stored
-    // conversation answers now and live `update` events deliver the rows the crawl adds.
-    let pending = match crate::backfill::prepare_thread(&state, &row, viewer).await {
+    // conversation answers now and a later read serves the rows the crawl stored.
+    let pending = match crate::backfill::prepare_thread(&state, &row).await {
         Ok(pending) => pending,
         Err(error) => {
             tracing::warn!(status = %row.id, message = error.message(), "remote thread backfill failed");
@@ -1304,11 +1304,11 @@ pub async fn account_statuses(
     let params = query.page_query().params()?;
     let filters = query.filters();
     let sort = query.sort();
-    // Profile metadata may still be read inline on the first load; the outbox walk is
-    // always scheduled in the background, so the list answers from stored rows now and
-    // later pages keep the same `max_id`/`Link` cursor working as they arrive.
+    // Profile metadata may still be read inline on the first load; a due outbox step is
+    // scheduled in the background, so the list answers from stored rows now and later
+    // pages continue an explicit cursor on demand.
     let account = if query.offset.unwrap_or(0) == 0 {
-        crate::backfill::prepare_profile(&state, account, params, viewer).await?
+        crate::backfill::prepare_profile(&state, account, params).await?
     } else {
         account
     };
@@ -1325,15 +1325,13 @@ pub async fn account_statuses(
     .await?;
     let page_want = nodus_server_core::PageSize::default_max(params.limit).get();
     let mut account = account;
-    if query.offset.unwrap_or(0) > 0
-        && filtered.items.len() < usize::try_from(page_want).unwrap_or(usize::MAX)
-        && crate::backfill::outbox_pending(&account)
-    {
-        account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
-    } else if params.max_id.is_some()
-        && filtered.items.is_empty()
-        && crate::backfill::outbox_pending(&account)
-    {
+    let empty_cursor_page = params.max_id.is_some() && filtered.items.is_empty();
+    let short_offset_page = query.offset.unwrap_or(0) > 0
+        && filtered.items.len() < usize::try_from(page_want).unwrap_or(usize::MAX);
+    if (empty_cursor_page || short_offset_page) && crate::backfill::outbox_can_continue(&account) {
+        // An explicit older page is the trigger to continue the saved outbox cursor. One
+        // bounded step per request keeps pagination responsive and leaves any remaining
+        // cursor for the next page request rather than auto-draining the history.
         account = crate::backfill::walk_outbox_step(&state, &account, page_want).await?;
         filtered = nodus_server_store::statuses::account_statuses_page(
             pool,

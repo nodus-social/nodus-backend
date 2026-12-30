@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use nodus_activitypub_client::{ActivityPub, HttpSigner};
 use nodus_server_runtime::Vapid;
 use nodus_server_store::invalidate::InvalidationSink;
+use nodus_server_store::registration::RegistrationPolicy;
 use nodus_server_store::Store;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
 
@@ -73,6 +74,9 @@ struct Inner {
     /// `NODUS_REQUIRE_EMAIL_CONFIRMATION`, read once at startup. On means a local
     /// account whose address is not confirmed may not post or follow.
     require_email_confirmation: bool,
+    /// Whether this process has a mail sender; the registration policy refuses to turn
+    /// on email confirmation without one.
+    mail_configured: bool,
     /// Process-local, keyed by the `range` the console asked for.
     stats_cache: Mutex<HashMap<&'static str, (Instant, StatsDto)>>,
     /// Signing actor URL → (resolved at, PEM). Only successful lookups are inserted.
@@ -216,6 +220,7 @@ impl AppState {
                 federation: federation.map(Arc::new),
                 authorized_fetch: false,
                 require_email_confirmation: false,
+                mail_configured: false,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -243,6 +248,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -270,6 +276,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: enabled,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -297,6 +304,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: enabled,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -321,6 +329,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -342,6 +351,68 @@ impl AppState {
         self.inner.require_email_confirmation
     }
 
+    /// The same state recording whether a mail sender exists. The registration-policy
+    /// write refuses to enable email confirmation when this is false.
+    #[must_use]
+    pub fn with_mail_configured(self, configured: bool) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                store: self.inner.store.clone(),
+                instance: self.inner.instance.clone(),
+                federation: self.inner.federation.clone(),
+                authorized_fetch: self.inner.authorized_fetch,
+                require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: configured,
+                stats_cache: Mutex::new(HashMap::new()),
+                actor_keys: Mutex::new(HashMap::new()),
+                key_fetches: Mutex::new(HashMap::new()),
+                key_refresh_failures: Mutex::new(HashMap::new()),
+                account_delete_grace_days: self.inner.account_delete_grace_days,
+                home: self.inner.home.clone(),
+                sink: self.inner.sink.clone(),
+                vapid: self.inner.vapid.clone(),
+                rate_limiter: Arc::clone(&self.inner.rate_limiter),
+                remote_budget: Arc::clone(&self.inner.remote_budget),
+            }),
+        }
+    }
+
+    /// Whether this process has a mail sender.
+    #[must_use]
+    pub fn mail_configured(&self) -> bool {
+        self.inner.mail_configured
+    }
+
+    /// The effective registration policy from the database, or the configured defaults
+    /// when no row has been saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the policy row cannot be read.
+    pub async fn registration_policy(&self) -> Result<RegistrationPolicy, sqlx::Error> {
+        nodus_server_store::registration::load(
+            self.store().pool(),
+            self.inner.instance.registrations_open,
+            self.inner.require_email_confirmation,
+        )
+        .await
+    }
+
+    /// The registration policy callers should honour: the stored row when it exists, and
+    /// the configured defaults whenever the read fails.
+    pub async fn effective_registration_policy(&self) -> RegistrationPolicy {
+        match self.registration_policy().await {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(%error, "registration policy could not be read; using configured defaults");
+                RegistrationPolicy::fallback(
+                    self.inner.instance.registrations_open,
+                    self.inner.require_email_confirmation,
+                )
+            }
+        }
+    }
+
     /// Days between a deletion request and the purge of the tombstone's fields.
     #[must_use]
     pub fn account_delete_grace_days(&self) -> i64 {
@@ -359,6 +430,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -383,6 +455,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),
@@ -407,6 +480,7 @@ impl AppState {
                 federation: self.inner.federation.clone(),
                 authorized_fetch: self.inner.authorized_fetch,
                 require_email_confirmation: self.inner.require_email_confirmation,
+                mail_configured: self.inner.mail_configured,
                 stats_cache: Mutex::new(HashMap::new()),
                 actor_keys: Mutex::new(HashMap::new()),
                 key_fetches: Mutex::new(HashMap::new()),

@@ -28,8 +28,6 @@ pub(super) struct Crawl<'a> {
     pub(super) requests: usize,
     pub(super) pages: usize,
     pub(super) replies: usize,
-    /// Ids of the rows this crawl newly stored, for the background live `update` events.
-    pub(super) new_status_ids: Vec<String>,
     pub(super) truncated: bool,
     pub(super) failed: bool,
     pub(super) failure: Option<&'static str>,
@@ -46,7 +44,6 @@ impl<'a> Crawl<'a> {
             requests: 0,
             pages: 0,
             replies: 0,
-            new_status_ids: Vec::new(),
             truncated: false,
             failed: false,
             failure: None,
@@ -103,13 +100,6 @@ impl<'a> Crawl<'a> {
 
     pub(super) fn visit_note(&mut self, uri: &str) -> bool {
         self.visited.insert(uri.to_owned())
-    }
-
-    /// Records a row this crawl stored for the first time.
-    pub(super) fn record_new_status(&mut self, id: String) {
-        if !self.new_status_ids.contains(&id) {
-            self.new_status_ids.push(id);
-        }
     }
 
     /// Reserves one collection page; a URL seen before is a cycle and consumes no slot.

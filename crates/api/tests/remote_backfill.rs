@@ -773,7 +773,7 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
 }
 
 #[tokio::test]
-async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_background() {
+async fn a_profile_load_backfills_one_outbox_page_and_the_cursor_continues_later() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
@@ -804,22 +804,27 @@ async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_back
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
             Some("pending"),
-            "the read reports that history is still coming"
+            "the read reports that background history work is still due"
         );
 
-        // The background walk stores both pages and ends the outbox.
-        wait_for_stored_statuses(pool, &id, 2).await;
-        wait_for_account(&store, &id, "the outbox to be exhausted", |row| {
-            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        // The background trigger reads the first page and stops, leaving page two on the
+        // durable cursor instead of draining the whole outbox.
+        wait_for_stored_statuses(pool, &id, 1).await;
+        wait_for_account(&store, &id, "the bounded walk to leave page two", |row| {
+            row.remote_outbox_next
+                .as_deref()
+                .is_some_and(|next| next.ends_with("/outbox/page2"))
+                && !row.remote_outbox_failed
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
-            1,
-            "the background walk continued past the first page to the end"
+            0,
+            "one profile load must not continue past the first outbox page on its own"
         );
 
-        // The stored rows are now served with a working `max_id` cursor and Link header.
+        // The stored first page is served with a cursor to the saved next outbox page.
         let (status, headers, body) = send_with_headers(
             &app,
             "GET",
@@ -831,7 +836,7 @@ async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_back
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
             Some("complete"),
-            "the walk ended, so the page is complete"
+            "the bounded background trigger is done; remaining history is pagination"
         );
         let page = json_of(&body);
         assert_eq!(page.as_array().map(Vec::len), Some(1), "{body}");
@@ -852,20 +857,32 @@ async fn a_first_profile_load_returns_stored_rows_while_the_outbox_fills_in_back
             next_url.contains(&format!("/api/v1/accounts/{id}/statuses?max_id=")),
             "the Link points at the account statuses page: {next_url}"
         );
-        let (status, _, body) = send_with_headers(&app, "GET", &next_url, None).await;
+
+        // Following the cursor is the explicit trigger that walks the next outbox page.
+        let (status, headers, body) = send_with_headers(&app, "GET", &next_url, None).await;
         assert_eq!(status.as_u16(), 200, "older page: {body}");
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            1,
+            "following the cursor walks the saved next page once"
+        );
         let older_page = json_of(&body);
         assert_eq!(older_page.as_array().map(Vec::len), Some(1), "{body}");
         assert_eq!(
             older_page[0]["reblog"]["url"], older,
             "following the Link returns the next stored page: {older_page}"
         );
+        assert!(
+            link_target(&headers).is_none(),
+            "the outbox ended, so no artificial cursor loops back to the same page"
+        );
+        wait_for_stored_statuses(pool, &id, 2).await;
     })
     .await;
 }
 
 #[tokio::test]
-async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
+async fn a_cursor_page_walks_the_next_outbox_page_without_the_first_load_draining_it() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
@@ -891,7 +908,7 @@ async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
         assert_eq!(json_of(&body), json!([]));
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
 
-        // Wait for the first page to be stored while page two is still blocked.
+        // Only the first outbox page is read; page two stays untouched behind its gate.
         wait_for_account(&store, &id, "the first page to be stored", |row| {
             row.remote_outbox_next
                 .as_deref()
@@ -899,6 +916,13 @@ async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
         })
         .await;
         wait_for_stored_statuses(pool, &id, 1).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            0,
+            "the first load does not request the gated next page on its own"
+        );
+
         let (status, headers, body) = send_with_headers(
             &app,
             "GET",
@@ -909,8 +933,8 @@ async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
         assert_eq!(status.as_u16(), 200, "first stored page: {body}");
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
-            Some("pending"),
-            "a cursor remains while page two is still being fetched"
+            Some("complete"),
+            "the bounded background trigger finished; the cursor remains for pagination"
         );
         let first_page = json_of(&body);
         assert_eq!(first_page.as_array().map(Vec::len), Some(1), "{body}");
@@ -918,59 +942,29 @@ async fn load_older_with_a_cursor_does_not_block_on_the_next_outbox_page() {
             .as_str()
             .expect("first status id")
             .to_owned();
-        let next_url = link_target(&headers).expect("a Link cursor while pending");
+        let next_url = link_target(&headers).expect("a Link cursor for the saved next page");
         assert!(
             next_url.contains(&format!("max_id={cursor}")),
             "the Link stays on the stored cursor: {next_url}"
         );
 
-        // `max_id` past the stored rows answers immediately (empty, still pending) instead
-        // of waiting on the blocked peer.
-        let (status, headers, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/accounts/{id}/statuses?max_id={cursor}"),
-            None,
-        )
-        .await;
-        assert_eq!(status.as_u16(), 200, "load older while blocked: {body}");
-        assert_eq!(
-            json_of(&body),
-            json!([]),
-            "the request did not wait for the remote page"
-        );
-        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
-
         release_page_two.notify_one();
-        wait_for_stored_statuses(pool, &id, 2).await;
-        wait_for_account(&store, &id, "the outbox to end", |row| {
-            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
-        })
-        .await;
+        let (status, headers, body) = send_with_headers(&app, "GET", &next_url, None).await;
+        assert_eq!(status.as_u16(), 200, "older page after fill: {body}");
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
             1,
-            "the blocked page is fetched once and only by the single-flight walker"
+            "the explicit older-page request fetches the saved next page once"
         );
-
-        let (status, headers, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/accounts/{id}/statuses?max_id={cursor}"),
-            None,
-        )
-        .await;
-        assert_eq!(status.as_u16(), 200, "older page after fill: {body}");
         let older_page = json_of(&body);
         assert_eq!(older_page.as_array().map(Vec::len), Some(1), "{body}");
         assert_eq!(
             older_page[0]["reblog"]["url"], older,
             "the older page is now served from storage: {older_page}"
         );
-        assert_eq!(
-            header_value(&headers, "x-nodus-backfill"),
-            Some("complete"),
-            "the outbox ended, so the cursor page is complete"
+        assert!(
+            link_target(&headers).is_none(),
+            "the outbox ended, so the page has no further cursor"
         );
     })
     .await;
@@ -1135,11 +1129,11 @@ async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_pe
 }
 
 #[tokio::test]
-async fn a_profile_page_reports_pending_until_the_background_outbox_completes() {
+async fn a_profile_page_reports_pending_for_one_bounded_outbox_step_then_paginates() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
-    let (base, _page_two_reads, release_page_two) = start_gated_outbox_peer(
+    let (base, page_two_reads, release_page_two) = start_gated_outbox_peer(
         vec![announce(first, "2026-01-02T00:00:00Z")],
         vec![announce(older, "2026-01-01T00:00:00Z")],
     )
@@ -1170,12 +1164,20 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
         );
 
         wait_for_stored_statuses(pool, &id, 1).await;
-        release_page_two.notify_one();
-        wait_for_stored_statuses(pool, &id, 2).await;
-        wait_for_account(&store, &id, "the profile outbox to end", |row| {
-            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
+        wait_for_account(&store, &id, "the bounded walk to leave page two", |row| {
+            row.remote_outbox_next
+                .as_deref()
+                .is_some_and(|next| next.ends_with("/outbox/page2"))
+                && !row.remote_outbox_failed
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            0,
+            "the profile page load did not drain the outbox"
+        );
+        release_page_two.notify_one();
 
         let (status, _, body) = send_with_headers(
             &app,
@@ -1184,7 +1186,7 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
             None,
         )
         .await;
-        assert_eq!(status.as_u16(), 200, "profile page complete: {body}");
+        assert_eq!(status.as_u16(), 200, "profile page first page: {body}");
         let page = json_of(&body);
         assert_eq!(page["backfill_pending"], false, "{page}");
         assert_eq!(page["statuses"].as_array().map(Vec::len), Some(1), "{page}");
@@ -1202,7 +1204,9 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
         )
         .await;
         assert_eq!(status.as_u16(), 200, "profile older page: {body}");
+        assert_eq!(page_two_reads.load(Ordering::SeqCst), 1);
         let older_page = json_of(&body);
+        assert_eq!(older_page["backfill_pending"], false, "{older_page}");
         assert_eq!(
             older_page["statuses"].as_array().map(Vec::len),
             Some(1),
@@ -1218,7 +1222,7 @@ async fn a_profile_page_reports_pending_until_the_background_outbox_completes() 
 }
 
 #[tokio::test]
-async fn a_background_outbox_fill_sends_an_update_to_the_viewers_stream() {
+async fn a_background_outbox_fill_does_not_stream_per_row_live_updates() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let (base, _page_two_reads) =
@@ -1242,7 +1246,7 @@ async fn a_background_outbox_fill_sends_an_update_to_the_viewers_stream() {
         let opening = next_chunk(&mut body, Duration::from_secs(2), "opening comment").await;
         assert!(opening.starts_with(':'), "got {opening:?}");
 
-        // The viewer opens the profile; the read returns [] and schedules the walk.
+        // The viewer opens the profile; the read returns [] and schedules one bounded step.
         let (status, _, response_body) = send_with_headers(
             &app,
             "GET",
@@ -1253,25 +1257,19 @@ async fn a_background_outbox_fill_sends_an_update_to_the_viewers_stream() {
         assert_eq!(status.as_u16(), 200, "statuses read: {response_body}");
         assert_eq!(json_of(&response_body), json!([]));
 
-        // The background walk stores the boost and publishes its update to the viewer
-        // even though the viewer does not follow the remote author.
-        let mut seen = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        while !seen.contains("event: update") {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let chunk = next_chunk(&mut body, left, "update event").await;
-            seen.push_str(&chunk);
-        }
-        let data = seen
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .expect("update data line");
-        let event: Value = serde_json::from_str(data).expect("update status JSON");
-        assert_eq!(
-            event["reblog"]["url"], first,
-            "the update carries the row the background walk stored: {event}"
-        );
         wait_for_stored_statuses(pool, &id, 1).await;
+        wait_for_account(&store, &id, "the bounded outbox step to finish", |row| {
+            row.remote_outbox_at.is_some() && !row.remote_outbox_failed
+        })
+        .await;
+
+        // Historical backfill rows must not be streamed as per-row update events into the
+        // viewer's profile timeline; a refetch sees them through ordinary pagination.
+        let stray = tokio::time::timeout(Duration::from_millis(750), body.frame()).await;
+        assert!(
+            stray.is_err(),
+            "historical backfill rows must not publish per-row live update events"
+        );
     })
     .await;
 }

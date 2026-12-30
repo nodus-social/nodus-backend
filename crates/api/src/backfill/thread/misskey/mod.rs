@@ -571,10 +571,6 @@ async fn ingest_document(crawl: &mut Crawl<'_>, document: &Value) {
             message = error.message(),
             "skipped a Misskey ancestor note"
         );
-        return;
-    }
-    if let Ok(Some(row)) = statuses::by_uri(pool, uri).await {
-        crawl.record_new_status(row.id);
     }
 }
 

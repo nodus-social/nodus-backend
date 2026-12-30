@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use nodus_auth::store::PgAuthStore;
-use nodus_auth::{AppState, Config};
+use nodus_auth::{AppState, Config, EmailConfirmation};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -23,6 +23,7 @@ fn config(registrations_open: bool) -> Config {
         issuer: "https://social.test".to_owned(),
         secure_cookies: false,
         registrations_open,
+        require_email_confirmation: false,
     }
 }
 
@@ -193,6 +194,73 @@ fn form(fields: &[(&str, &str)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+async fn set_policy(
+    pool: &PgPool,
+    registrations_open: bool,
+    approval_required: bool,
+    require_email_confirmation: bool,
+    invites_enabled: bool,
+) {
+    sqlx::query(
+        "INSERT INTO registration_policy \
+             (id, registrations_open, approval_required, require_email_confirmation, invites_enabled) \
+         VALUES (true, $1, $2, $3, $4) \
+         ON CONFLICT (id) DO UPDATE SET \
+             registrations_open = EXCLUDED.registrations_open, \
+             approval_required = EXCLUDED.approval_required, \
+             require_email_confirmation = EXCLUDED.require_email_confirmation, \
+             invites_enabled = EXCLUDED.invites_enabled, \
+             updated_at = now()",
+    )
+    .bind(registrations_open)
+    .bind(approval_required)
+    .bind(require_email_confirmation)
+    .bind(invites_enabled)
+    .execute(pool)
+    .await
+    .expect("set registration policy");
+}
+
+async fn create_creator(pool: &PgPool) -> String {
+    let id = ulid::Ulid::new().to_string();
+    let username = format!("invite_creator_{}", ulid::Ulid::new()).to_lowercase();
+    sqlx::query(
+        "INSERT INTO account (id, username, display_name, local, approved) \
+         VALUES ($1, $2, $2, true, true)",
+    )
+    .bind(&id)
+    .bind(&username)
+    .execute(pool)
+    .await
+    .expect("create invite creator");
+    id
+}
+
+async fn insert_invite(
+    pool: &PgPool,
+    creator: &str,
+    code: &str,
+    max_uses: i32,
+    uses: i32,
+    expired: bool,
+) {
+    let id = format!("invite-{}", ulid::Ulid::new());
+    sqlx::query(
+        "INSERT INTO invites (id, code, created_by, max_uses, uses, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, \
+                 CASE WHEN $6 THEN now() - interval '1 hour' ELSE now() + interval '1 hour' END)",
+    )
+    .bind(&id)
+    .bind(code)
+    .bind(creator)
+    .bind(max_uses)
+    .bind(uses)
+    .bind(expired)
+    .execute(pool)
+    .await
+    .expect("insert invite");
 }
 
 #[tokio::test]
@@ -520,6 +588,360 @@ async fn validation_failures_are_reported_before_anything_is_stored() {
             );
         }
 
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM account")
+            .fetch_one(&pool)
+            .await
+            .expect("count accounts");
+        assert_eq!(count, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_valid_invitation_opens_a_closed_instance_and_auto_approves() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, false, true, false, true).await;
+        let creator = create_creator(&pool).await;
+        insert_invite(&pool, &creator, "invite-open", 1, 0, false).await;
+
+        let mut browser = Browser::default();
+        let (status, page) = browser
+            .get_page(&app, "/auth/register?invite=invite-open")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("name=\"password\""), "{page}");
+        let csrf = hidden(&page, "csrf_token");
+        assert_eq!(hidden(&page, "invite"), "invite-open");
+
+        let body = form(&[
+            ("csrf_token", &csrf),
+            ("invite", "invite-open"),
+            ("username", "invited_user"),
+            ("email", "invited@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let (status, location, text) = browser.post_form(&app, "/auth/register", &body).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        assert_eq!(location.as_deref(), Some("/"));
+        assert!(
+            browser.get("nodus_auth").is_some(),
+            "invited user is signed in"
+        );
+
+        let (approved, uses): (bool, i32) = sqlx::query_as(
+            "SELECT a.approved, i.uses FROM account a JOIN invites i ON i.code = $2 \
+             WHERE a.username = $1",
+        )
+        .bind("invited_user")
+        .bind("invite-open")
+        .fetch_one(&pool)
+        .await
+        .expect("account and invite");
+        assert!(approved, "an invited account is auto-approved");
+        assert_eq!(uses, 1, "the invitation use is consumed");
+
+        let mut second = Browser::default();
+        let (_, page) = second
+            .get_page(&app, "/auth/register?invite=invite-open")
+            .await;
+        assert!(page.contains("Registration is closed"), "{page}");
+        assert!(!page.contains("name=\"password\""), "{page}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_spent_expired_revoked_and_disabled_invitations_are_refused() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, false, false, false, true).await;
+        let creator = create_creator(&pool).await;
+        insert_invite(&pool, &creator, "spent", 1, 1, false).await;
+        insert_invite(&pool, &creator, "expired", 1, 0, true).await;
+        insert_invite(&pool, &creator, "revoked", 1, 0, false).await;
+        sqlx::query("DELETE FROM invites WHERE code = 'revoked'")
+            .execute(&pool)
+            .await
+            .expect("revoke invite");
+
+        for (label, code) in [
+            ("unknown", "no-such-code"),
+            ("spent", "spent"),
+            ("expired", "expired"),
+            ("revoked", "revoked"),
+        ] {
+            let email = format!("{label}@example.test");
+            let body = form(&[
+                ("csrf_token", "irrelevant"),
+                ("invite", code),
+                ("username", "invited_user"),
+                ("email", &email),
+                ("password", "long-enough-password"),
+                ("password_confirmation", "long-enough-password"),
+            ]);
+            let mut browser = Browser::default();
+            let (status, location, text) = browser.post_form(&app, "/auth/register", &body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {text}");
+            assert!(location.is_none(), "{label} must not redirect");
+            assert!(text.contains("invitation link"), "{label}: {text}");
+            assert!(browser.get("nodus_auth").is_none(), "{label}");
+        }
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM account WHERE username = 'invited_user'")
+                .fetch_one(&pool)
+                .await
+                .expect("count invited accounts");
+        assert_eq!(count, 0);
+
+        set_policy(&pool, true, false, false, false).await;
+        let body = form(&[
+            ("csrf_token", "irrelevant"),
+            ("invite", "anything"),
+            ("username", "invited_user"),
+            ("email", "disabled@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let mut browser = Browser::default();
+        let (status, _, text) = browser.post_form(&app, "/auth/register", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("not enabled"), "{text}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_registration_does_not_burn_the_invitation() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, false, false, false, true).await;
+        let creator = create_creator(&pool).await;
+        insert_invite(&pool, &creator, "keep-use", 1, 0, false).await;
+        sqlx::query(
+            "INSERT INTO account (id, username, display_name, local, approved) \
+             VALUES ($1, 'taken_name', 'taken_name', true, true)",
+        )
+        .bind(ulid::Ulid::new().to_string())
+        .execute(&pool)
+        .await
+        .expect("create taken account");
+
+        let mut browser = Browser::default();
+        let (_, page) = browser
+            .get_page(&app, "/auth/register?invite=keep-use")
+            .await;
+        let csrf = hidden(&page, "csrf_token");
+        let taken = form(&[
+            ("csrf_token", &csrf),
+            ("invite", "keep-use"),
+            ("username", "taken_name"),
+            ("email", "second@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let (status, _, text) = browser.post_form(&app, "/auth/register", &taken).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("already taken"), "{text}");
+        let uses: i32 = sqlx::query_scalar("SELECT uses FROM invites WHERE code = 'keep-use'")
+            .fetch_one(&pool)
+            .await
+            .expect("invite uses");
+        assert_eq!(uses, 0, "a failed sign-up must not burn the invitation");
+
+        let retry = form(&[
+            ("csrf_token", &csrf),
+            ("invite", "keep-use"),
+            ("username", "fresh_name"),
+            ("email", "fresh@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let (status, _, text) = browser.post_form(&app, "/auth/register", &retry).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        let uses: i32 = sqlx::query_scalar("SELECT uses FROM invites WHERE code = 'keep-use'")
+            .fetch_one(&pool)
+            .await
+            .expect("invite uses");
+        assert_eq!(uses, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn approval_required_creates_a_pending_account_without_a_session() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, true, true, false, true).await;
+
+        let mut browser = Browser::default();
+        let (_, page) = browser.get_page(&app, "/auth/register").await;
+        let csrf = hidden(&page, "csrf_token");
+        let body = form(&[
+            ("csrf_token", &csrf),
+            ("username", "pending_user"),
+            ("email", "pending@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let (status, location, text) = browser.post_form(&app, "/auth/register", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(location.is_none(), "pending account must not redirect");
+        assert!(
+            browser.get("nodus_auth").is_none(),
+            "no session for pending account"
+        );
+        assert!(text.contains("waiting for approval"), "{text}");
+        assert!(text.contains("/auth/login"), "{text}");
+
+        let approved: bool =
+            sqlx::query_scalar("SELECT approved FROM account WHERE username = 'pending_user'")
+                .fetch_one(&pool)
+                .await
+                .expect("pending account");
+        assert!(!approved);
+
+        let mut login = Browser::default();
+        let (_, page) = login.get_page(&app, "/auth/login").await;
+        let csrf = hidden(&page, "csrf_token");
+        let body = form(&[
+            ("csrf_token", &csrf),
+            ("email", "pending@example.test"),
+            ("password", "long-enough-password"),
+        ]);
+        let (status, location, text) = login.post_form(&app, "/auth/login", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(
+            location.is_none(),
+            "pending account must not be redirected in"
+        );
+        assert!(login.get("nodus_auth").is_none());
+        assert!(text.contains("waiting for approval"), "{text}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn login_page_create_account_link_follows_the_runtime_policy() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, false, false, false, true).await;
+        let mut browser = Browser::default();
+        let (_, page) = browser.get_page(&app, "/auth/login").await;
+        assert!(!page.contains("Create one"), "{page}");
+        assert!(!page.contains("href=\"/auth/register\""), "{page}");
+
+        set_policy(&pool, true, false, false, true).await;
+        let (_, page) = browser.get_page(&app, "/auth/login").await;
+        assert!(page.contains("Create one"), "{page}");
+        assert!(page.contains("href=\"/auth/register\""), "{page}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn required_email_confirmation_queues_a_link_and_defers_login_until_confirmed() {
+    let Some((pool, schema)) = isolated_pool().await else {
+        return;
+    };
+    let state = AppState::new(PgAuthStore::new(pool.clone()), config(true))
+        .with_email_confirmation(EmailConfirmation {
+            base_url: "https://social.test".to_owned(),
+        });
+    let app = nodus_auth::router(state);
+    set_policy(&pool, true, false, true, true).await;
+
+    let mut browser = Browser::default();
+    let (_, page) = browser.get_page(&app, "/auth/register").await;
+    assert!(page.contains("confirm this address"), "{page}");
+    let csrf = hidden(&page, "csrf_token");
+    let body = form(&[
+        ("csrf_token", &csrf),
+        ("username", "confirm_me"),
+        ("email", "confirm@example.test"),
+        ("password", "long-enough-password"),
+        ("password_confirmation", "long-enough-password"),
+    ]);
+    let (status, location, text) = browser.post_form(&app, "/auth/register", &body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(location.is_none(), "confirmation account must not redirect");
+    assert!(
+        browser.get("nodus_auth").is_none(),
+        "no session before confirming"
+    );
+    assert!(text.to_lowercase().contains("confirm"), "{text}");
+    assert!(text.contains("/auth/login"), "{text}");
+
+    let confirmed_at: Option<String> = sqlx::query_scalar(
+        "SELECT confirmed_at::text FROM account_credential \
+         JOIN account ON account.id = account_credential.account_id \
+         WHERE account.username = 'confirm_me'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("credential confirmed_at");
+    assert!(confirmed_at.is_none());
+    let outbox: String = sqlx::query_scalar("SELECT body_text FROM email_outbox")
+        .fetch_one(&pool)
+        .await
+        .expect("confirmation mail");
+    let token = outbox
+        .split("/auth/confirm/")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("confirmation token")
+        .to_owned();
+
+    let mut login = Browser::default();
+    let (_, page) = login.get_page(&app, "/auth/login").await;
+    let csrf = hidden(&page, "csrf_token");
+    let body = form(&[
+        ("csrf_token", &csrf),
+        ("email", "confirm@example.test"),
+        ("password", "long-enough-password"),
+    ]);
+    let (status, location, text) = login.post_form(&app, "/auth/login", &body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(location.is_none());
+    assert!(login.get("nodus_auth").is_none());
+    assert!(text.contains("Confirm your email"), "{text}");
+
+    let (status, _) = login
+        .get_page(&app, &format!("/auth/confirm/{token}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut after = Browser::default();
+    let (_, page) = after.get_page(&app, "/auth/login").await;
+    let csrf = hidden(&page, "csrf_token");
+    let body = form(&[
+        ("csrf_token", &csrf),
+        ("email", "confirm@example.test"),
+        ("password", "long-enough-password"),
+    ]);
+    let (status, location, text) = after.post_form(&app, "/auth/login", &body).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+    assert_eq!(location.as_deref(), Some("/"));
+    assert!(after.get("nodus_auth").is_some());
+
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn email_confirmation_policy_without_a_mail_sender_refuses_registration() {
+    run_db_test(|pool, app| async move {
+        set_policy(&pool, true, false, true, true).await;
+        let mut browser = Browser::default();
+        let (_, page) = browser.get_page(&app, "/auth/register").await;
+        let csrf = hidden(&page, "csrf_token");
+        let body = form(&[
+            ("csrf_token", &csrf),
+            ("username", "no_mail"),
+            ("email", "nomail@example.test"),
+            ("password", "long-enough-password"),
+            ("password_confirmation", "long-enough-password"),
+        ]);
+        let (status, _, text) = browser.post_form(&app, "/auth/register", &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM account")
             .fetch_one(&pool)
             .await

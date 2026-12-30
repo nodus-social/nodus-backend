@@ -91,6 +91,7 @@ where
             issuer: "https://social.test".to_owned(),
             secure_cookies: false,
             registrations_open: false,
+            require_email_confirmation: false,
         },
     ));
     let app = api.merge(auth);

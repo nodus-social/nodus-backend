@@ -81,13 +81,13 @@ fn note_published_at(note: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> 
     (parsed <= max_allowed).then_some(parsed)
 }
 
-/// Stores every item of one page, ignoring the items that fail, and returns the ids of
-/// the rows that were new.
+/// Stores every item of one page, ignoring the items that fail, and returns how many rows
+/// were new.
 ///
 /// Every row keeps an id dated to when it was published, so the page can be stored in any
-/// order and still leave the local profile ordered by the account's own chronology. The
-/// returned ids are what the background runner publishes as live `update` events; a row
-/// refreshed in place is not new and yields nothing.
+/// order and still leave the local profile ordered by the account's own chronology. A row
+/// refreshed in place is not new and is not counted; backfilled rows are historical and
+/// are not published as per-row live events.
 pub(super) async fn ingest_page(
     state: &AppState,
     account: &AccountRow,
@@ -96,12 +96,12 @@ pub(super) async fn ingest_page(
     budget: &Budget,
     fetches: &mut Fetches,
     is_first_page: bool,
-) -> ApiResult<Vec<String>> {
+) -> ApiResult<usize> {
     // Inline notes are stored regardless; only boost targets and reply parents leave this
     // instance, and that optional work runs inside a small share of what the page left.
     let enrichment = budget.optional(ENRICHMENT_BUDGET, ENRICHMENT_RESERVE);
     let now = Utc::now();
-    let mut new_status_ids = Vec::new();
+    let mut new_statuses = 0usize;
     let mut seen_note_uris = Vec::new();
     let mut min_published: Option<DateTime<Utc>> = None;
     let mut max_published: Option<DateTime<Utc>> = None;
@@ -141,8 +141,8 @@ pub(super) async fn ingest_page(
                 store_boost(state, account, boost, signer, &enrichment, fetches).await?
             }
         };
-        if let Some(row) = row {
-            new_status_ids.push(row.id);
+        if row.is_some() {
+            new_statuses += 1;
         }
     }
     if completed && !seen_note_uris.is_empty() {
@@ -177,7 +177,7 @@ pub(super) async fn ingest_page(
             }
         }
     }
-    Ok(new_status_ids)
+    Ok(new_statuses)
 }
 
 /// Stores one note from the outbox, after making sure the chain it replies into is here.

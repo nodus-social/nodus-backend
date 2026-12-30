@@ -5,8 +5,9 @@
 //! well. A probe is bounded at [`PROBE_BUDGET`], and the nodes are asked in parallel, so a
 //! dead node costs the same wall-clock time as a fast one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +22,8 @@ use nodus_server_proto::control::control_client::ControlClient;
 use nodus_server_proto::control::TriggerRequest;
 use nodus_server_proto::telemetry::telemetry_client::TelemetryClient;
 use nodus_server_proto::telemetry::{Empty, LogEntry, LogStreamRequest};
+use nodus_server_runtime as runtime;
+use nodus_server_transport::Address;
 use serde::{Deserialize, Serialize};
 use tonic::transport::{Channel, Endpoint};
 
@@ -84,50 +87,110 @@ fn full_visibility() -> bool {
 
 /// Reads `NODUS_TELEMETRY` once: `name=unix:/run/nodus/api.sock,name=http://10.0.1.4:50051`.
 ///
-/// A process that serves its own telemetry and names nothing else still has itself to show,
-/// which is the default of a single-process deployment.
+/// The list is deduplicated by name, the answering process is added when it is not named
+/// already, and the result is sorted by name so every replica answers the same order.
 fn targets() -> &'static [Target] {
     static TARGETS: OnceLock<Vec<Target>> = OnceLock::new();
-    TARGETS.get_or_init(|| {
-        let listed = std::env::var("NODUS_TELEMETRY").unwrap_or_default();
-        let mut parsed: Vec<Target> = listed
-            .split(',')
-            .filter_map(|entry| {
-                let (name, address) = entry.split_once('=')?;
-                let name = name.trim();
-                let address = address.trim();
-                if name.is_empty() || address.is_empty() {
-                    return None;
-                }
-                match address.strip_prefix("unix:") {
-                    Some(path) => Some(Target::Socket {
-                        name: name.to_owned(),
-                        path: socket_path(path),
-                    }),
-                    None => Some(Target::Http {
-                        name: name.to_owned(),
-                        url: address.to_owned(),
-                    }),
-                }
-            })
-            .collect();
-        // The API answers the question and is a node of its own, so it belongs in the
-        // answer even when the worker list is configured: a console that hides the process
-        // it is talking to cannot show that process failing.
-        if let Ok(path) = std::env::var("NODUS_TELEMETRY_SOCKET") {
-            let name = std::env::var("NODUS_NODE_NAME").unwrap_or_else(|_| "api".to_owned());
-            if !parsed.iter().any(|target| target.name() == name) {
-                parsed.insert(
-                    0,
-                    Target::Socket {
-                        name,
-                        path: socket_path(&path),
-                    },
-                );
+    TARGETS.get_or_init(targets_from_env)
+}
+
+fn targets_from_env() -> Vec<Target> {
+    let listed = std::env::var("NODUS_TELEMETRY").unwrap_or_default();
+    let self_address = runtime::read_telemetry().ok().flatten();
+    let self_name = std::env::var("NODUS_NODE_NAME").ok();
+    resolve_targets(&listed, self_address.as_ref(), self_name.as_deref())
+}
+
+fn resolve_targets(
+    listed: &str,
+    self_address: Option<&Address>,
+    self_name: Option<&str>,
+) -> Vec<Target> {
+    let mut targets = parse_targets(listed);
+    // The API answers the question and is a node of its own, so it belongs in the
+    // answer even when the worker list is configured: a console that hides the process
+    // it is talking to cannot show that process failing.
+    if let Some(address) = self_address {
+        let name = self_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("api");
+        if !targets.iter().any(|target| target.name() == name) {
+            if let Some(target) = self_target(address, name) {
+                targets.push(target);
             }
         }
-        parsed
-    })
+    }
+    targets.sort_by(|left, right| left.name().cmp(right.name()));
+    targets
+}
+
+fn parse_targets(listed: &str) -> Vec<Target> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for entry in listed.split(',') {
+        let Some((name, address)) = entry.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let address = address.trim();
+        if name.is_empty() || address.is_empty() {
+            continue;
+        }
+        let Some(target) = target_from_address(name, address) else {
+            continue;
+        };
+        if seen.insert(name.to_owned()) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+fn target_from_address(name: &str, address: &str) -> Option<Target> {
+    if address.starts_with("unix:") {
+        let path = socket_path(address);
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(Target::Socket {
+            name: name.to_owned(),
+            path,
+        });
+    }
+    if address.starts_with("http://")
+        || address.starts_with("https://")
+        || address.starts_with("tcp://")
+    {
+        return Some(Target::Http {
+            name: name.to_owned(),
+            url: address.to_owned(),
+        });
+    }
+    None
+}
+
+fn self_target(address: &Address, name: &str) -> Option<Target> {
+    match address {
+        Address::Path(path) => Some(Target::Socket {
+            name: name.to_owned(),
+            path: path.clone(),
+        }),
+        Address::Tcp(address) => Some(Target::Http {
+            name: name.to_owned(),
+            url: format!("http://{}", connect_address(*address)),
+        }),
+        _ => None,
+    }
+}
+
+fn connect_address(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
 }
 
 /// A socket path as either side of a deployment writes it: `/run/nodus/api.sock` or

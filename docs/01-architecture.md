@@ -105,17 +105,13 @@ degrade. The role-by-role table is in `docs/09-deployment.md`.
 - **Health:** `/healthz` (process alive), `/readyz` (database reachable, migrations
   at head, and — in the worker — lease acquisition working).
 
-## Relationship to `nodus-recommender`
+## Relationship to the retired recommender
 
-They are **independent deployments**. This server owns its schema; the recommender
-owns its own, and neither imports the other's migrations. If an operator wants
-Nodus recommendations on their instance, the recommender is pointed at this server's
-database as a read-only consumer and serves its feed API beside it — it is not a
-dependency, and a deployment without it is a normal Mastodon instance.
-
-The consequence to accept: no shared `app_user` table, no foreign keys across the
-two. The recommender's `sync_user` job reads this server's `follow` table through a
-role that has `SELECT` only.
+The legacy `nodus-recommender` service (`nodus-feed` / `nodus-calc`) has been removed
+from the workspace and is retired pending a redesign. This server owns its schema and
+runs as a complete federated Mastodon-compatible instance on its own; there are no
+shared tables or migrations, and no recommendation dependency in the API or the
+workspace.
 
 ## Deployment
 

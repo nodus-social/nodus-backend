@@ -18,10 +18,10 @@
 //! 4. every `/api/...` literal registered by those modules still answers, so a route that is
 //!    renamed or deleted out from under a feature is caught even when the table is stale.
 //!
-//! One caveat, stated rather than hidden: `feed_accounts`, `events` and `sync_token` belong
-//! to the `nodus-feed` process, which is deployed beside this one and answers on the same
-//! origin. This test asserts they are advertised and *not* shadowed by this router; the live
-//! smoke test after a deploy is what proves the sibling answers them.
+//! The legacy recommender (`nodus-feed`/`nodus-calc`) and its three flags
+//! (`feed_accounts`, `events`, `sync_token`) are retired pending redesign: they are not
+//! advertised in `/api/v1/meta`, and `retired_recommender_routes_are_not_mounted` verifies
+//! their paths answer `404` on this router.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -41,8 +41,6 @@ use nodus_server_store::Store;
 enum Owner {
     /// This API: the path must be in `router()` and must answer.
     Api,
-    /// The recommender's `nodus-feed` process, which shares the domain.
-    Feeds,
 }
 
 /// One advertised capability and the surface it stands for.
@@ -56,22 +54,6 @@ struct Capability {
 /// The capability table. This is the document; `FEATURES` in `src/meta.rs` is what clients
 /// see. They are asserted to agree, so a name reaches a client only with a route beside it.
 const CAPABILITIES: &[Capability] = &[
-    // The recommender's three, served by `nodus-feed` on this origin.
-    Capability {
-        name: "feed_accounts",
-        path: "/api/v1/feed/accounts",
-        owner: Owner::Feeds,
-    },
-    Capability {
-        name: "events",
-        path: "/api/v1/events",
-        owner: Owner::Feeds,
-    },
-    Capability {
-        name: "sync_token",
-        path: "/api/v1/sync/token",
-        owner: Owner::Feeds,
-    },
     // `admin`: the door itself. `/api/v1/admin/meta` is what a console calls before it
     // renders anything, so it is the surface, not merely a health check.
     Capability {
@@ -510,6 +492,14 @@ const MODULE_FEATURES: &[(&str, &[&str])] = &[
         ],
     ),
     ("forwarded", &["report_forwarding"]),
+    // Invitations and the runtime registration policy are instance administration with
+    // no client-specific flag; the registration policy also governs the pending-accounts
+    // page, so it names that existing capability beside the umbrella.
+    ("invites", &["admin"]),
+    (
+        "registration_policy",
+        &["admin", "moderation_registrations"],
+    ),
     // The address-block console is part of the admin area, so it asks for the umbrella
     // `admin` capability rather than inventing a name no client has a flag for.
     ("ip_blocks", &["admin"]),
@@ -533,6 +523,11 @@ const ADMIN_SOURCES: &[(&str, &str)] = &[
     (
         "admin/accounts.rs",
         include_str!("../src/admin/accounts.rs"),
+    ),
+    ("admin/invites.rs", include_str!("../src/admin/invites.rs")),
+    (
+        "admin/registration_policy.rs",
+        include_str!("../src/admin/registration_policy.rs"),
     ),
     ("admin/appeals.rs", include_str!("../src/admin/appeals.rs")),
     (
@@ -784,13 +779,6 @@ async fn every_advertised_feature_answers_for_itself() {
                     capability.name, capability.path
                 )),
                 Owner::Api => {}
-                // The recommender's routes are not mounted here, and must not be: a copy
-                // would be a second implementation behind one name.
-                Owner::Feeds if status == StatusCode::NOT_FOUND => {}
-                Owner::Feeds => failures.push(format!(
-                    "`{}` belongs to nodus-feed but this router answers {} with {status}",
-                    capability.name, capability.path
-                )),
             }
         }
         failures
@@ -803,12 +791,28 @@ async fn every_advertised_feature_answers_for_itself() {
 }
 
 #[tokio::test]
+async fn retired_recommender_routes_are_not_mounted() {
+    for path in [
+        "/api/v1/feed/accounts",
+        "/api/v1/events",
+        "/api/v1/sync/token",
+    ] {
+        let (status, _) = status_and_type(path).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "retired recommender route {path} must return 404 on nodus-api"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_published_list_and_the_capability_table_are_the_same_set() {
     let advertised_names = advertised(&document("/api/v1/meta").await);
     assert_eq!(
         advertised_names.len(),
-        75,
-        "/api/v1/meta must answer 75 unique names: {advertised_names:?}"
+        72,
+        "/api/v1/meta must answer 72 unique names: {advertised_names:?}"
     );
     let unique: BTreeSet<String> = advertised_names.iter().cloned().collect();
     assert_eq!(
@@ -818,18 +822,9 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     );
     assert_eq!(
         nodus_server_api::meta::FEATURES.len(),
-        75,
-        "the published vocabulary is 75 unique names: 42 before the page split, the 20 page \
-         names (21 pages, `moderation_rules` already present, so no duplicate), the 2 \
-         relationship lists (`mutes`, `blocks`), the personal domain list \
-         (`domain_blocks`), the profile's featured tags (`featured_tags`), the \
-         backend-assembled pages (`pages`), the notification policy \
-         (`notification_settings`), the account export (`exports`), the published profile \
-         banners (`style_public`), the ability the shell serves itself (`two_factor`), \
-         Web Push registration (`push`), the media library (`media_library`), the two \
-         library names (`libraries`, `library_progress`; the second is not `library:mark` \
-         because a feature name is a wire token with no colon case in `Feature::as_str`), \
-         groups (`groups`), and event attendance (`attendance`)"
+        72,
+        "the published vocabulary is 72 unique names (75 prior minus the 3 retired \
+         recommender flags: `feed_accounts`, `events`, `sync_token`)"
     );
     let published: BTreeSet<String> = unique;
     let tabled: BTreeSet<String> = CAPABILITIES
@@ -1127,9 +1122,11 @@ const ROUTE_SOURCES: &[(&str, &str)] = route_sources![
     "admin/escalation.rs",
     "admin/federation.rs",
     "admin/forwarded.rs",
+    "admin/invites.rs",
     "admin/media.rs",
     "admin/mod.rs",
     "admin/moderation_rules.rs",
+    "admin/registration_policy.rs",
     "admin/relays.rs",
     "admin/reports.rs",
     "admin/rules.rs",
@@ -1921,45 +1918,28 @@ async fn every_routed_surface_group_is_named_in_both_directions() {
         "advertised capability name(s) with no routed group in SURFACE_GROUPS:\n  {unnamed:#?}"
     );
 
-    // A published name is answered in one of three places: a routed group here, the sibling
-    // `nodus-feed` process (`Owner::Feeds`), or the shell itself (`SHELL_CAPABILITIES`).
-    // This is the check the class of drift needed: a name the SDK knows and the shell gates
-    // on must reach a client, and a name that reaches a client must have something behind
-    // it.
+    // A published name is answered in one of two places: a routed group here or the shell
+    // itself (`SHELL_CAPABILITIES`). This is the check the class of drift needed: a name
+    // the SDK knows and the shell gates on must reach a client, and a name that reaches a
+    // client must have something behind it.
     let shell: BTreeSet<&str> = SHELL_CAPABILITIES
         .iter()
-        .map(|capability| capability.name)
-        .collect();
-    let feeds: BTreeSet<&str> = CAPABILITIES
-        .iter()
-        .filter(|capability| capability.owner == Owner::Feeds)
         .map(|capability| capability.name)
         .collect();
     let orphans: Vec<&str> = published
         .iter()
         .copied()
-        .filter(|name| !grouped.contains(name) && !shell.contains(name) && !feeds.contains(name))
+        .filter(|name| !grouped.contains(name) && !shell.contains(name))
         .collect();
     assert!(
         orphans.is_empty(),
-        "published capability name(s) with no routed group, no shell declaration and no feed \
-         owner:\n  {orphans:#?}"
+        "published capability name(s) with no routed group and no shell declaration:\n  \
+         {orphans:#?}"
     );
     for name in &shell {
         assert!(
             !grouped.contains(name),
             "`{name}` is declared shell-served, but a routed group claims it"
-        );
-    }
-
-    for capability in CAPABILITIES
-        .iter()
-        .filter(|capability| capability.owner == Owner::Feeds)
-    {
-        assert!(
-            !grouped.contains(capability.name),
-            "`{}` belongs to nodus-feed; this router must not claim its prefix",
-            capability.name
         );
     }
 }

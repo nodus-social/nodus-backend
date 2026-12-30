@@ -624,6 +624,20 @@ pub struct MediaAttachmentDto {
     pub processing: String,
 }
 
+/// The peer URL to publish for a remote attachment whose bytes are not stored here yet.
+///
+/// A remote row has only metadata and a link until the background worker federates it; a
+/// local `/media/{id}/…` URL would answer 404. Only absolute http(s) URLs are accepted so
+/// an empty or malformed stored value never becomes a client-facing link.
+fn remote_media_url(row: &MediaRow) -> Option<&str> {
+    if !row.remote {
+        return None;
+    }
+    let raw = row.remote_url.as_deref()?.trim();
+    let parsed = url::Url::parse(raw).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()).then_some(raw)
+}
+
 impl MediaAttachmentDto {
     /// The `type` a client understands for a stored content type.
     #[must_use]
@@ -651,8 +665,13 @@ impl MediaAttachmentDto {
 
     #[must_use]
     pub fn from_row(row: &MediaRow, instance: &InstanceConfig) -> Self {
-        let url = instance.url(&format!("/media/{}/compressed", row.id));
-        let preview_url = instance.url(&format!("/media/{}/preview", row.id));
+        let (url, preview_url) = match remote_media_url(row) {
+            Some(remote) => (remote.to_owned(), remote.to_owned()),
+            None => (
+                instance.url(&format!("/media/{}/compressed", row.id)),
+                instance.url(&format!("/media/{}/preview", row.id)),
+            ),
+        };
         let mut original = serde_json::Map::new();
         original.insert(
             "size".to_owned(),
@@ -967,7 +986,112 @@ impl RuleDto {
 
 #[cfg(test)]
 mod tests {
-    use super::{profile_count, status_count, still_url};
+    use chrono::Utc;
+    use nodus_server_core::instance::InstanceConfig;
+    use nodus_server_store::media::MediaRow;
+
+    use super::{profile_count, status_count, still_url, MediaAttachmentDto};
+
+    fn test_instance() -> InstanceConfig {
+        InstanceConfig {
+            domain: "nodus.example".to_owned(),
+            base_url: "https://nodus.example".to_owned(),
+            title: "Test".to_owned(),
+            description: String::new(),
+            contact_email: None,
+            api_version: "4.3.0".to_owned(),
+            version: "0.1.0".to_owned(),
+            registrations_open: false,
+        }
+    }
+
+    fn media_row() -> MediaRow {
+        MediaRow {
+            id: "01J00000000000000000000000".to_owned(),
+            account_id: "01J00000000000000000000001".to_owned(),
+            status_id: Some("01J00000000000000000000002".to_owned()),
+            digest: "remote:01J00000000000000000000002:0".to_owned(),
+            content_type: "image/webp".to_owned(),
+            size: 0,
+            width: Some(640),
+            height: Some(480),
+            blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".to_owned()),
+            description: String::new(),
+            sensitive: false,
+            lossless: false,
+            processing_state: "ready".to_owned(),
+            processing_progress: 100,
+            processing_error: None,
+            original_pruned: false,
+            remote: true,
+            remote_url: Some("https://cdn.misskey.test/files/abc.webp".to_owned()),
+            content_hash: None,
+            perceptual_hash: None,
+            quarantine_state: "none".to_owned(),
+            quarantine_set: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_remote_attachment_publishes_its_peer_url_until_promoted() {
+        let instance = test_instance();
+        let remote = media_row();
+        let dto = MediaAttachmentDto::from_row(&remote, &instance);
+        assert_eq!(dto.url, "https://cdn.misskey.test/files/abc.webp");
+        assert_eq!(dto.preview_url, "https://cdn.misskey.test/files/abc.webp");
+        assert_eq!(
+            dto.remote_url.as_deref(),
+            Some("https://cdn.misskey.test/files/abc.webp")
+        );
+
+        let mut promoted = media_row();
+        promoted.remote = false;
+        let id = promoted.id.clone();
+        let dto = MediaAttachmentDto::from_row(&promoted, &instance);
+        assert_eq!(
+            dto.url,
+            format!("https://nodus.example/media/{id}/compressed")
+        );
+        assert_eq!(
+            dto.preview_url,
+            format!("https://nodus.example/media/{id}/preview")
+        );
+        assert_eq!(
+            dto.remote_url.as_deref(),
+            Some("https://cdn.misskey.test/files/abc.webp")
+        );
+    }
+
+    #[test]
+    fn a_blank_or_unsafe_remote_url_never_becomes_the_attachment_url() {
+        let instance = test_instance();
+        let id = media_row().id;
+        for bad in [
+            None,
+            Some(String::new()),
+            Some("   ".to_owned()),
+            Some("javascript:alert(1)".to_owned()),
+            Some("//cdn.example/a.png".to_owned()),
+            Some("ftp://cdn.example/a.png".to_owned()),
+            Some("not a url".to_owned()),
+        ] {
+            let mut row = media_row();
+            row.id = id.clone();
+            row.remote_url = bad.clone();
+            let dto = MediaAttachmentDto::from_row(&row, &instance);
+            assert_eq!(
+                dto.url,
+                format!("https://nodus.example/media/{id}/compressed"),
+                "remote_url = {bad:?}"
+            );
+            assert_eq!(
+                dto.preview_url,
+                format!("https://nodus.example/media/{id}/preview"),
+                "remote_url = {bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_remote_profile_shows_the_counts_its_peer_published() {

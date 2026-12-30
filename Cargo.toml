@@ -17,7 +17,6 @@ nodus-server-core = { path = "crates/core" }
 nodus-server-store = { path = "crates/store" }
 nodus-server-media = { path = "crates/media" }
 nodus-server-api = { path = "crates/api" }
-nodus-server-feed = { path = "crates/feed" }
 nodus-server-federation = { path = "crates/federation" }
 nodus-auth = { path = "crates/auth" }
 nodus-mail = { path = "crates/mail" }

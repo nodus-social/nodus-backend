@@ -184,7 +184,8 @@ pub(crate) async fn require_confirmed_email(
     state: &AppState,
     account_id: &str,
 ) -> Result<(), ApiError> {
-    if !state.require_email_confirmation() {
+    let policy = state.effective_registration_policy().await;
+    if !policy.require_email_confirmation {
         return Ok(());
     }
     let confirmed =

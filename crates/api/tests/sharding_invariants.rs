@@ -132,6 +132,7 @@ const TABLES: &[Table] = &[
     Table { name: "miauth_session", bucket: Bucket::GlobalReplicated, why: "`UNRESOLVED` by the rule — exists before the account is known; `account_id` is nullable, `0007_miauth.sql:6` (§2.4)." },
     Table { name: "moderation_rule", bucket: Bucket::GlobalReplicated, why: "Keyword/regex rules; `id uuid DEFAULT gen_random_uuid()`." },
     Table { name: "oauth_app", bucket: Bucket::GlobalReplicated, why: "Registered client applications." },
+    Table { name: "registration_policy", bucket: Bucket::GlobalReplicated, why: "Singleton registration policy (`id boolean PRIMARY KEY DEFAULT true`)." },
     Table { name: "remote_block", bucket: Bucket::GlobalReplicated, why: "Keyed by remote `actor_uri`." },
     Table { name: "remote_moderation", bucket: Bucket::GlobalReplicated, why: "Decision keyed by remote `actor_uri`, evaluated on every read." },
     Table { name: "scan", bucket: Bucket::GlobalReplicated, why: "Scanner queue over arbitrary subjects (`subject_id` text, no FK)." },
@@ -301,6 +302,7 @@ const EDGES: &[Edge] = &[
     Edge { child: "moderation_rule", column: "created_by", parent: "account", rule: Rule::Soft },
     Edge { child: "moderation_strike", column: "rule_id", parent: "moderation_rule", rule: Rule::Replicated },
     Edge { child: "escalation_policy", column: "updated_by", parent: "account", rule: Rule::Soft },
+    Edge { child: "registration_policy", column: "updated_by", parent: "account", rule: Rule::Soft },
     Edge { child: "domain_pause", column: "created_by", parent: "account", rule: Rule::Soft },
     Edge { child: "push_outbox", column: "notification_id", parent: "notification", rule: Rule::SameShard },
     Edge { child: "relay", column: "account_id", parent: "account", rule: Rule::Soft },
@@ -694,10 +696,10 @@ fn every_shipped_table_has_a_bucket() {
             count(Bucket::GlobalReplicated),
             count(Bucket::CrossShardByDesign),
         ),
-        (86, 37, 30, 19),
+        (87, 37, 31, 19),
         "the doc's roster is 72 (28 affine / 26 global / 18 cross-shard); the parse finds \
-         86 after dropping the two drive tables, and the extra sixteen must be the QUESTION \
-         rows above"
+         87 after dropping the two drive tables, adding registration_policy, and the extra \
+         sixteen must be the QUESTION rows above"
     );
 }
 

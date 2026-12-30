@@ -15,6 +15,7 @@ pub fn config() -> Config {
         issuer: "https://social.test".to_owned(),
         secure_cookies: false,
         registrations_open: true,
+        require_email_confirmation: false,
     }
 }
 

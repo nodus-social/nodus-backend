@@ -1,5 +1,5 @@
 [Unit]
-Description=Nodus The recommendation engine's heavy half: crawling, recomputing and retention.
+Description=Nodus Push-based OpenAPI aggregator and Swagger UI.
 Documentation=https://github.com/nodus-social/nodus-backend
 After=network-online.target
 Wants=network-online.target
@@ -9,9 +9,12 @@ Type=simple
 User=nodus
 Group=nodus
 EnvironmentFile=/etc/nodus-backend.env
-Environment=NODUS_NODE_NAME=calc
-Environment=NODUS_TELEMETRY_SOCKET=/var/lib/nodus/run/calc.sock
-ExecStart=/usr/local/bin/nodus-calc
+Environment=NODUS_NODE_NAME=docs
+Environment=NODUS_BIND=0.0.0.0:3006
+Environment=NODUS_DOCS_GRPC_BIND=0.0.0.0:3007
+Environment=NODUS_TELEMETRY_SOCKET=/var/lib/nodus/run/docs.sock
+ReadWritePaths=/var/lib/nodus
+ExecStart=/usr/local/bin/nodus-docs
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true

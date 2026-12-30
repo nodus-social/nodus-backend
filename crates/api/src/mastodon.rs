@@ -59,6 +59,7 @@ impl PageQuery {
 /// `GET /api/v1/instance`
 pub async fn instance_v1(State(state): State<AppState>) -> ApiResult<Json<InstanceV1Dto>> {
     let instance = state.instance();
+    let policy = state.effective_registration_policy().await;
     let rules = nodus_server_store::rules::rules(state.store().pool()).await?;
     Ok(Json(InstanceV1Dto {
         uri: instance.domain.clone(),
@@ -71,9 +72,9 @@ pub async fn instance_v1(State(state): State<AppState>) -> ApiResult<Json<Instan
         stats: serde_json::json!({ "user_count": 0, "status_count": 0, "domain_count": 1 }),
         thumbnail: instance.url("/media/thumbnail.png"),
         languages: vec!["en".to_owned()],
-        registrations: instance.registrations_open,
-        approval_required: false,
-        invites_enabled: false,
+        registrations: policy.registrations_open,
+        approval_required: policy.approval_required,
+        invites_enabled: policy.invites_enabled,
         configuration: ConfigurationDto::build(
             instance,
             state.vapid().map(nodus_server_runtime::Vapid::public_key),
@@ -85,6 +86,7 @@ pub async fn instance_v1(State(state): State<AppState>) -> ApiResult<Json<Instan
 /// `GET /api/v2/instance`
 pub async fn instance_v2(State(state): State<AppState>) -> ApiResult<Json<InstanceV2Dto>> {
     let instance = state.instance();
+    let policy = state.effective_registration_policy().await;
     let rules = nodus_server_store::rules::rules(state.store().pool()).await?;
     Ok(Json(InstanceV2Dto {
         domain: instance.domain.clone(),
@@ -104,8 +106,8 @@ pub async fn instance_v2(State(state): State<AppState>) -> ApiResult<Json<Instan
             state.vapid().map(nodus_server_runtime::Vapid::public_key),
         ),
         registrations: RegistrationsDto {
-            enabled: instance.registrations_open,
-            approval_required: false,
+            enabled: policy.registrations_open,
+            approval_required: policy.approval_required,
             message: None,
         },
         // `email` is a string in Mastodon's payload and every client types it as one, so

@@ -12,8 +12,8 @@ use super::actor::{
     plain_row, profile_rows, total_items, ActorProfileDetails,
 };
 use super::misskey::{actor_is_misskey, pinned_uri, shown_user};
-use super::outbox::may_read_next;
 use super::outbox::page::{outbox_next, page_items, OutboxItem};
+use super::outbox::{may_read_next, BACKGROUND_PAGES_PER_RUN};
 use super::{boost_id, boost_uri, fetchable_url, published_id, same_origin_url, PINNED_NOTES_MAX};
 
 const ACTOR: &str = "https://misskey.io/users/9abc";
@@ -482,6 +482,18 @@ fn one_request_walks_one_outbox_page_unless_it_stored_nothing() {
     assert!(
         !may_read_next(5, 0),
         "the fallback is bounded, not a loop through the rest of the outbox"
+    );
+}
+
+#[test]
+fn one_profile_trigger_caps_background_outbox_walking_to_one_page() {
+    assert_eq!(
+        BACKGROUND_PAGES_PER_RUN, 1,
+        "a profile read must not drain the outbox automatically"
+    );
+    assert!(
+        !may_read_next(1, 20),
+        "a page that stored rows leaves the rest for explicit older-page requests"
     );
 }
 

@@ -10,10 +10,10 @@ mod config;
 mod media;
 mod telemetry;
 
-pub use boot::{init, prepare, provision_bootstrap, shutdown};
+pub use boot::{init, init_with_default_filter, prepare, provision_bootstrap, shutdown};
 pub use config::{
-    read, read_with_bind, Bootstrap, Config, Vapid, VideoCodec, DEFAULT_BIND, DEFAULT_DATABASE_URL,
-    DEFAULT_VIDEO_CODEC,
+    read, read_telemetry, read_with_bind, Bootstrap, Config, Vapid, VideoCodec, DEFAULT_BIND,
+    DEFAULT_DATABASE_URL, DEFAULT_VIDEO_CODEC,
 };
 pub use media::{media_dir, prune_media, prune_media_in, variants_dir};
 pub use telemetry::stop as stop_telemetry;

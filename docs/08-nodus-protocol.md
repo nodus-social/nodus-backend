@@ -20,7 +20,7 @@ The extensions exist for three things the Mastodon API cannot do well:
 ```json
 {
   "contract": "nodus-1",
-  "features": ["feed_accounts", "events", "sync_token", "protocol", "batch"],
+  "features": ["admin", "moderation", "protocol", "batch", "search", "notifications"],
   "limits": {
     "batch_calls": 20,
     "batch_bytes": 1048576,

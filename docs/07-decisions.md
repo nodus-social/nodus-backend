@@ -83,15 +83,17 @@ so we say no now, in writing, and stay single-tenant.
 *Revisit if:* someone wants to operate Nodus as a hosting product; that is a different
 project with its own repository.
 
-## D9 — Independent from `nodus-recommender`
+## D9 — Independent from the recommender
 
-The recommender reads the database with `SELECT`-only credentials and serves its own
-feed API; there are no shared tables, no shared migrations, and no compile-time
-dependency. This keeps a plain Mastodon instance a supported deployment, and keeps
-recommendation failures from taking posting down.
+The legacy `nodus-recommender` service was independent: it read the database with
+`SELECT`-only credentials and served its own feed API, with no shared tables, shared
+migrations or compile-time dependency. The recommender and its `feed`/`calc` roles are
+now retired and removed; the decision still holds for any future discovery service,
+because it keeps a plain Mastodon instance a supported deployment and keeps discovery
+failures from taking posting down.
 
-*Revisit if:* ranking needs data the read-only view cannot supply — then the answer is
-an event stream, not a shared schema.
+*Revisit if:* a future ranking service needs data the read-only view cannot supply —
+then the answer is an event stream, not a shared schema.
 
 ## D10 — Hybrid rendering: SSR for public, CSR for signed-in
 

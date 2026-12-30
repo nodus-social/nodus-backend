@@ -123,9 +123,5 @@ async fn ingest_known_author(crawl: &mut Crawl<'_>, document: &Value, author: &A
             message = error.message(),
             "skipped a backfilled thread note"
         );
-        return;
-    }
-    if let Ok(Some(row)) = statuses::by_uri(pool, uri).await {
-        crawl.record_new_status(row.id);
     }
 }

@@ -1,13 +1,13 @@
 # Capabilities: one question, three vocabularies
 
 Before paint a client answers one question: *what does this server actually serve?* Three
-vocabularies answer it — the API's list (`crates/api/src/meta.rs:39`, 73 names), the SDK's typed
+vocabularies answer it — the API's list (`crates/api/src/meta.rs:38`, 72 names), the SDK's typed
 `Feature` set baselined per protocol (`sdk/crates/nodus/src/baseline.rs`), and the shell's doors
 (`web/crates/ui/src/capabilities.rs:56` `admits`). One name means one surface everywhere.
 
-The 73 names are not only routes: thirteen administration pages and eight moderation sections are
+The 72 names are not only routes: thirteen administration pages and eight moderation sections are
 names of their own, while `admin` and `moderation` went on meaning the *area* (§5). An area bit
-says the room exists; a page name says which screens inside it answer. One of the 73 is an ability
+says the room exists; a page name says which screens inside it answer. One of the 72 is an ability
 of the shell with no route behind it (§1, "The shell's own").
 
 ## 1. The publication rule
@@ -27,11 +27,11 @@ it should not draw, a command it should not offer. Naming is not "the route exis
 | an allowlisted (unnamed) prefix covers zero routes | a stale allowlist row, left by a retired route |
 | a group's feature is absent from `FEATURES` | the group and the published list disagree |
 
-An advertised API name with no group fails too, as does a group claiming one of the feed's three
-names (§3); the allowlist is no silencer — an unnamed group needs a `reason` over 20 characters,
-a named one none (`:1990-2000`). A published name must be claimed by a routed group, owned by the
-sibling feed process, or declared in `SHELL_CAPABILITIES`; a fourth state does not exist
-(`:2043-2059`). Renaming is breaking, adding is safe. `/api/v1/meta` and
+An advertised API name with no group fails too; the allowlist is no silencer — an
+unnamed group needs a `reason` over 20 characters, a named one none (`:1990-2000`). A
+published name must be claimed by a routed group or declared in `SHELL_CAPABILITIES`; a
+third state does not exist (`:2043-2059`). Renaming is breaking, adding is safe.
+`/api/v1/meta` and
 `/api/v1/nodus/capabilities` both answer from `features()`
 (`crates/api/src/meta.rs:184-188`), so the two documents cannot disagree
 (`crates/api/tests/capabilities.rs::the_handshake_and_the_protocol_screen_publish_one_vocabulary`).
@@ -62,7 +62,7 @@ path yet, and `status` is mapped but no row is created for it.
 
 ### The shell's own: `two_factor`
 
-One of the 73 names describes an ability of the **shell**, not of this API: `two_factor` — a
+One of the 72 names describes an ability of the **shell**, not of this API: `two_factor` — a
 second proof at sign-in, with the TOTP enrolment, verification and recovery codes that belong
 beside it. It has no JSON endpoint here or upstream: Mastodon keeps it in its HTML settings, and
 so does this instance — the second factor is proved by the shell's own login.
@@ -93,7 +93,7 @@ the shell's Export tab downloads it.
 
 ## 2. Every name is unconditional
 
-All 73 names are published unconditionally. The handshake answers `FEATURES` unchanged, so
+All 72 names are published unconditionally. The handshake answers `FEATURES` unchanged, so
 `/api/v1/meta` and `/api/v1/nodus/capabilities` are the same vocabulary on every deployment.
 
 ```rust
@@ -115,7 +115,8 @@ absent from `FEATURES` on purpose, and a client must not look for it.
 
 The blocker is the vocabulary contract, not an omission. `crates/api/tests/capabilities.rs::the_published_vocabulary_is_the_sdk_vocabulary`
 asserts, in both directions, that `meta::FEATURES` is exactly `nodus_protocol::Feature::ALL`,
-and `Feature::COUNT == 73` (`sdk/crates/nodus/src/feature.rs:175`). That enum has no `Email`
+and `Feature::COUNT == 72` (`sdk/crates/nodus/src/feature.rs:175`; the three retired
+recommender flags are excluded from the comparison). That enum has no `Email`
 variant. Adding the name to `FEATURES` without the SDK fails the test; adding it to the SDK is
 a three-repo change (variant, per-protocol baseline answers, count assertions), not a backend
 edit. Publishing a name no client can decode would also announce a door the shell has no
@@ -124,29 +125,24 @@ affordance for — the same dishonesty as advertising a route that answers `404`
 So the name lands only when the SDK can carry it. Until then the confirmation switch is an
 operator setting with no capability bit, and `/api/v1/meta` staying silent is the contract.
 
-## 3. Three names the API does not serve
+## 3. Retired names
 
-`feed_accounts`, `events` and `sync_token` belong to `nodus-feed` on the same origin
-(`/api/v1/feed/accounts`, `/api/v1/events`, `/api/v1/sync/token`;
-`recommender/crates/feeds/src/routes/meta.rs:19`). The API asserts they are advertised and *not
-shadowed* by its router, and the lab's live check proves the sibling answers them
-(`crates/api/tests/capabilities.rs:20-24`). `/api/v1/nodus/events` is **410 Gone**, "replaced by
-`/api/v1/streaming`" (`crates/api/src/nodus.rs:87`).
-
-**The Caddy trap.** Both processes answer `/api/v1/meta` — the API with 73 names, the feed with 3.
-Put that path in the feed's matcher and the origin hands every same-origin client (shell, SSR
-host, e2e) three names, so the instance looks like it does nothing. Hence
-`integration/Caddyfile:49-55`, where the omission is deliberate:
-
-```text
-@feed path /api/v1/feed/* /api/v1/browse /api/v1/events /api/v1/feedback/* /api/v1/me /api/v1/sync/*
-# /api/v1/meta is deliberately absent: listing it made every client believe we serve 3 things
-```
+The legacy recommender (`nodus-feed` / `nodus-calc`) and its three flags `feed_accounts`,
+`events` and `sync_token` are retired. They are no longer in `FEATURES`, `/api/v1/meta`
+does not advertise them, and the API mounts none of `/api/v1/feed/accounts`,
+`/api/v1/events` or `/api/v1/sync/token`: each answers `404`
+(`crates/api/tests/capabilities.rs::retired_recommender_routes_are_not_mounted`). The
+published vocabulary is 72 names: 75 prior names minus those three. The legacy feed's
+Caddy matchers (`/api/v1/feed/*`, `/api/v1/browse`, `/api/v1/events`, `/api/v1/feedback/*`,
+`/api/v1/me`, `/api/v1/sync/*`, `/s/*`) are removed from both `deploy/ct100/nodus.caddy`
+and `integration/Caddyfile`, so `/api/*` — including `/api/v1/meta`, `/api/v1/sync/ws` and
+client sync — goes to `nodus-api`. `/api/v1/nodus/events` remains **410 Gone**, "replaced
+by `/api/v1/streaming`" (`crates/api/src/nodus.rs:87`).
 
 `assert_meta_contract` (`integration/scripts/common.sh:252`, from `integration/scripts/up.sh:66`)
-compares three answers for one URL: the origin through Caddy, the API on its own socket, and
-`FEATURES` parsed out of `crates/api/src/meta.rs`. Disagreement fails `up.sh` and names the
-cause — three names means the feed won the path, a larger mismatch a stale image.
+compares the origin through Caddy, the API on its own socket, and `FEATURES` parsed out of
+`crates/api/src/meta.rs`; a disagreement fails `up.sh` and names a stale image or a
+rewritten handshake.
 
 ## 4. Per protocol: a probed baseline, not documentation
 
@@ -264,7 +260,7 @@ inside the page name.
 
 ## 6. The compile-time guard
 
-`Feature` is closed: `#[repr(u8)]` (`sdk/crates/nodus/src/feature.rs:17`), `COUNT = 62` (`:152`),
+`Feature` is closed: `#[repr(u8)]` (`sdk/crates/nodus/src/feature.rs:17`), `COUNT = 72`,
 `ALL: [Self; COUNT]` with `const _: () = assert!(Feature::COUNT == Feature::ALL.len())` (`:227`).
 The twenty new names are appended after the original forty-two, so the first 42 variants keep
 their bits. Answers are a `Copy`, allocation-free `ActiveFeatures(u64)` bitset
@@ -298,11 +294,7 @@ a verb the answer says is unsupported: prediction and failure agree, so the clie
 silently. A 404 on a **supported** verb stays `Error::Status` — a broken instance must not
 masquerade as a limited one. 401, 403, 429 and 5xx are never converted.
 
-The recommender says the same, never a retry
-(`recommender/crates/calculator/src/handlers/mod.rs:88`):
-`JobError::permanent("this instance does not serve {feature}: {verb} is unavailable")`, wired at
-`.../sync_user/follows.rs:220`, pinned by
-`.../sync_user/tests.rs::a_refused_capability_is_permanent_rather_than_retried`.
+A client treats the same condition as permanent and never retries.
 
 ## 8. What a client does with the answer
 
@@ -339,9 +331,9 @@ a page without the island — static deploy, client route, failed render — fal
 `/api/v1/meta` once (`:1-20`). `None` means "no answer yet" and `admits` draws on it: a missing
 answer is not a refusal (`web/crates/ui/src/capabilities.rs:40-56`).
 
-Twenty-four published names have **no** `Surface`, on purpose: no page, panel or rail door is keyed
-on them, so a variant would gate a row nothing queries. They are `events`, `sync_token`,
-`scanners`, `topology`, `protocol`, `remote_blocks`, `polls`, `batch`, `appeals`, `instance_rules`,
+Twenty-two published names have **no** `Surface`, on purpose: no page, panel or rail door is keyed
+on them, so a variant would gate a row nothing queries. They are `scanners`, `topology`,
+`protocol`, `remote_blocks`, `polls`, `batch`, `appeals`, `instance_rules`,
 `media_quarantine`, `block_lists`, `moderation_stats`, `remote_accounts`, `warnings`, `escalation`,
 `federation_delivery`, `domain_pauses`, `settings_transfer`, `report_forwarding`,
 `account_deletion`, `preferences`, `streaming`, `tags` (`Surface`
@@ -384,7 +376,6 @@ it lists *other* accounts; role opens the door, scope limits what the token does
    its probe row to §4.
 6. **Pin it** in `sdk/crates/nodus/src/baseline.rs::the_matrix_pins_every_row_as_probed`.
 7. **Draw it** if it is a door: a `Surface` variant with `capability()`, `name()`, `title()`, `absent()`.
-8. **Handle the refusal** with `nodus_protocol::unsupported::capability_error`, and in the
-   recommender with `JobError::permanent` (`.../handlers/mod.rs:88`).
+8. **Handle the refusal** with `nodus_protocol::unsupported::capability_error`.
 9. **Rebuild the lab and run `integration/scripts/up.sh`**: `assert_meta_contract` catches a stale
    image before the e2e suite tests a binary nobody edits.

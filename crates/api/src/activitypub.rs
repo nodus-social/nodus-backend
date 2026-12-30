@@ -2204,17 +2204,8 @@ async fn refresh_note_media(
     if attachments.is_empty() {
         return Ok(());
     }
-    let needs_preview = attachments.iter().any(|attachment| {
-        attachment.blurhash.is_none() || attachment.width.is_none() || attachment.height.is_none()
-    });
     media::update_remote_metadata(state.store().pool(), &row.id, sensitive, &attachments).await?;
-    if needs_preview {
-        crate::media_preview::enqueue_status(
-            state.clone(),
-            row.id.clone(),
-            domain.map(str::to_owned),
-        );
-    }
+    crate::media_preview::enqueue_status(state.clone(), row.id.clone(), domain.map(str::to_owned));
     Ok(())
 }
 

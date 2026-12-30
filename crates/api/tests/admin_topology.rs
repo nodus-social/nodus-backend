@@ -33,14 +33,18 @@ fn instance_config() -> InstanceConfig {
 ///
 /// The registry is read once per process, so the address is chosen before the first request
 /// in either test. The listener is leaked on purpose: dropping it would turn the "silent"
-/// node into a refused connection, which is a different path.
+/// node into a refused connection, which is a different path. The list is out of order and
+/// names `quiet` twice: the response must be sorted by name and keep the first entry.
 fn silent_node() -> &'static str {
     static NODE: OnceLock<String> = OnceLock::new();
     NODE.get_or_init(|| {
+        std::env::remove_var("NODUS_TELEMETRY_SOCKET");
+        std::env::remove_var("NODUS_TELEMETRY_BIND");
+        std::env::remove_var("NODUS_NODE_NAME");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent node");
         let address = listener.local_addr().expect("silent node address");
         std::mem::forget(listener);
-        let target = format!("quiet=tcp://{address}");
+        let target = format!("zeta=tcp://{address},quiet=tcp://{address},quiet=tcp://127.0.0.1:1");
         std::env::set_var("NODUS_TELEMETRY", &target);
         target
     })
@@ -181,7 +185,12 @@ async fn the_process_view_is_closed_to_anyone_who_is_not_staff() {
 
         let (status, body) = read(&state, &staff_token, "/api/v1/admin/topology").await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        assert_eq!(body["nodes"][0]["name"], "quiet");
+        let nodes = body["nodes"].as_array().expect("nodes array");
+        let names: Vec<&str> = nodes
+            .iter()
+            .map(|node| node["name"].as_str().expect("node name"))
+            .collect();
+        assert_eq!(names, vec!["quiet", "zeta"], "body: {body}");
     })
     .await;
 }
@@ -208,7 +217,12 @@ async fn a_service_that_never_answers_is_marked_dead_within_the_budget() {
             elapsed < Duration::from_secs(2),
             "the view took {elapsed:?}, so a silent service stalled it"
         );
-        let node = &body["nodes"][0];
+        let node = body["nodes"]
+            .as_array()
+            .expect("nodes array")
+            .iter()
+            .find(|node| node["name"] == "quiet")
+            .expect("quiet node");
         assert_eq!(node["status"], "dead", "body: {body}");
         assert!(
             node["latency_ms"].as_u64().expect("latency") >= 250,

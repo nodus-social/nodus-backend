@@ -12,7 +12,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use nodus_server_core::PageParams;
+use nodus_server_core::{PageParams, PageSize};
 use nodus_server_store::accounts::AccountRow;
 use nodus_server_store::hydrate::{BatchOutcome, ProfilePictures, RowMap};
 use nodus_server_store::social::ViewerFlags;
@@ -51,8 +51,8 @@ pub struct ProfilePageDto {
     pub statuses: Vec<StatusDto>,
     pub relationship: Option<RelationshipDto>,
     pub page: PageCursors,
-    /// True while a remote profile/outbox backfill still has history to fetch; the page
-    /// carries stored rows now and live `update` events append the rest.
+    /// True while a due remote profile/outbox step is still pending; the page carries the
+    /// stored rows now and later explicit pages continue from the saved cursor.
     pub backfill_pending: bool,
 }
 
@@ -162,7 +162,7 @@ pub async fn profile(
             }
             // The remote account is filled in before its rows are read, so the page and the
             // counters beside it are the same account at the same moment.
-            let account = crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+            let account = crate::backfill::prepare_profile(&state, account, params).await?;
             let page = nodus_server_store::statuses::profile_page(
                 state.store().pool(),
                 id,
@@ -171,14 +171,13 @@ pub async fn profile(
                 viewer,
             )
             .await?;
+            let (account, page) =
+                continue_older_profile_page(&state, account, page, params, filters, viewer).await?;
             finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
         ProfileTarget::Handle { username, domain } => {
-            // A local handle needs no remote refresh: the snapshot below is the whole read.
-            // For a remote handle the refresh has to happen before the snapshot is taken, so
-            // the rows a walk stores land in the page. An unknown handle is not an error
-            // here: the read below reports it, with the one message this endpoint has always
-            // used for it.
+            // A remote handle refreshes before the snapshot so stored rows land in the page;
+            // an unknown handle is reported by the read below with its usual message.
             let mut checked = false;
             if domain.is_some() {
                 if let Some(account) =
@@ -192,8 +191,7 @@ pub async fn profile(
                         )));
                     }
                     checked = true;
-                    let _ =
-                        crate::backfill::prepare_profile(&state, account, params, viewer).await?;
+                    let _ = crate::backfill::prepare_profile(&state, account, params).await?;
                 }
             }
             let (account, page) = nodus_server_store::statuses::profile_page_by_handle(
@@ -217,20 +215,32 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 )));
             }
+            let (account, page) =
+                continue_older_profile_page(&state, account, page, params, filters, viewer).await?;
             finish_profile_page(&state, account, page, params, filters.pinned).await?
         }
     };
-    let id = account.id.clone();
+    profile_response(&state, account, page, query.max_id.is_some(), viewer).await
+}
 
+/// Hydrates and wraps one profile page answer, sharing the cursor and pending metadata.
+async fn profile_response(
+    state: &AppState,
+    account: AccountRow,
+    page: StatusPage,
+    paged_older: bool,
+    viewer: Option<&str>,
+) -> ApiResult<Json<ProfilePageDto>> {
+    let id = account.id.clone();
     let next = page.next_max_id.clone();
-    let prev = if query.max_id.is_some() {
+    let prev = if paged_older {
         page.items.first().map(|row| row.id.clone())
     } else {
         None
     };
     let targets: Vec<String> = viewer.map(|_| id.clone()).into_iter().collect();
     let (statuses, relationships, pictures) =
-        hydrate_statuses(&state, page.items, viewer, &targets, Some(&id)).await?;
+        hydrate_statuses(state, page.items, viewer, &targets, Some(&id)).await?;
     let relationship = viewer.and_then(|_| {
         relationships
             .get(&id)
@@ -246,11 +256,42 @@ pub async fn profile(
     }))
 }
 
+/// Continues the saved remote outbox cursor when an explicit older-page read finds the
+/// stored rows exhausted.
+///
+/// This is pagination, not background draining: one bounded outbox page is fetched only
+/// when the request itself named `max_id` and the local page came back empty.
+async fn continue_older_profile_page(
+    state: &AppState,
+    account: AccountRow,
+    page: StatusPage,
+    params: PageParams,
+    filters: ProfileFilters,
+    viewer: Option<&str>,
+) -> ApiResult<(AccountRow, StatusPage)> {
+    if params.max_id.is_none()
+        || !page.items.is_empty()
+        || !crate::backfill::outbox_can_continue(&account)
+    {
+        return Ok((account, page));
+    }
+    let want = PageSize::default_max(params.limit).get();
+    let account = crate::backfill::walk_outbox_step(state, &account, want).await?;
+    let page = nodus_server_store::statuses::profile_page(
+        state.store().pool(),
+        &account.id,
+        params,
+        filters,
+        viewer,
+    )
+    .await?;
+    Ok((account, page))
+}
+
 /// Finishes a profile page read: adds the remote's own cursor when the page has none.
 ///
-/// The outbox walk itself never runs here; `prepare_profile` scheduled it in the background
-/// before this read, so the page is what is stored now and the next cursor keeps working
-/// while later pages fill in.
+/// The background outbox step runs elsewhere (`prepare_profile`); this read serves what
+/// is stored now and the next cursor keeps working as later pages arrive.
 async fn finish_profile_page(
     state: &AppState,
     account: AccountRow,
@@ -277,8 +318,8 @@ pub async fn status(
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let mut focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
     // A remote thread crawl is scheduled in the background when due; the page answers
-    // from stored rows now and live events deliver what the crawl adds.
-    let backfill_pending = match crate::backfill::prepare_thread(&state, &focused, viewer).await {
+    // from stored rows now and a later read serves what the crawl stored.
+    let backfill_pending = match crate::backfill::prepare_thread(&state, &focused).await {
         Ok(pending) => pending,
         Err(error) => {
             tracing::warn!(status = %focused.id, message = error.message(), "remote thread backfill failed");

@@ -2,8 +2,8 @@
 #
 # Phase one (`binaries`) compiles all eight role binaries once inside
 # `rust:1.100.1-bookworm` using `Swatinem/rust-cache` so incremental pushes
-# reuse compiled dependencies and `target/`. The four sibling trees
-# (nodus-backend/, sdk/, server-sdk/, recommender/) sit side by side.
+# reuse compiled dependencies and `target/`. The three sibling trees
+# (nodus-backend/, sdk/, server-sdk/) sit side by side.
 #
 # Phase two (`images`) runs one job per role, all eight in parallel. Each job
 # layers that role's `runtime-<role>` stage from Dockerfile.runtime over the
@@ -65,13 +65,6 @@ jobs:
           path: server-sdk
           persist-credentials: false
 
-      - name: Checkout nodus-recommender
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: nodus-social/nodus-recommender
-          path: recommender
-          persist-credentials: false
-
       - name: Pin active Rust toolchain
         run: |
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
@@ -85,7 +78,6 @@ jobs:
           pins="nodus-backend@$(git -C nodus-backend rev-parse HEAD)"
           pins="$pins,sdk@$(git -C sdk rev-parse HEAD)"
           pins="$pins,server-sdk@$(git -C server-sdk rev-parse HEAD)"
-          pins="$pins,recommender@$(git -C recommender rev-parse HEAD)"
           printf 'NODUS_PINS=%s\n' "$pins" >> "$GITHUB_OUTPUT"
           printf 'NODUS_PINS=%s\n' "$pins"
 
@@ -97,7 +89,7 @@ jobs:
           key: >-
             ${{ hashFiles('nodus-backend/Cargo.lock',
             'nodus-backend/**/Cargo.toml', 'sdk/**/Cargo.toml',
-            'server-sdk/**/Cargo.toml', 'recommender/**/Cargo.toml') }}
+            'server-sdk/**/Cargo.toml') }}
 
       - name: Format and clippy checks
         working-directory: nodus-backend
@@ -105,17 +97,16 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --lib --bins -- -D warnings
 
-      - name: Build the ten role binaries
+      - name: Build the eight role binaries
         working-directory: nodus-backend
         run: |
           cargo build --release \
-            --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan \
-            --bin nodus-prune --bin nodus-calc --bin nodus-docs --bin nodus-propagator \
+            --bin nodus-api --bin nodus-media --bin nodus-scan \
+            --bin nodus-prune --bin nodus-docs --bin nodus-propagator \
             --bin nodus-sync-provider --bin nodus-sync-listener
           mkdir -p ../dist
           cp target/release/nodus-api target/release/nodus-media \
-            target/release/nodus-feed target/release/nodus-scan \
-            target/release/nodus-prune target/release/nodus-calc \
+            target/release/nodus-scan target/release/nodus-prune \
             target/release/nodus-docs target/release/nodus-propagator \
             target/release/nodus-sync-provider target/release/nodus-sync-listener ../dist/
 
@@ -144,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        role: [api, media, feed, scan, prune, calc, docs, propagator, sync-provider, sync-listener]
+        role: [api, media, scan, prune, docs, propagator, sync-provider, sync-listener]
     steps:
       - name: Checkout nodus-backend
         uses: actions/checkout@v7.0.1

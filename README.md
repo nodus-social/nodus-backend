@@ -28,7 +28,6 @@ per-tenant schema, no admin API for provisioning instances.
 | `nodus-backend` (this repo) | the instance: API, storage, workers, federation |
 | `nodus-web` | the frontend; gains an SSR entrypoint that this server mounts |
 | `nodus-sdk` | the wire contract and client state machine, used by the web client |
-| `nodus-recommender` | the recommendation service; **independent**, see `docs/01-architecture.md` |
 
 ## Layout
 
@@ -43,17 +42,17 @@ nodus-backend/
 │   ├── media/             media serving, processing, cluster replication
 │   ├── proto/             internal gRPC service definitions
 │   ├── federation/        ActivityPub: WebFinger, actors, inbox/outbox, delivery
-│   └── {calc,feed,mail,prune,runtime,scan,storage,telemetry,transport}/
+│   └── {mail,prune,runtime,scan,storage,telemetry,transport}/
 ├── services/
 │   ├── api/               API role binary (`nodus-api`)
-│   ├── calc/              calculator role binary (`nodus-calc`)
 │   ├── docs/              OpenAPI & API documentation service (`nodus-docs`)
-│   ├── feed/              feed role binary (`nodus-feed`)
 │   ├── media/             media role binary (`nodus-media`)
 │   ├── nodus/             all-in-one umbrella binary (`nodus`)
 │   ├── propagator/        internal gRPC update propagation service (`nodus-propagator`)
 │   ├── prune/             prune role binary (`nodus-prune`)
-│   └── scan/              scan role binary (`nodus-scan`)
+│   ├── scan/              scan role binary (`nodus-scan`)
+│   ├── sync-listener/     Nodus Sync Protocol v1 subscriber worker (`nodus-sync-listener`)
+│   └── sync-provider/     Nodus Sync Protocol v1 provider service (`nodus-sync-provider`)
 └── Cargo.toml
 ```
 

@@ -1,23 +1,25 @@
 //! One binary, several roles.
 //!
 //! The deployed units keep their names and their behaviour: `nodus-api`, `nodus-media`,
-//! `nodus-feed`, `nodus-scan`, `nodus-prune`, `nodus-calc`, `nodus-docs` and
-//! `nodus-propagator` are still what systemd/Docker start. This binary is the additive
-//! entrypoint a host can use instead, and it starts the *same* run paths those units
-//! start rather than a copy of them.
+//! `nodus-scan`, `nodus-prune`, `nodus-docs`, `nodus-propagator`, `nodus-sync-provider`
+//! and `nodus-sync-listener` are still what systemd/Docker start. This binary is the
+//! additive entrypoint a host can use instead, and it starts the *same* run paths those
+//! units start rather than a copy of them.
 //!
-//! Nine roles:
+//! Legacy recommender roles (`feed`, `calc`) were retired pending redesign.
+//!
+//! Roles:
 //!
 //! | Role | What starts |
 //! | --- | --- |
 //! | `api` | the API process, on `NODUS_BIND` |
 //! | `media-worker` | the media process, on `NODUS_BIND` |
-//! | `feed` | the feed process, on `NODUS_BIND` |
 //! | `scan` | the scanner sweep, with a control listener when telemetry is configured |
 //! | `prune` | the pruning worker, with a control listener when telemetry is configured |
-//! | `calc` | the recommendation worker, with a control listener when telemetry is configured |
 //! | `docs` | the OpenAPI aggregator & Swagger UI, on `NODUS_BIND` / `NODUS_DOCS_GRPC_BIND` |
 //! | `propagator` | the micro-batched update propagator, on `NODUS_BIND` / `NODUS_PROPAGATOR_GRPC_BIND` |
+//! | `sync-provider` | the Nodus Sync Protocol v1 provider service, on `NODUS_SYNC_PROVIDER_BIND` / `NODUS_BIND` |
+//! | `sync-listener` | the Nodus Sync Protocol v1 subscriber worker |
 //! | `aio` | api, media-worker, docs and propagator in one process (workers stay separate) |
 
 use std::future::Future;
@@ -54,14 +56,10 @@ Roles:
                 listens on NODUS_BIND (default 0.0.0.0:3000)
   media-worker  serves uploaded media and its variants
                 listens on NODUS_BIND (default 0.0.0.0:3000)
-  feed          the recommendation, browse and sync surface the client reads
-                listens on NODUS_BIND (default 0.0.0.0:3000)
   scan          the scanner sweep: asks the configured scanners, applies what they say
                 answers for a pass now on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
   prune         the pruning worker: media, sessions, codes and stale rows on a clock
                 answers for a pass now on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
-  calc          the recommendation worker: crawling, recomputing and retention
-                answers for a maintenance tick on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
   docs          the opt-in push-based gRPC OpenAPI aggregator and Swagger UI
                 listens on NODUS_BIND (default 0.0.0.0:3006) and NODUS_DOCS_GRPC_BIND (0.0.0.0:3007)
   propagator    the micro-batched update propagator (SSE + internal gRPC)
@@ -71,7 +69,7 @@ Roles:
   sync-listener the Nodus Sync Protocol v1 (nodus.sync.v1) subscriber worker
                 answers for a sync/reconcile pass on NODUS_TELEMETRY_SOCKET / NODUS_TELEMETRY_BIND
   aio           api, media-worker, docs and propagator in one process (nothing else: the
-                three workers are long-running loops, not listeners, so they stay separate roles)
+                workers are long-running loops, not listeners, so they stay separate roles)
                 api on NODUS_BIND, media on NODUS_MEDIA_BIND (default 0.0.0.0:3003),
                 docs on NODUS_DOCS_BIND (default 0.0.0.0:3006, opt-out NODUS_AIO_DISABLE_DOCS=1),
                 propagator on NODUS_PROPAGATOR_BIND (default 0.0.0.0:3008, opt-out NODUS_AIO_DISABLE_PROPAGATOR=1)
@@ -81,8 +79,9 @@ With no role, or with --help, this text is printed and nothing starts.
 --dry-run (or NODUS_ROLE_DRY_RUN=1) prints the role, the run path it calls and the address
 it would listen on, then exits 0 without binding.
 
-The deployed units are unchanged: nodus-api, nodus-media, nodus-feed, nodus-scan,
-nodus-prune, nodus-calc, nodus-docs and nodus-propagator still start their own binaries.
+The deployed units are unchanged: nodus-api, nodus-media, nodus-scan, nodus-prune,
+nodus-docs, nodus-propagator, nodus-sync-provider and nodus-sync-listener still start
+their own binaries.
 See docs/entrypoints.md.";
 
 type Plan = (&'static str, &'static str, String);
@@ -91,10 +90,6 @@ fn env_truthy(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "CLI dispatch table lists every role in one flat match"
-)]
 #[tokio::main]
 async fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -132,7 +127,6 @@ async fn main() -> ExitCode {
             )
             .await
         }
-        "feed" => start(nodus_server_feed::plan, nodus_server_feed::run(), dry_run).await,
         "scan" => {
             start(
                 nodus_server_scan::run::plan,
@@ -145,14 +139,6 @@ async fn main() -> ExitCode {
             start(
                 nodus_server_prune::run::plan,
                 nodus_server_prune::run(),
-                dry_run,
-            )
-            .await
-        }
-        "calc" => {
-            start(
-                nodus_server_calc::run::plan,
-                nodus_server_calc::run(),
                 dry_run,
             )
             .await
@@ -194,8 +180,8 @@ async fn main() -> ExitCode {
         }
         other => {
             eprintln!(
-                "nodus: unknown role `{other}`; expected one of: api, media-worker, feed, \
-                 scan, prune, calc, docs, propagator, sync-provider, sync-listener, aio\n\
+                "nodus: unknown role `{other}`; expected one of: api, media-worker, \
+                 scan, prune, docs, propagator, sync-provider, sync-listener, aio\n\
                  Run `nodus --help` for what each role does."
             );
             ExitCode::from(2)

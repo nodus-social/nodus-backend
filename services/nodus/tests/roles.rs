@@ -23,13 +23,11 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// The binary under test.
-const ROLES: [&str; 9] = [
+const ROLES: [&str; 7] = [
     "api",
     "media-worker",
-    "feed",
     "scan",
     "prune",
-    "calc",
     "docs",
     "propagator",
     "aio",
@@ -181,11 +179,6 @@ fn media_worker_dry_run_reaches_the_media_run_path() {
 }
 
 #[test]
-fn feed_dry_run_reaches_the_feed_run_path() {
-    assert_listener_role("feed", "nodus_server_feed::run", true);
-}
-
-#[test]
 fn scan_dry_run_reaches_the_scan_run_path() {
     assert_worker_role("scan", "nodus_server_scan::run", true);
 }
@@ -193,11 +186,6 @@ fn scan_dry_run_reaches_the_scan_run_path() {
 #[test]
 fn prune_dry_run_reaches_the_prune_run_path() {
     assert_worker_role("prune", "nodus_server_prune::run", false);
-}
-
-#[test]
-fn calc_dry_run_reaches_the_calc_run_path() {
-    assert_worker_role("calc", "nodus_server_calc::run", true);
 }
 
 #[test]

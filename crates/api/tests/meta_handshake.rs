@@ -69,7 +69,7 @@ fn names(value: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_handshake_names_a_recommender_flag_and_a_console_flag() {
+async fn the_handshake_omits_retired_recommender_flags_and_names_console_flags() {
     let (status, cache, body) = get("/api/v1/meta").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache.as_deref(), Some("public, max-age=60"));
@@ -79,9 +79,14 @@ async fn the_handshake_names_a_recommender_flag_and_a_console_flag() {
     assert_eq!(body["min_contract"], nodus_shared::MIN_CONTRACT_VERSION);
 
     let published = names(&body["features"]);
-    // The recommender's three are served by this instance too, so they are named here.
-    assert!(published.iter().any(|name| name == "feed_accounts"));
-    // And the console doors this API itself answers for.
+    // The legacy recommender (`nodus-feed`/`nodus-calc`) is retired pending redesign.
+    for retired in ["feed_accounts", "events", "sync_token"] {
+        assert!(
+            !published.iter().any(|name| name == retired),
+            "retired recommender flag `{retired}` must not be advertised"
+        );
+    }
+    // And the console doors this API itself answers for remain published.
     assert!(published.iter().any(|name| name == "admin"));
     assert_eq!(published, meta::FEATURES.map(str::to_owned));
 }

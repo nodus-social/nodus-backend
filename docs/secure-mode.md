@@ -22,9 +22,10 @@ NODUS_AUTHORIZED_FETCH=true
 
 Backup taken before the edit: `/etc/nodus-backend.env.bak-20261119-091136`.
 
-Enabled 2026-11-19 09:11 UTC. All six units stayed active (`nodus-api`, `nodus-calc`,
-`nodus-feed`, `nodus-media`, `nodus-prune`, `nodus-scan`) and `/readyz` answered 200
-one second after the restart; the clause is global, not per unit.
+Enabled 2026-11-19 09:11 UTC. All six units running then stayed active (`nodus-api`,
+`nodus-calc`, `nodus-feed`, `nodus-media`, `nodus-prune`, `nodus-scan`; `feed`/`calc` are
+now retired) and `/readyz` answered 200 one second after the restart; the clause is
+global, not per unit.
 
 ## What it covers
 

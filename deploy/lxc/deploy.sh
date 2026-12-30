@@ -4,11 +4,11 @@
 #   ./nodus-backend/deploy/lxc/deploy.sh
 #   HOST=root@hyper.luxuride.eu VMID=118 ./nodus-backend/deploy/lxc/deploy.sh
 #
-# The build runs in rust:1-bookworm for the same reason the recommender does: the
-# development container is trixie (glibc 2.38), and a binary built there dies on the
-# container with "version `GLIBC_2.38' not found".
+# The build runs in rust:1-bookworm: the development container is trixie
+# (glibc 2.38), and a binary built there dies on the container with
+# "version `GLIBC_2.38' not found".
 #
-# Five binaries, five units, one database. The units are this repository's, not the
+# Four role binaries, four units, one database. The units are this repository's, not the
 # container's: a change to what a service needs is a change here.
 #
 # Safety: a deploy must never leave the instance with every unit stopped. Each binary is
@@ -16,7 +16,7 @@
 # is restarted on its own, so at most one service is briefly unavailable. A trap on
 # EXIT/INT/TERM starts and verifies every unit on any exit path. SIGKILL cannot run a
 # trap, which is why the per-unit restart order matters: there is no point at which the
-# script has stopped all six waiting to start them again.
+# script has stopped all four waiting to start them again.
 set -euo pipefail
 
 # Every ssh line interpolates the target on purpose: the local shell decides where the
@@ -30,8 +30,8 @@ PORT="${PORT:-3001}"
 HEALTH_URL="${HEALTH_URL:-https://nodus.luxuride.eu/healthz}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CACHE_VOLUME="${CACHE_VOLUME:-nodus-cargo}"
-SERVICES=(api media feed scan prune calc)
-# The single binary is built and installed alongside the six, but no unit starts it yet: the
+SERVICES=(api media scan prune)
+# The single binary is built and installed alongside the four, but no unit starts it yet: the
 # units keep pointing at nodus-api and friends. `nodus <role>` runs the same run paths, so
 # it is shipped ready for the operator who switches a unit over.
 SINGLE=nodus
@@ -81,7 +81,7 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     -e CARGO_HOME=/cargo \
     rust:1-bookworm \
     cargo build --release --locked --target-dir /src/nodus-backend/target-bookworm \
-    --bin nodus-api --bin nodus-media --bin nodus-feed --bin nodus-scan --bin nodus-prune --bin nodus-calc \
+    --bin nodus-api --bin nodus-media --bin nodus-scan --bin nodus-prune \
     --bin nodus
 fi
 
@@ -173,5 +173,5 @@ if [[ ${#failures[@]} -gt 0 ]]; then
 fi
 
 trap - EXIT INT TERM
-echo "==> six units active, /healthz ok in CT ${VMID}, ${HEALTH_URL} ok from CT ${WEB_VMID}"
+echo "==> four units active, /healthz ok in CT ${VMID}, ${HEALTH_URL} ok from CT ${WEB_VMID}"
 echo "==> done"

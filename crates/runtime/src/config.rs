@@ -266,12 +266,6 @@ pub struct Config {
     /// will never be sent.
     pub vapid: Option<Vapid>,
     pub migrate_only: bool,
-    /// `TOKEN_ENC_KEY`, the base64 32-byte key that seals stored instance tokens.
-    ///
-    /// Left undecoded here because only the feed and calc processes use it; each parses
-    /// it at boot so an unusable value stops that process, not every role. Absent means
-    /// background sync cannot work, which the feed says out loud at startup.
-    pub token_enc_key: Option<String>,
     pub bootstrap: Option<Bootstrap>,
     /// Where this process answers questions about itself, if anywhere.
     pub telemetry: Option<Address>,
@@ -297,6 +291,35 @@ pub fn read() -> Result<Config, Box<dyn Error>> {
         &env::var("NODUS_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned()),
     )?;
     read_with_bind(bind)
+}
+
+/// Read where this process answers telemetry questions, if anywhere.
+///
+/// The admin topology view and the standalone roles that do not need the database
+/// settings (`docs`, `propagator`) read the same two variables through this helper,
+/// so one process cannot listen on one address and publish another.
+///
+/// # Errors
+///
+/// Fails when both variables are set or either is not a listen address.
+pub fn read_telemetry() -> Result<Option<Address>, Box<dyn Error>> {
+    let socket = env::var("NODUS_TELEMETRY_SOCKET").ok();
+    let bind = env::var("NODUS_TELEMETRY_BIND").ok();
+    parse_telemetry(socket.as_deref(), bind.as_deref())
+}
+
+fn parse_telemetry(
+    socket: Option<&str>,
+    bind: Option<&str>,
+) -> Result<Option<Address>, Box<dyn Error>> {
+    match (socket, bind) {
+        (Some(path), None) => Ok(Some(nodus_server_transport::parse(path)?)),
+        (None, Some(address)) => Ok(Some(nodus_server_transport::parse(address)?)),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            Err("set NODUS_TELEMETRY_SOCKET or NODUS_TELEMETRY_BIND, not both".into())
+        }
+    }
 }
 
 /// Read the process-wide settings with an explicit listen address.
@@ -353,17 +376,7 @@ pub fn read_with_bind(bind: Address) -> Result<Config, Box<dyn Error>> {
                 .into())
         }
     };
-    let telemetry = match (
-        env::var("NODUS_TELEMETRY_SOCKET").ok(),
-        env::var("NODUS_TELEMETRY_BIND").ok(),
-    ) {
-        (Some(path), None) => Some(nodus_server_transport::parse(&path)?),
-        (None, Some(address)) => Some(nodus_server_transport::parse(&address)?),
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err("set NODUS_TELEMETRY_SOCKET or NODUS_TELEMETRY_BIND, not both".into())
-        }
-    };
+    let telemetry = read_telemetry()?;
 
     Ok(Config {
         bind,
@@ -388,9 +401,6 @@ pub fn read_with_bind(bind: Address) -> Result<Config, Box<dyn Error>> {
         video_codec,
         vapid,
         migrate_only: env::args().any(|argument| argument == "--migrate-only"),
-        token_enc_key: env::var("TOKEN_ENC_KEY")
-            .ok()
-            .filter(|value| !value.trim().is_empty()),
         bootstrap,
         telemetry,
     })
@@ -413,5 +423,35 @@ mod tests {
     fn the_video_codec_parser_accepts_both_names_case_insensitively() {
         assert_eq!(VideoCodec::parse("VP8"), Ok(VideoCodec::Vp8));
         assert_eq!(VideoCodec::parse("vp9\n"), Ok(VideoCodec::Vp9));
+    }
+
+    #[test]
+    fn telemetry_accepts_a_socket_or_a_tcp_bind() {
+        let socket = parse_telemetry(Some("unix:/run/nodus/scan.sock"), None)
+            .expect("a socket parses")
+            .expect("a socket is configured");
+        assert_eq!(socket, Address::Path("/run/nodus/scan.sock".into()));
+
+        let tcp = parse_telemetry(None, Some("127.0.0.1:9091"))
+            .expect("a TCP bind parses")
+            .expect("a TCP bind is configured");
+        assert_eq!(tcp, Address::Tcp("127.0.0.1:9091".parse().expect("socket")));
+    }
+
+    #[test]
+    fn telemetry_unset_means_no_listener() {
+        assert!(parse_telemetry(None, None)
+            .expect("no telemetry is not an error")
+            .is_none());
+    }
+
+    #[test]
+    fn setting_both_telemetry_variables_is_refused() {
+        let error = parse_telemetry(Some("/run/api.sock"), Some("127.0.0.1:9091"))
+            .expect_err("two telemetry addresses are ambiguous");
+        assert_eq!(
+            error.to_string(),
+            "set NODUS_TELEMETRY_SOCKET or NODUS_TELEMETRY_BIND, not both"
+        );
     }
 }
