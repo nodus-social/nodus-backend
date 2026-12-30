@@ -450,12 +450,7 @@ async fn original(serving: &Arc<Serving>, id: &str, range: Option<&HeaderValue>)
             Err(_) => copy_from_placement(serving, &row.digest).await,
         };
         if let Some(bytes) = bytes {
-            return with_cache(
-                bytes,
-                &row.content_type,
-                "public, max-age=31536000, immutable",
-                range,
-            );
+            return original_bytes_response(&row, bytes, range);
         }
     }
     for layer in [Layer::Compressed, Layer::Preview] {
@@ -465,7 +460,65 @@ async fn original(serving: &Arc<Serving>, id: &str, range: Option<&HeaderValue>)
             }
         }
     }
-    not_found()
+    missing_bytes_response(&row)
+}
+
+/// A local original is always the answer for its row, without any remote fallback.
+fn original_bytes_response(
+    row: &media::MediaRow,
+    bytes: Vec<u8>,
+    range: Option<&HeaderValue>,
+) -> Response {
+    with_cache(
+        bytes,
+        &row.content_type,
+        "public, max-age=31536000, immutable",
+        range,
+    )
+}
+
+/// The answer when no local original or variant bytes could be read for a row.
+///
+/// A visible row whose catalogue still names a safe absolute http(s) remote URL redirects
+/// there instead of answering 404; missing or invalid URLs keep the existing 404. A
+/// quarantined row is checked again here so a hidden attachment can never be redirected
+/// even if a caller reaches this with a stale visibility decision.
+fn missing_bytes_response(row: &media::MediaRow) -> Response {
+    if row_hidden(row) {
+        return not_found();
+    }
+    let Some(location) = remote_redirect_location(row.remote_url.as_deref()) else {
+        return not_found();
+    };
+    let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+    response.headers_mut().insert(header::LOCATION, location);
+    response
+}
+
+/// The `Location` value for a stored remote media URL, when it is safe to redirect to.
+///
+/// Only absolute `http`/`https` URLs with a host are accepted. Control characters are
+/// refused before parsing (URL parsers may silently strip them), whitespace is refused so
+/// a malformed value cannot split the header, and the final serialized URL must be a valid
+/// header value.
+fn remote_redirect_location(raw: Option<&str>) -> Option<HeaderValue> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    HeaderValue::from_str(parsed.as_str()).ok()
 }
 
 /// `GET /media/{id}/{layer}` — a generated preview/compressed/lossless variant.
@@ -591,10 +644,15 @@ async fn catalogue(serving: &Serving, id: &str) -> Option<media::MediaRow> {
     }
 }
 
+/// Whether the catalogue row itself marks this attachment as hidden.
+fn row_hidden(row: &media::MediaRow) -> bool {
+    row.quarantine_state == "quarantined"
+}
+
 /// Whether this attachment's bytes are not for the public: a quarantined picture, or any
 /// picture posted by a deleted or suspended account.
 async fn hidden(serving: &Serving, row: &media::MediaRow) -> bool {
-    row.quarantine_state == "quarantined" || suspended(serving, &row.account_id).await
+    row_hidden(row) || suspended(serving, &row.account_id).await
 }
 
 /// Whether the account that posted this media is suspended, in which case the bytes are
@@ -1849,6 +1907,158 @@ mod tests {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(dead.requests(), 1, "the replica was never tried");
+    }
+
+    fn media_row(
+        remote_url: Option<&str>,
+        quarantine_state: &str,
+    ) -> nodus_server_store::media::MediaRow {
+        nodus_server_store::media::MediaRow {
+            id: "01MEDIA".to_owned(),
+            account_id: "01ACCOUNT".to_owned(),
+            status_id: None,
+            digest: "0".repeat(64),
+            content_type: "image/png".to_owned(),
+            size: 0,
+            width: None,
+            height: None,
+            blurhash: None,
+            description: String::new(),
+            sensitive: false,
+            lossless: false,
+            processing_state: "complete".to_owned(),
+            processing_progress: 100,
+            processing_error: None,
+            original_pruned: false,
+            remote: false,
+            remote_url: remote_url.map(str::to_owned),
+            content_hash: None,
+            perceptual_hash: None,
+            quarantine_state: quarantine_state.to_owned(),
+            quarantine_set: None,
+            created_at: sqlx::types::chrono::Utc::now(),
+        }
+    }
+
+    /// A visible row with no local bytes redirects to its stored remote URL instead of
+    /// answering 404, and a local original still answers 200 without a redirect.
+    #[tokio::test]
+    async fn missing_local_bytes_redirect_only_when_a_safe_remote_url_exists() {
+        let row = media_row(Some("https://cdn.example/files/abc.png"), "none");
+        let response = super::missing_bytes_response(&row);
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://cdn.example/files/abc.png")
+        );
+
+        let mut plain_http = row.clone();
+        plain_http.remote_url = Some("http://cdn.example/files/abc.png".to_owned());
+        let response = super::missing_bytes_response(&plain_http);
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://cdn.example/files/abc.png")
+        );
+
+        for bad in [
+            None,
+            Some(String::new()),
+            Some("   ".to_owned()),
+            Some("javascript:alert(1)".to_owned()),
+            Some("ftp://cdn.example/a.png".to_owned()),
+            Some("//cdn.example/a.png".to_owned()),
+            Some("/media/local".to_owned()),
+            Some("not a url".to_owned()),
+            Some("https://cdn.example/a b.png".to_owned()),
+            Some("https://cdn.example/a\r\nX-Injected: 1".to_owned()),
+            Some("https://user:pass@cdn.example/a.png".to_owned()),
+        ] {
+            let mut row = row.clone();
+            row.remote_url = bad.clone();
+            let response = super::missing_bytes_response(&row);
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "remote_url = {bad:?}"
+            );
+            assert!(
+                response.headers().get("location").is_none(),
+                "remote_url = {bad:?}"
+            );
+        }
+
+        let local = media_row(Some("https://cdn.example/files/abc.png"), "none");
+        let response = super::original_bytes_response(&local, b"local bytes".to_vec(), None);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("location").is_none());
+    }
+
+    /// A hidden row never redirects to its stored remote URL even when the catalogue still
+    /// carries one; the same is true for a quarantined row reached by the fallback helper.
+    #[tokio::test]
+    async fn hidden_rows_never_redirect_to_their_remote_url() {
+        let hidden = media_row(Some("https://cdn.example/files/abc.png"), "quarantined");
+        assert!(super::row_hidden(&hidden));
+        let response = super::missing_bytes_response(&hidden);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get("location").is_none());
+    }
+
+    /// A local variant still wins over the remote fallback, while a variant whose bytes are
+    /// missing returns no response so the caller can fall through to the redirect or 404.
+    #[tokio::test]
+    async fn a_local_variant_wins_over_the_remote_fallback() {
+        use nodus_server_store::media::VariantRow;
+
+        let root = temp_root();
+        let serving = serving_in(&root, "test-node", None);
+        tokio::fs::create_dir_all(&serving.variants)
+            .await
+            .expect("variant root");
+        let bytes = b"preview bytes".to_vec();
+        let digest = digest_of(&bytes);
+        tokio::fs::write(serving.variants.join(&digest), &bytes)
+            .await
+            .expect("seed a local variant");
+        let variant = |digest: String| VariantRow {
+            media_id: "01MEDIA".to_owned(),
+            layer: "preview".to_owned(),
+            max_edge: 1280,
+            object_key: "media/test/preview/test".to_owned(),
+            content_type: "image/webp".to_owned(),
+            digest,
+            size: 13,
+            width: Some(8),
+            height: Some(8),
+            expires_at: None,
+            created_at: sqlx::types::chrono::Utc::now(),
+        };
+
+        let response =
+            super::variant_response(&serving, variant(digest), crate::Layer::Preview, None)
+                .await
+                .expect("a local variant is served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("location").is_none());
+
+        assert!(
+            super::variant_response(
+                &serving,
+                variant("f".repeat(64)),
+                crate::Layer::Preview,
+                None
+            )
+            .await
+            .is_none(),
+            "a missing variant must fall through rather than answer"
+        );
     }
 
     /// Three attempts, then exactly one warning. Nothing retries after the schedule is
