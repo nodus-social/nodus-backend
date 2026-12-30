@@ -919,6 +919,7 @@ async fn update_remote_note(
     let stored_sensitive = status_sensitive || all_attachments_sensitive(value);
     let visibility = (value.get("to").is_some() || value.get("cc").is_some())
         .then(|| addressed(&note.to, &note.cc));
+    let language = note_language(note);
     let Some(row) = statuses::update_remote_content_with_details(
         state.store().pool(),
         &note.id,
@@ -928,6 +929,7 @@ async fn update_remote_note(
         &spoiler_text,
         stored_sensitive,
         visibility,
+        language.as_deref(),
         &note_details(note),
     )
     .await?
@@ -1970,6 +1972,7 @@ async fn ingest_note_document(
     let status_sensitive = note.sensitive || !note.summary.trim().is_empty();
     let stored_sensitive = status_sensitive || all_attachments_sensitive(value);
     let derived = crate::backfill::published_id(&note.id, Some(&note.published));
+    let language = note_language(&note);
     let row = statuses::upsert_remote_with_details(
         state.store().pool(),
         &statuses::NewRemoteStatus {
@@ -1981,6 +1984,7 @@ async fn ingest_note_document(
             spoiler_text: &spoiler_text,
             sensitive: stored_sensitive,
             visibility: addressed(&note.to, &note.cc),
+            language: language.as_deref(),
             in_reply_to_id: parent.as_ref().map(|row| row.id.as_str()),
             in_reply_to_account_id: parent.as_ref().map(|row| row.account_id.as_str()),
             created_at,
@@ -2244,12 +2248,16 @@ pub(crate) async fn refresh_note(
         != details.place.as_ref()
         || existing.event_start_time != details.event.as_ref().map(|event| event.start_time)
         || existing.event_end_time != details.event.as_ref().and_then(|event| event.end_time);
+    let language = note_language(&note);
+    let language_changed =
+        language.is_some() && existing.language.as_deref() != language.as_deref();
     let content_changed = existing.content != content
         || existing.content_html != content_html
         || existing.spoiler_text != spoiler_text
         || existing.sensitive != stored_sensitive
         || visibility.is_some_and(|visibility| existing.visibility != visibility)
-        || details_changed;
+        || details_changed
+        || language_changed;
     let row = if content_changed {
         statuses::update_remote_content_with_details(
             pool,
@@ -2260,6 +2268,7 @@ pub(crate) async fn refresh_note(
             &spoiler_text,
             stored_sensitive,
             visibility,
+            language.as_deref(),
             &details,
         )
         .await?
@@ -2786,6 +2795,38 @@ async fn note_document(state: &AppState, row: &StatusRow, account: &AccountRow) 
     })
 }
 
+/// The language a remote note declares: a top-level `language` (or Misskey's `lang`) tag,
+/// or the key of `contentMap` whose text matches the note body, falling back to the first
+/// usable key. Anything outside a short BCP 47 shape is ignored.
+fn note_language(note: &Note) -> Option<String> {
+    ["language", "lang"]
+        .into_iter()
+        .find_map(|key| {
+            note.extra
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(statuses::normalize_language)
+        })
+        .or_else(|| content_map_language(note))
+}
+
+fn content_map_language(note: &Note) -> Option<String> {
+    let map = note.extra.get("contentMap")?.as_object()?;
+    let mut first: Option<String> = None;
+    for (tag, value) in map {
+        let Some(tag) = statuses::normalize_language(tag) else {
+            continue;
+        };
+        if value.as_str() == Some(note.content.as_str()) {
+            return Some(tag);
+        }
+        if first.is_none() {
+            first = Some(tag);
+        }
+    }
+    first
+}
+
 /// Reads the `location`, `startTime` and `endTime` a remote note carries into the stored
 /// place/event shape. Invalid pieces are ignored rather than failing the ingest.
 fn note_details(note: &Note) -> StatusDetails {
@@ -3158,6 +3199,98 @@ mod tests {
         let (to, cc) = super::audience("unlisted", actor, &[]);
         assert_eq!(to, vec![format!("{actor}/followers")]);
         assert_eq!(cc, vec!["https://www.w3.org/ns/activitystreams#Public"]);
+    }
+
+    #[test]
+    fn note_language_reads_top_level_and_content_map_tags() {
+        let tagged = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-1",
+            "type": "Note",
+            "language": " ja-JP ",
+            "content": "<p>こんにちは</p>"
+        }))
+        .expect("parse tagged note");
+        assert_eq!(super::note_language(&tagged).as_deref(), Some("ja-JP"));
+
+        let content_matched = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-2",
+            "type": "Note",
+            "content": "<p>안녕하세요</p>",
+            "contentMap": {
+                "en": "<p>Hello</p>",
+                "ko": "<p>안녕하세요</p>"
+            }
+        }))
+        .expect("parse content-map note");
+        assert_eq!(
+            super::note_language(&content_matched).as_deref(),
+            Some("ko"),
+            "the contentMap entry matching the body wins over the first key"
+        );
+
+        let first_valid = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-3",
+            "type": "Note",
+            "content": "<p>你好</p>",
+            "contentMap": {
+                "not a tag": "<p>other</p>",
+                "zh-Hans": "<p>你好</p>"
+            }
+        }))
+        .expect("parse content map with invalid key");
+        assert_eq!(
+            super::note_language(&first_valid).as_deref(),
+            Some("zh-Hans")
+        );
+
+        let regional = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-4",
+            "type": "Note",
+            "language": "en-US",
+            "content": "<p>hello</p>"
+        }))
+        .expect("parse regional note");
+        assert_eq!(super::note_language(&regional).as_deref(), Some("en-US"));
+
+        let unmatched = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-5",
+            "type": "Note",
+            "content": "<p>translated elsewhere</p>",
+            "contentMap": {
+                "en": "<p>hello</p>",
+                "ko": "<p>안녕</p>"
+            }
+        }))
+        .expect("parse content map without a body match");
+        assert_eq!(
+            super::note_language(&unmatched).as_deref(),
+            Some("en"),
+            "when no entry matches the body the first valid key is kept"
+        );
+
+        let invalid = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-6",
+            "type": "Note",
+            "language": "english",
+            "content": "<p>no tag</p>",
+            "contentMap": { "ka": "<p>no tag</p>" }
+        }))
+        .expect("parse note with invalid top-level language");
+        assert_eq!(
+            super::note_language(&invalid).as_deref(),
+            Some("ka"),
+            "an unusable top-level tag falls through to contentMap"
+        );
+
+        let unusable = Note::from_json(&serde_json::json!({
+            "id": "https://remote.test/notes/lang-7",
+            "type": "Note",
+            "language": "english",
+            "content": "<p>no tag</p>",
+            "contentMap": { "en_US": "<p>no tag</p>" }
+        }))
+        .expect("parse note with invalid language");
+        assert_eq!(super::note_language(&unusable), None);
     }
     use super::*;
     use nodus_server_core::Id;
@@ -3847,6 +3980,7 @@ mod tests {
                     in_reply_to_id: None,
                     in_reply_to_account_id: None,
                     created_at: chrono::Utc::now(),
+                    language: None,
                 },
             )
             .await
@@ -4840,6 +4974,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ingested_note_persists_its_language_and_serves_it_in_the_dto() {
+        with_isolated_state(|store, state| async move {
+            let author = seed_remote(&store, "https://remote.test/users/mallory").await;
+            let note_uri = format!("https://remote.test/notes/{}", Id::new());
+            let note = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>こんにちは</p>",
+                "contentMap": { "ja": "<p>こんにちは</p>" }
+            });
+            ingest_note(&state, &author, &note)
+                .await
+                .expect("ingest note with contentMap");
+            let row = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("stored status");
+            assert_eq!(row.language.as_deref(), Some("ja"));
+
+            let dto = crate::statuses::dto(&state, &row, None)
+                .await
+                .expect("build status dto");
+            let body = serde_json::to_value(dto).expect("serialize status dto");
+            assert_eq!(body["language"], "ja");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_note_update_and_refresh_move_language_without_clearing_it() {
+        with_isolated_state(|store, state| async move {
+            let author = seed_remote(&store, "https://remote.test/users/mallory").await;
+            let note_uri = format!("https://remote.test/notes/{}", Id::new());
+            let original = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "attributedTo": author.uri.clone().unwrap(),
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>hello</p>",
+                "language": "en-US"
+            });
+            ingest_note(&state, &author, &original)
+                .await
+                .expect("ingest note");
+            let first = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("stored status");
+            assert_eq!(first.language.as_deref(), Some("en-US"));
+
+            let edited = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "attributedTo": author.uri.clone().unwrap(),
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>hello</p>",
+                "language": "zh-Hans"
+            });
+            let activity = Activity::new(ActivityKind::Update, author.uri.clone().unwrap(), edited);
+            ingest_activity(&state, &activity)
+                .await
+                .expect("ingest language update");
+            let updated = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("updated status");
+            assert_eq!(updated.language.as_deref(), Some("zh-Hans"));
+
+            let budget = crate::backfill::Budget::start(std::time::Duration::from_secs(1));
+            let quote_fetch = crate::quote::QuoteFetch::Follow {
+                signer: None,
+                budget: &budget,
+            };
+            let tagless = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "attributedTo": author.uri.clone().unwrap(),
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>hello</p>"
+            });
+            refresh_note(&state, &author, &tagless, quote_fetch)
+                .await
+                .expect("refresh without a language");
+            let kept = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("refreshed status");
+            assert_eq!(
+                kept.language.as_deref(),
+                Some("zh-Hans"),
+                "a refresh without language must keep the stored tag"
+            );
+
+            let retagged = serde_json::json!({
+                "id": note_uri,
+                "type": "Note",
+                "attributedTo": author.uri.clone().unwrap(),
+                "published": "2026-01-01T00:00:00Z",
+                "content": "<p>hello</p>",
+                "contentMap": { "ko": "<p>hello</p>" }
+            });
+            refresh_note(&state, &author, &retagged, quote_fetch)
+                .await
+                .expect("refresh with a new language");
+            let moved = statuses::by_uri(store.pool(), &note_uri)
+                .await
+                .expect("lookup")
+                .expect("retagged status");
+            assert_eq!(
+                moved.language.as_deref(),
+                Some("ko"),
+                "a language change alone refreshes the stored tag"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_update_refreshes_a_remote_profile() {
         with_isolated_state(|store, state| async move {
             let author = seed_remote(&store, "https://remote.test/users/mallory").await;
@@ -5549,6 +5802,7 @@ mod tests {
                     in_reply_to_id: None,
                     in_reply_to_account_id: None,
                     created_at: chrono::Utc::now(),
+                    language: None,
                 },
             )
             .await
@@ -5633,6 +5887,7 @@ mod tests {
                     in_reply_to_id: None,
                     in_reply_to_account_id: None,
                     created_at: chrono::Utc::now(),
+                    language: None,
                 },
             )
             .await

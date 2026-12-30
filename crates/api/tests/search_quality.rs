@@ -125,6 +125,7 @@ async fn a_status_from_a_paused_domain_does_not_appear() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await

@@ -552,6 +552,7 @@ mod tests {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await

@@ -1611,6 +1611,10 @@ async fn apply_remote_payload(
                 .and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+            let language = payload
+                .get("language")
+                .and_then(Value::as_str)
+                .and_then(crate::statuses::normalize_language);
 
             let id = Id::new().to_string();
             let new_status = NewRemoteStatus {
@@ -1622,6 +1626,7 @@ async fn apply_remote_payload(
                 spoiler_text,
                 sensitive,
                 visibility: "public",
+                language: language.as_deref(),
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at,

@@ -220,6 +220,7 @@ async fn seed_note(pool: &PgPool, account_id: &str, uri: &str, parent: Option<&s
             in_reply_to_id: parent,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await

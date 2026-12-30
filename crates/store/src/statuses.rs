@@ -344,6 +344,33 @@ pub async fn by_uri(pool: &PgPool, uri: &str) -> Result<Option<StatusRow>, sqlx:
         .await
 }
 
+/// Trims and validates a peer-published language tag.
+///
+/// The accepted shape is a short BCP 47 tag: a two- or three-letter primary language
+/// followed by hyphen-separated 2..=8 character alphanumeric subtags (`ja`, `en-US`,
+/// `zh-Hans`). Free text, markup and empty values are rejected so a stored language is
+/// always a hint a translation provider can use.
+#[must_use]
+pub fn normalize_language(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    if code.is_empty() {
+        return None;
+    }
+    let mut parts = code.split('-');
+    let primary = parts.next().unwrap_or_default();
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    for part in parts {
+        if !(2..=8).contains(&part.len()) || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+    }
+    Some(code.to_owned())
+}
+
 /// A remote note learned from an inbound activity.
 #[derive(Debug, Clone)]
 pub struct NewRemoteStatus<'a> {
@@ -356,6 +383,8 @@ pub struct NewRemoteStatus<'a> {
     pub sensitive: bool,
     /// `public`, `unlisted`, `private` or `direct`, derived from the note's addressing.
     pub visibility: &'a str,
+    /// The BCP 47-ish language tag the peer published, when it published a usable one.
+    pub language: Option<&'a str>,
     pub in_reply_to_id: Option<&'a str>,
     pub in_reply_to_account_id: Option<&'a str>,
     pub created_at: DateTime<Utc>,
@@ -388,12 +417,13 @@ pub async fn upsert_remote_with_details(
     let inserted = previous.is_none();
     let sql = format!(
         "INSERT INTO status (id, account_id, uri, content, content_html, spoiler_text, \
-             visibility, sensitive, in_reply_to_id, in_reply_to_account_id, local, created_at, \
-             place, event_start_time, event_end_time) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false, $11, $12, $13, $14) \
+             visibility, sensitive, in_reply_to_id, in_reply_to_account_id, language, local, \
+             created_at, place, event_start_time, event_end_time) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, $12, $13, $14, $15) \
          ON CONFLICT (uri) DO UPDATE SET content = EXCLUDED.content, \
              content_html = EXCLUDED.content_html, spoiler_text = EXCLUDED.spoiler_text, \
              sensitive = EXCLUDED.sensitive, visibility = EXCLUDED.visibility, \
+             language = COALESCE(EXCLUDED.language, status.language), \
              place = EXCLUDED.place, event_start_time = EXCLUDED.event_start_time, \
              event_end_time = EXCLUDED.event_end_time, edited_at = now() \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
@@ -409,6 +439,7 @@ pub async fn upsert_remote_with_details(
         .bind(new.sensitive)
         .bind(new.in_reply_to_id)
         .bind(new.in_reply_to_account_id)
+        .bind(new.language)
         .bind(new.created_at)
         .bind(details.place.as_ref().map(|place| Json(place.clone())))
         .bind(details.event.map(|event| event.start_time))
@@ -531,15 +562,17 @@ pub async fn update_remote_content(
         spoiler_text,
         sensitive,
         visibility,
+        None,
         &StatusDetails::default(),
     )
     .await
 }
 
-/// The same edit, carrying the place and event metadata the edited note now publishes.
+/// The same edit, carrying the language, place and event metadata the edited note now
+/// publishes. A `None` language keeps what the row already stored.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one statement replaces the editable content, place and event fields of a stored remote note"
+    reason = "one statement replaces the editable content, language, place and event fields of a stored remote note"
 )]
 pub async fn update_remote_content_with_details(
     pool: &PgPool,
@@ -550,6 +583,7 @@ pub async fn update_remote_content_with_details(
     spoiler_text: &str,
     sensitive: bool,
     visibility: Option<&str>,
+    language: Option<&str>,
     details: &StatusDetails,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -566,7 +600,8 @@ pub async fn update_remote_content_with_details(
     let sql = format!(
         "UPDATE status SET content = $3, content_html = $4, spoiler_text = $5, \
              sensitive = $6, visibility = COALESCE($7, visibility), \
-             place = $8, event_start_time = $9, event_end_time = $10, edited_at = now() \
+             language = COALESCE($8, language), \
+             place = $9, event_start_time = $10, event_end_time = $11, edited_at = now() \
           WHERE uri = $1 AND account_id = $2 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -578,6 +613,7 @@ pub async fn update_remote_content_with_details(
         .bind(spoiler_text)
         .bind(sensitive)
         .bind(visibility)
+        .bind(language)
         .bind(details.place.as_ref().map(|place| Json(place.clone())))
         .bind(details.event.map(|event| event.start_time))
         .bind(details.event.and_then(|event| event.end_time))
@@ -2802,5 +2838,27 @@ fn audience_clause<'a>(
             ),
             Some(author),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_language;
+
+    #[test]
+    fn language_tags_are_short_bcp47_shaped() {
+        assert_eq!(normalize_language(" en "), Some("en".to_owned()));
+        assert_eq!(normalize_language("ja"), Some("ja".to_owned()));
+        assert_eq!(normalize_language("ko"), Some("ko".to_owned()));
+        assert_eq!(normalize_language("zh-Hans"), Some("zh-Hans".to_owned()));
+        assert_eq!(normalize_language("en-US"), Some("en-US".to_owned()));
+        assert_eq!(normalize_language("fil"), Some("fil".to_owned()));
+        assert_eq!(normalize_language("en_US"), None);
+        assert_eq!(normalize_language("english"), None);
+        assert_eq!(normalize_language("e"), None);
+        assert_eq!(normalize_language("en-"), None);
+        assert_eq!(normalize_language("en; DROP TABLE"), None);
+        assert_eq!(normalize_language("<script>alert(1)</script>"), None);
+        assert_eq!(normalize_language("   "), None);
     }
 }

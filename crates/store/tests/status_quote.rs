@@ -54,6 +54,7 @@ async fn store_note(pool: &PgPool, account_id: &str, uri: &str) -> statuses::Sta
             in_reply_to_id: None,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await

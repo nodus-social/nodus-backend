@@ -54,6 +54,7 @@ async fn store_note(pool: &PgPool, account_id: &str, uri: &str, parent_id: Optio
             in_reply_to_id: parent_id,
             in_reply_to_account_id: parent_id.map(|_| account_id),
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await

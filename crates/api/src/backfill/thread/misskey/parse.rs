@@ -216,6 +216,7 @@ pub(crate) fn note_document(note: &Value, origin: &str, parent_uri: Option<&str>
         }
     }
     preserve_emojis(note, &mut document);
+    preserve_language(note, &mut document);
     Some(document)
 }
 
@@ -225,6 +226,21 @@ fn preserve_emojis(note: &Value, document: &mut Value) {
     if let Some(emojis) = note.get("emojis").filter(|value| value.is_object()) {
         if let Some(map) = document.as_object_mut() {
             map.insert("emojis".to_owned(), emojis.clone());
+        }
+    }
+}
+
+/// Copies a valid `language` or `lang` tag from the API note onto the mapped document,
+/// where the ActivityPub ingest path reads it as the status language.
+fn preserve_language(note: &Value, document: &mut Value) {
+    let tag = ["language", "lang"].into_iter().find_map(|key| {
+        note.get(key)
+            .and_then(Value::as_str)
+            .and_then(nodus_server_store::statuses::normalize_language)
+    });
+    if let Some(tag) = tag {
+        if let Some(map) = document.as_object_mut() {
+            map.insert("language".to_owned(), Value::String(tag));
         }
     }
 }

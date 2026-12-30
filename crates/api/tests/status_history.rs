@@ -40,6 +40,7 @@ async fn history_reports_changed_edits_newest_first() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
@@ -60,6 +61,7 @@ async fn history_reports_changed_edits_newest_first() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
@@ -79,6 +81,7 @@ async fn history_reports_changed_edits_newest_first() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await

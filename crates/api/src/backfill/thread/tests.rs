@@ -186,6 +186,7 @@ fn misskey_children_payload_maps_to_notes_and_documents() {
         "cw": null,
         "replyId": "root",
         "visibility": "public",
+        "lang": "ja-JP",
         "user": { "id": "u1", "username": "bob", "host": null },
         "files": [{
             "url": "https://misskey.io/files/a.png",
@@ -207,6 +208,7 @@ fn misskey_children_payload_maps_to_notes_and_documents() {
     assert_eq!(document["attributedTo"], "https://misskey.io/users/u1");
     assert_eq!(document["inReplyTo"], "https://misskey.io/notes/root");
     assert_eq!(document["content"], "<p>hello &lt;world&gt;</p>");
+    assert_eq!(document["language"], "ja-JP");
     assert_eq!(
         document["to"][0],
         "https://www.w3.org/ns/activitystreams#Public"
@@ -254,6 +256,45 @@ fn a_misskey_fallback_note_derives_its_id_from_the_canonical_uri_and_time() {
         published_id(canonical, Some("2026-01-02T00:00:00Z")),
         "the same note at another time is another id"
     );
+}
+
+#[test]
+fn misskey_fallback_keeps_only_a_usable_language_tag() {
+    let with_language = json!({
+        "id": "lang1",
+        "text": "bonjour",
+        "language": " fr ",
+        "user": { "id": "u1", "host": null }
+    });
+    let document = note_document(&with_language, "https://misskey.io", None).expect("note");
+    assert_eq!(document["language"], "fr");
+
+    let with_lang = json!({
+        "id": "lang2",
+        "text": "你好",
+        "lang": "zh-Hans",
+        "user": { "id": "u1", "host": null }
+    });
+    let document = note_document(&with_lang, "https://misskey.io", None).expect("note");
+    assert_eq!(document["language"], "zh-Hans");
+
+    let invalid = json!({
+        "id": "lang3",
+        "text": "text",
+        "lang": "<script>alert(1)</script>",
+        "language": "english",
+        "user": { "id": "u1", "host": null }
+    });
+    let document = note_document(&invalid, "https://misskey.io", None).expect("note");
+    assert!(document.get("language").is_none());
+
+    let missing = json!({
+        "id": "lang4",
+        "text": "no tag",
+        "user": { "id": "u1", "host": null }
+    });
+    let document = note_document(&missing, "https://misskey.io", None).expect("note");
+    assert!(document.get("language").is_none());
 }
 
 #[test]

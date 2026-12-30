@@ -310,6 +310,7 @@ async fn seed_original(pool: &PgPool, uri: &str) {
             in_reply_to_id: None,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await
@@ -331,6 +332,7 @@ async fn seed_peer_note(pool: &PgPool, account_id: &str, uri: &str) -> statuses:
             in_reply_to_id: None,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await

@@ -64,6 +64,7 @@ async fn ingest(pool: &PgPool, account_id: &str, uri: &str) -> statuses::StatusR
             in_reply_to_id: None,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await
@@ -175,6 +176,7 @@ async fn a_re_delivery_can_narrow_a_remote_notes_visibility(pool: PgPool) {
             in_reply_to_id: None,
             in_reply_to_account_id: None,
             created_at: Utc::now(),
+            language: None,
         },
     )
     .await
@@ -185,6 +187,107 @@ async fn a_re_delivery_can_narrow_a_remote_notes_visibility(pool: PgPool) {
         .expect("read stored note")
         .expect("row exists");
     assert_eq!(reloaded.visibility, "private");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn remote_language_is_stored_and_missing_tags_do_not_erase_it(pool: PgPool) {
+    let eve = seed_remote(&pool, "https://remote.test/users/eve").await;
+    let uri = "https://remote.test/notes/language";
+    let id = Id::new().to_string();
+    let inserted = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id: &eve,
+            uri,
+            content: "こんにちは",
+            content_html: "<p>こんにちは</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            language: Some("ja-JP"),
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("insert remote status with language");
+    assert_eq!(inserted.language.as_deref(), Some("ja-JP"));
+
+    let redelivered = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id: &eve,
+            uri,
+            content: "こんにちは",
+            content_html: "<p>こんにちは</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            language: None,
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("re-deliver without language");
+    assert_eq!(
+        redelivered.language.as_deref(),
+        Some("ja-JP"),
+        "a re-delivery that omits the tag must keep the stored one"
+    );
+
+    let moved = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id: &eve,
+            uri,
+            content: "こんにちは",
+            content_html: "<p>こんにちは</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            language: Some("zh-Hans"),
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .expect("re-deliver with a new language");
+    assert_eq!(moved.language.as_deref(), Some("zh-Hans"));
+
+    let updated = statuses::update_remote_content_with_details(
+        &pool,
+        uri,
+        &eve,
+        "after",
+        "<p>after</p>",
+        "",
+        false,
+        None,
+        Some("ko"),
+        &statuses::StatusDetails::default(),
+    )
+    .await
+    .expect("update language")
+    .expect("known note");
+    assert_eq!(updated.language.as_deref(), Some("ko"));
+
+    let kept =
+        statuses::update_remote_content(&pool, uri, &eve, "again", "<p>again</p>", "", false, None)
+            .await
+            .expect("update content")
+            .expect("known note");
+    assert_eq!(
+        kept.language.as_deref(),
+        Some("ko"),
+        "an edit that carries no language keeps the stored one"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

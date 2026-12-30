@@ -263,6 +263,7 @@ async fn seed_remote_note(
             in_reply_to_id: parent,
             in_reply_to_account_id: None,
             created_at: chrono::Utc::now(),
+            language: None,
         },
     )
     .await

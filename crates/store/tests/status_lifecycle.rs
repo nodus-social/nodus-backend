@@ -138,6 +138,7 @@ async fn replies_count_is_maintained_across_create_insert_upsert_and_delete(pool
         in_reply_to_id: Some(&parent_id),
         in_reply_to_account_id: Some(&alice),
         created_at: Utc::now(),
+        language: None,
     };
     statuses::upsert_remote(&pool, &remote_reply)
         .await

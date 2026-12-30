@@ -231,6 +231,7 @@ async fn rejects_actor_spoofing_when_key_id_differs_from_activity_actor() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
@@ -372,6 +373,7 @@ async fn rejects_cross_origin_create_and_cross_actor_delete() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
@@ -392,6 +394,7 @@ async fn rejects_cross_origin_create_and_cross_actor_delete() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
@@ -591,6 +594,7 @@ async fn rejects_a_cross_actor_profile_update_or_actor_delete() {
                 in_reply_to_id: None,
                 in_reply_to_account_id: None,
                 created_at: Utc::now(),
+                language: None,
             },
         )
         .await
