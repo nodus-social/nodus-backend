@@ -474,6 +474,7 @@ pub(crate) struct AccountAssetResult {
     pub avatar_blurhash: Option<String>,
     pub banner_blurhash: Option<String>,
     pub changed_json: bool,
+    pub failed: bool,
 }
 
 /// Clears stale profile picture references and their placeholders when a remote actor
@@ -613,6 +614,7 @@ pub(crate) async fn federate_account_assets(
 ) -> AccountAssetResult {
     let mut result = AccountAssetResult::default();
     let pool = state.store().pool();
+    let instance = state.instance();
 
     if let Some(url) = avatar_url.filter(|u| !u.trim().is_empty()) {
         if let Some(media_id) = ingest_url(state, account_id, url, ASSET_MAX_BYTES).await {
@@ -622,6 +624,8 @@ pub(crate) async fn federate_account_assets(
                 .flatten()
                 .and_then(|row| row.blurhash);
             result.avatar_ref = Some(media_id);
+        } else if !is_local_url(url, instance) {
+            result.failed = true;
         }
     }
     if let Some(url) = header_url.filter(|u| !u.trim().is_empty()) {
@@ -632,10 +636,10 @@ pub(crate) async fn federate_account_assets(
                 .flatten()
                 .and_then(|row| row.blurhash);
             result.header_ref = Some(media_id);
+        } else if !is_local_url(url, instance) {
+            result.failed = true;
         }
     }
-
-    let instance = state.instance();
 
     // Emojis
     let mut emoji_refs = Vec::new();
@@ -654,6 +658,8 @@ pub(crate) async fn federate_account_assets(
                     result.changed_json = true;
                 }
                 emoji_refs.push(media_id);
+            } else if !is_local_url(&raw, instance) {
+                result.failed = true;
             }
         }
     }
@@ -693,6 +699,8 @@ pub(crate) async fn federate_account_assets(
                     }
                 }
                 role_refs.push(media_id);
+            } else if !is_local_url(&raw, instance) {
+                result.failed = true;
             }
         }
     }
@@ -716,6 +724,8 @@ pub(crate) async fn federate_account_assets(
                     result.changed_json = true;
                 }
                 deco_refs.push(media_id);
+            } else if !is_local_url(&raw, instance) {
+                result.failed = true;
             }
         }
     }
@@ -941,14 +951,16 @@ pub(crate) fn spawn_reaction_emoji_federation(
 
 /// Federates all `status_emoji` and `status.remote_reaction_emojis` URLs for `status_id`,
 /// rewriting their stored URLs to `/media/{id}` and updating `media_reference`.
-/// Already-local values are preserved as written.
+/// Already-local values are preserved as written. Returns `false` when at least one
+/// external URL could not be federated, so sweeps can keep it retryable.
 pub(crate) async fn federate_status_emoji_urls(
     state: &AppState,
     owner_account_id: &str,
     status_id: &str,
-) {
+) -> bool {
     let pool = state.store().pool();
     let instance = state.instance();
+    let mut failed = false;
 
     // 1. status_emoji table
     if let Ok(rows) = nodus_server_store::statuses::emojis_of(pool, status_id).await {
@@ -978,6 +990,8 @@ pub(crate) async fn federate_status_emoji_urls(
                     .await;
                 }
                 refs.push(media_id);
+            } else {
+                failed = true;
             }
         }
         let _ = media::replace_media_references(pool, HOLDER_STATUS_EMOJI, status_id, &refs).await;
@@ -1008,6 +1022,8 @@ pub(crate) async fn federate_status_emoji_urls(
                     *value = Value::String(local_url);
                     changed = true;
                 }
+            } else {
+                failed = true;
             }
         }
         if changed {
@@ -1019,6 +1035,7 @@ pub(crate) async fn federate_status_emoji_urls(
         }
     }
     refresh_status_reaction_emoji_refs(state, status_id).await;
+    !failed
 }
 
 /// Federates a link preview card's `image` and `favicon` URLs and replaces

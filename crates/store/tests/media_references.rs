@@ -12,6 +12,9 @@ use nodus_server_store::accounts::{self, NewAccount};
 use nodus_server_store::link_previews;
 use nodus_server_store::media::{self, MediaRow, VariantRow};
 
+const RESTORE_PRUNED_ORIGINALS: &str =
+    include_str!("../migrations/0102_restore_pruned_originals.sql");
+
 async fn create_account(pool: &PgPool, label: &str) -> String {
     let username = format!("{label}_{}", Id::new());
     accounts::insert(
@@ -770,4 +773,66 @@ async fn holder_kind_constraint_accepts_known_kinds_and_rejects_unknown(pool: Pg
     .await
     .expect("constraint lookup");
     assert!(constraint);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn restore_pruned_originals_only_resets_local_rows_with_real_digests(pool: PgPool) {
+    let account = create_account(&pool, "restore_originals").await;
+    let now = Utc::now();
+    let local_id = Id::new().to_string();
+    let local_digest = format!("digest-{local_id}");
+    let remote_id = Id::new().to_string();
+    let remote_digest = format!("remote:{remote_id}");
+    let synthetic_local_id = Id::new().to_string();
+    let synthetic_local_digest = format!("remote:legacy:{synthetic_local_id}");
+    insert_media(&pool, &local_id, &account, &local_digest, now).await;
+    insert_media(&pool, &remote_id, &account, &remote_digest, now).await;
+    insert_media(
+        &pool,
+        &synthetic_local_id,
+        &account,
+        &synthetic_local_digest,
+        now,
+    )
+    .await;
+    sqlx::query("UPDATE media_attachment SET original_pruned = true, remote = true WHERE id = $1")
+        .bind(&remote_id)
+        .execute(&pool)
+        .await
+        .expect("mark remote row");
+    sqlx::query("UPDATE media_attachment SET original_pruned = true WHERE id = ANY($1)")
+        .bind(vec![local_id.clone(), synthetic_local_id.clone()])
+        .execute(&pool)
+        .await
+        .expect("mark local rows pruned");
+
+    sqlx::raw_sql(RESTORE_PRUNED_ORIGINALS)
+        .execute(&pool)
+        .await
+        .expect("run restore migration");
+
+    let local = media::by_id(&pool, &local_id)
+        .await
+        .expect("lookup local")
+        .expect("local row");
+    assert!(
+        !local.original_pruned,
+        "a local row with a real digest is restored"
+    );
+    let remote = media::by_id(&pool, &remote_id)
+        .await
+        .expect("lookup remote")
+        .expect("remote row");
+    assert!(
+        remote.original_pruned,
+        "a remote placeholder row never held local bytes"
+    );
+    let synthetic_local = media::by_id(&pool, &synthetic_local_id)
+        .await
+        .expect("lookup synthetic local")
+        .expect("synthetic local row");
+    assert!(
+        synthetic_local.original_pruned,
+        "a synthetic remote digest has no local original to restore"
+    );
 }

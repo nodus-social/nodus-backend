@@ -443,15 +443,8 @@ async fn original(serving: &Arc<Serving>, id: &str, range: Option<&HeaderValue>)
     if hidden(serving, &row).await {
         return not_found();
     }
-    if !row.original_pruned {
-        let bytes = match tokio::fs::read(serving.root.join(&row.digest)).await {
-            Ok(bytes) => Some(bytes),
-            // A replica answers for bytes this node owns but has not written yet.
-            Err(_) => copy_from_placement(serving, &row.digest).await,
-        };
-        if let Some(bytes) = bytes {
-            return original_bytes_response(&row, bytes, range);
-        }
+    if let Some(bytes) = read_original(serving, &row).await {
+        return original_bytes_response(&row, bytes, range);
     }
     for layer in [Layer::Compressed, Layer::Preview] {
         if let Some(variant) = variant(serving, id, layer.as_str()).await {
@@ -461,6 +454,23 @@ async fn original(serving: &Arc<Serving>, id: &str, range: Option<&HeaderValue>)
         }
     }
     missing_bytes_response(&row)
+}
+
+/// The original bytes for a row, preferring whatever is actually on this node's disk.
+///
+/// A local copy is served even when the catalogue still says `original_pruned`: the flag
+/// can be stale after a restore or a metadata reset, and the bytes on disk are the truth.
+/// A row whose original really was pruned is not fetched back from a peer, because
+/// pruning removed it on purpose; callers fall through to variants or the remote redirect.
+async fn read_original(serving: &Serving, row: &media::MediaRow) -> Option<Vec<u8>> {
+    if let Ok(bytes) = tokio::fs::read(serving.root.join(&row.digest)).await {
+        return Some(bytes);
+    }
+    if row.original_pruned {
+        return None;
+    }
+    // A replica answers for bytes this node owns but has not written yet.
+    copy_from_placement(serving, &row.digest).await
 }
 
 /// A local original is always the answer for its row, without any remote fallback.
@@ -2059,6 +2069,32 @@ mod tests {
             .is_none(),
             "a missing variant must fall through rather than answer"
         );
+    }
+
+    /// A row marked pruned still serves bytes that are present on disk; only a missing
+    /// blob falls through to variants and the remote redirect.
+    #[tokio::test]
+    async fn a_pruned_row_serves_local_original_bytes_before_any_fallback() {
+        let root = temp_root();
+        let serving = serving_in(&root, "test-node", None);
+        let bytes = b"restored original".to_vec();
+        let mut row = media_row(Some("https://cdn.example/files/abc.png"), "none");
+        row.digest = digest_of(&bytes);
+        row.original_pruned = true;
+        seed_local(&root, &row.digest, &bytes).await;
+
+        let served = super::read_original(&serving, &row)
+            .await
+            .expect("local bytes must win over a stale prune flag");
+        assert_eq!(served, bytes);
+
+        let mut missing = media_row(Some("https://cdn.example/files/abc.png"), "none");
+        missing.original_pruned = true;
+        assert!(
+            super::read_original(&serving, &missing).await.is_none(),
+            "a pruned row without local bytes must not be copied from peers"
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     /// Three attempts, then exactly one warning. Nothing retries after the schedule is

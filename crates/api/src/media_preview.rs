@@ -6,7 +6,7 @@
 //! color BlurHash placeholders and dimensions, and records `media_reference` rows across
 //! all surfaces.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,13 @@ const INCREMENTAL_STATUS_BATCH: i64 = 24;
 const INCREMENTAL_EMOJI_BATCH: i64 = 12;
 const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
 const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
-const INCREMENTAL_FETCH_SPACING: Duration = Duration::from_millis(150);
+/// A row that keeps failing is retried on schedule this many times before the sweep lets
+/// the cursor move past it until the next full pass.
+const INCREMENTAL_MAX_FAILURE_ATTEMPTS: u32 = 3;
+/// Bound on scheduled retry entries per sweep kind so a broken peer cannot grow memory.
+const INCREMENTAL_RETRY_CAP: usize = 4096;
+/// Cross-replica PostgreSQL advisory lock for one incremental sweep tick.
+const MEDIA_SWEEP_LOCK_KEY: i64 = 0x6E6F_6475_7365_7770;
 
 static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
@@ -299,8 +305,93 @@ fn status_link_previews_needing_federation_sql() -> String {
     )
 }
 
-/// Process-local cursor and failure/retry cooldown for the incremental sweep.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepDirection {
+    /// Keyset queries walk `key < cursor ORDER BY key DESC`.
+    Descending,
+    /// Keyset queries walk `key > cursor ORDER BY key ASC`.
+    Ascending,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetryEntry {
+    attempts: u32,
+    due: Instant,
+}
+
+/// Failed-key retry scheduler for one sweep query.
+///
+/// The normal cursor still advances so one broken row cannot stall the pass. Failed rows
+/// remain here with a cooldown and, once due, override the query bound for one tick so the
+/// row is re-read and retried before the full pass wraps. After
+/// [`INCREMENTAL_MAX_FAILURE_ATTEMPTS`] failures the entry is dropped and the row waits
+/// for the next pass instead of starving later rows indefinitely.
+struct SweepRetries<K: Ord + Clone> {
+    direction: SweepDirection,
+    cooldown: Duration,
+    entries: BTreeMap<K, RetryEntry>,
+}
+
+impl<K: Ord + Clone> SweepRetries<K> {
+    fn new(direction: SweepDirection, cooldown: Duration) -> Self {
+        Self {
+            direction,
+            cooldown,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn due_anchor(&self, now: Instant) -> Option<K> {
+        let due = |entry: &&RetryEntry| entry.due <= now;
+        match self.direction {
+            SweepDirection::Descending => self
+                .entries
+                .iter()
+                .rev()
+                .find(|(_, entry)| due(entry))
+                .map(|(key, _)| key.clone()),
+            SweepDirection::Ascending => self
+                .entries
+                .iter()
+                .find(|(_, entry)| due(entry))
+                .map(|(key, _)| key.clone()),
+        }
+    }
+
+    fn record_failure(&mut self, key: K, now: Instant) {
+        let attempts = self
+            .entries
+            .get(&key)
+            .map_or(0, |entry| entry.attempts)
+            .saturating_add(1);
+        if attempts >= INCREMENTAL_MAX_FAILURE_ATTEMPTS {
+            self.entries.remove(&key);
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= INCREMENTAL_RETRY_CAP {
+            self.entries.pop_first();
+        }
+        self.entries.insert(
+            key,
+            RetryEntry {
+                attempts,
+                due: now + self.cooldown,
+            },
+        );
+    }
+
+    fn record_success(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Process-local cursors, failure/retry cooldown, and scheduled retries for the
+/// incremental sweep.
 struct IncrementalSweepState {
     account_cursor: Option<String>,
     status_cursor: Option<String>,
@@ -308,6 +399,41 @@ struct IncrementalSweepState {
     link_url_cursor: Option<String>,
     status_card_cursor: Option<String>,
     recent: HashMap<String, Instant>,
+    account_retries: SweepRetries<String>,
+    status_retries: SweepRetries<String>,
+    emoji_retries: SweepRetries<(String, String)>,
+    link_url_retries: SweepRetries<String>,
+    status_card_retries: SweepRetries<String>,
+}
+
+impl Default for IncrementalSweepState {
+    fn default() -> Self {
+        Self {
+            account_cursor: None,
+            status_cursor: None,
+            emoji_cursor: None,
+            link_url_cursor: None,
+            status_card_cursor: None,
+            recent: HashMap::new(),
+            account_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+            status_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+            emoji_retries: SweepRetries::new(SweepDirection::Ascending, INCREMENTAL_RETRY_COOLDOWN),
+            link_url_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+            status_card_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+        }
+    }
 }
 
 impl IncrementalSweepState {
@@ -331,6 +457,38 @@ impl IncrementalSweepState {
         self.prune_recent();
         self.recent.insert(key.to_owned(), Instant::now());
     }
+}
+
+/// Upper bound that includes `key` itself in a `key < $1` keyset query.
+fn inclusive_upper_bound(key: &str) -> String {
+    let mut bound = String::with_capacity(key.len() + 4);
+    bound.push_str(key);
+    bound.push('\u{10FFFF}');
+    bound
+}
+
+fn advance_desc_cursor(cursor: &mut Option<String>, last: &str) {
+    if cursor
+        .as_ref()
+        .is_none_or(|current| last < current.as_str())
+    {
+        *cursor = Some(last.to_owned());
+    }
+}
+
+fn advance_asc_tuple_cursor(cursor: &mut Option<(String, String)>, last: &(String, String)) {
+    if cursor.as_ref().is_none_or(|current| last > current) {
+        *cursor = Some(last.clone());
+    }
+}
+
+fn preview_card_has_external_url(card: &Value, instance: &crate::state::InstanceConfig) -> bool {
+    ["image", "favicon"].iter().any(|key| {
+        card.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|url| !url.is_empty() && !federated_media::is_local_url(url, instance))
+    })
 }
 
 async fn incremental_sweep(state: &AppState, sweep: &mut IncrementalSweepState) {
@@ -359,8 +517,13 @@ async fn sweep_accounts(
 ) {
     let pool = state.store().pool();
     let sql = accounts_needing_asset_federation_sql();
+    let anchor = sweep.account_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.account_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
     let rows: Vec<String> = match sqlx::query_scalar(&sql)
-        .bind(sweep.account_cursor.as_deref())
+        .bind(bound.as_deref())
         .bind(INCREMENTAL_ACCOUNT_BATCH)
         .bind(&patterns.media_prefix)
         .bind(&patterns.origin_prefix)
@@ -376,10 +539,15 @@ async fn sweep_accounts(
         }
     };
     if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.account_retries.record_success(&anchor);
+        }
         sweep.account_cursor = None;
         return;
     }
-    sweep.account_cursor = rows.last().cloned();
+    if let Some(anchor) = anchor.as_ref().filter(|anchor| !rows.contains(anchor)) {
+        sweep.account_retries.record_success(anchor);
+    }
     let accounts = match state.store().batch().accounts(&rows).run().await {
         Ok(outcome) => outcome.accounts,
         Err(error) => {
@@ -387,6 +555,9 @@ async fn sweep_accounts(
             return;
         }
     };
+    if let Some(last) = rows.last() {
+        advance_desc_cursor(&mut sweep.account_cursor, last);
+    }
     for id in &rows {
         let Some(account) = accounts.get(id) else {
             continue;
@@ -396,13 +567,15 @@ async fn sweep_accounts(
             continue;
         }
         sweep.remember_attempt(&key);
-        match recompute_account_row(state, media_root, account).await {
-            AccountRecomputeOutcome::Updated | AccountRecomputeOutcome::Skipped => {}
-            AccountRecomputeOutcome::Failed => {
-                tracing::debug!(account = %id, "incremental sweep could not federate account assets");
-            }
+        let outcome = recompute_account_row(state, media_root, account).await;
+        if matches!(outcome, AccountRecomputeOutcome::Failed) {
+            tracing::debug!(account = %id, "incremental sweep could not federate account assets");
+            sweep
+                .account_retries
+                .record_failure(id.clone(), Instant::now());
+        } else {
+            sweep.account_retries.record_success(id);
         }
-        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
     }
 }
 
@@ -413,8 +586,13 @@ async fn sweep_status_emojis(
 ) {
     let pool = state.store().pool();
     let sql = statuses_needing_emoji_federation_sql();
+    let anchor = sweep.status_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.status_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
     let rows: Vec<(String, String)> = match sqlx::query_as(&sql)
-        .bind(sweep.status_cursor.as_deref())
+        .bind(bound.as_deref())
         .bind(INCREMENTAL_STATUS_BATCH)
         .bind(&patterns.media_prefix)
         .bind(&patterns.origin_prefix)
@@ -430,18 +608,34 @@ async fn sweep_status_emojis(
         }
     };
     if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.status_retries.record_success(&anchor);
+        }
         sweep.status_cursor = None;
         return;
     }
-    sweep.status_cursor = rows.last().map(|(id, _)| id.clone());
+    if let Some(anchor) = anchor
+        .as_ref()
+        .filter(|anchor| !rows.iter().any(|(id, _)| id == *anchor))
+    {
+        sweep.status_retries.record_success(anchor);
+    }
+    if let Some((last, _)) = rows.last() {
+        advance_desc_cursor(&mut sweep.status_cursor, last);
+    }
     for (status_id, account_id) in &rows {
         let key = format!("status:{status_id}");
         if !sweep.can_attempt(&key) {
             continue;
         }
         sweep.remember_attempt(&key);
-        federated_media::federate_status_emoji_urls(state, account_id, status_id).await;
-        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+        if federated_media::federate_status_emoji_urls(state, account_id, status_id).await {
+            sweep.status_retries.record_success(status_id);
+        } else {
+            sweep
+                .status_retries
+                .record_failure(status_id.clone(), Instant::now());
+        }
     }
 }
 
@@ -452,8 +646,13 @@ async fn sweep_custom_emojis(
     fallback_owner: Option<&str>,
 ) {
     let pool = state.store().pool();
-    let after = sweep
-        .emoji_cursor
+    let anchor = sweep.emoji_retries.due_anchor(Instant::now());
+    let after_owned: Option<(String, String)> = match anchor.as_ref() {
+        Some((shortcode, host)) if !host.is_empty() => Some((shortcode.clone(), String::new())),
+        Some(_) => None,
+        None => sweep.emoji_cursor.clone(),
+    };
+    let after = after_owned
         .as_ref()
         .map(|(shortcode, host)| (shortcode.as_str(), host.as_str()));
     let rows = match collections::list_custom_emojis_needing_federation(
@@ -474,11 +673,28 @@ async fn sweep_custom_emojis(
         }
     };
     if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.emoji_retries.record_success(&anchor);
+        }
         sweep.emoji_cursor = None;
         return;
     }
+    let anchor_key = anchor
+        .as_ref()
+        .map(|(shortcode, host)| (shortcode.clone(), host.clone()));
+    if let Some(anchor_key) = anchor_key.as_ref().filter(|anchor_key| {
+        !rows.iter().any(|row| {
+            (row.shortcode.as_str(), row.host.as_str())
+                == (anchor_key.0.as_str(), anchor_key.1.as_str())
+        })
+    }) {
+        sweep.emoji_retries.record_success(anchor_key);
+    }
     if let Some(last) = rows.last() {
-        sweep.emoji_cursor = Some((last.shortcode.clone(), last.host.clone()));
+        advance_asc_tuple_cursor(
+            &mut sweep.emoji_cursor,
+            &(last.shortcode.clone(), last.host.clone()),
+        );
     }
     for row in rows {
         let key = format!("custom_emoji:{}@{}", row.host, row.shortcode);
@@ -489,10 +705,16 @@ async fn sweep_custom_emojis(
             continue;
         };
         sweep.remember_attempt(&key);
-        if let Some(media_id) =
-            federated_media::ingest_url(state, owner_id, &row.url, federated_media::ASSET_MAX_BYTES)
-                .await
-        {
+        let retry_key = (row.shortcode.clone(), row.host.clone());
+        let local_url_only = federated_media::is_local_url(&row.url, state.instance());
+        let media_id = federated_media::ingest_url(
+            state,
+            owner_id,
+            &row.url,
+            federated_media::ASSET_MAX_BYTES,
+        )
+        .await;
+        if let Some(media_id) = media_id {
             let local_url = state.instance().url(&format!("/media/{media_id}"));
             let _ = collections::set_custom_emoji_media(
                 pool,
@@ -504,11 +726,18 @@ async fn sweep_custom_emojis(
             .await;
             let holder = format!("{}:{}", row.host, row.shortcode);
             let _ = media::add_media_reference(pool, &media_id, HOLDER_CUSTOM_EMOJI, &holder).await;
+            sweep.emoji_retries.record_success(&retry_key);
+        } else if local_url_only {
+            sweep.emoji_retries.record_success(&retry_key);
+        } else {
+            sweep
+                .emoji_retries
+                .record_failure(retry_key, Instant::now());
         }
-        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn sweep_link_previews(
     state: &AppState,
     patterns: &LocalUrlPatterns,
@@ -519,9 +748,15 @@ async fn sweep_link_previews(
         return;
     };
     let pool = state.store().pool();
+    let instance = state.instance();
     let sql = link_preview_urls_needing_federation_sql();
+    let anchor = sweep.link_url_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.link_url_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
     let rows: Vec<(String, Value)> = match sqlx::query_as(&sql)
-        .bind(sweep.link_url_cursor.as_deref())
+        .bind(bound.as_deref())
         .bind(INCREMENTAL_LINK_URL_BATCH)
         .bind(&patterns.media_prefix)
         .bind(&patterns.origin_prefix)
@@ -537,9 +772,20 @@ async fn sweep_link_previews(
         }
     };
     if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.link_url_retries.record_success(&anchor);
+        }
         sweep.link_url_cursor = None;
     } else {
-        sweep.link_url_cursor = rows.last().map(|(url, _)| url.clone());
+        if let Some(anchor) = anchor
+            .as_ref()
+            .filter(|anchor| !rows.iter().any(|(url, _)| url == *anchor))
+        {
+            sweep.link_url_retries.record_success(anchor);
+        }
+        if let Some((last, _)) = rows.last() {
+            advance_desc_cursor(&mut sweep.link_url_cursor, last);
+        }
         for (url, mut card) in rows {
             let key = format!("link_preview:{url}");
             if !sweep.can_attempt(&key) {
@@ -560,13 +806,22 @@ async fn sweep_link_previews(
                     .execute(pool)
                     .await;
             }
-            tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+            if preview_card_has_external_url(&card, instance) {
+                sweep.link_url_retries.record_failure(url, Instant::now());
+            } else {
+                sweep.link_url_retries.record_success(&url);
+            }
         }
     }
 
     let sql = status_link_previews_needing_federation_sql();
+    let anchor = sweep.status_card_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.status_card_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
     let rows: Vec<(String, String, Value)> = match sqlx::query_as(&sql)
-        .bind(sweep.status_card_cursor.as_deref())
+        .bind(bound.as_deref())
         .bind(INCREMENTAL_STATUS_CARD_BATCH)
         .bind(&patterns.media_prefix)
         .bind(&patterns.origin_prefix)
@@ -582,10 +837,21 @@ async fn sweep_link_previews(
         }
     };
     if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.status_card_retries.record_success(&anchor);
+        }
         sweep.status_card_cursor = None;
         return;
     }
-    sweep.status_card_cursor = rows.last().map(|(status_id, _, _)| status_id.clone());
+    if let Some(anchor) = anchor
+        .as_ref()
+        .filter(|anchor| !rows.iter().any(|(status_id, _, _)| status_id == *anchor))
+    {
+        sweep.status_card_retries.record_success(anchor);
+    }
+    if let Some((last, _, _)) = rows.last() {
+        advance_desc_cursor(&mut sweep.status_card_cursor, last);
+    }
     for (status_id, url, mut card) in rows {
         let key = format!("status_link_preview:{status_id}");
         if !sweep.can_attempt(&key) {
@@ -604,7 +870,13 @@ async fn sweep_link_previews(
                 .execute(pool)
                 .await;
         }
-        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+        if preview_card_has_external_url(&card, instance) {
+            sweep
+                .status_card_retries
+                .record_failure(status_id, Instant::now());
+        } else {
+            sweep.status_card_retries.record_success(&status_id);
+        }
     }
 }
 
@@ -970,6 +1242,7 @@ async fn recompute_account_row(
         &mut decorations,
     )
     .await;
+    let assets_failed = assets.failed;
 
     let mut avatar_blurhash = assets.avatar_blurhash;
     if avatar_blurhash.is_none() {
@@ -1014,15 +1287,59 @@ async fn recompute_account_row(
             updated = true;
         }
     }
-    if updated {
+    if assets_failed {
+        AccountRecomputeOutcome::Failed
+    } else if updated {
         AccountRecomputeOutcome::Updated
     } else {
         AccountRecomputeOutcome::Skipped
     }
 }
 
+/// Takes the cross-replica advisory lock for one sweep tick.
+///
+/// The lock is transaction-scoped, so committing or rolling back the returned transaction
+/// releases it without leaking a session lock back into the connection pool.
+async fn try_acquire_sweep_lock(
+    pool: &sqlx::PgPool,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(MEDIA_SWEEP_LOCK_KEY)
+        .fetch_one(&mut *tx)
+        .await?;
+    if acquired {
+        Ok(Some(tx))
+    } else {
+        tx.rollback().await?;
+        Ok(None)
+    }
+}
+
+async fn run_sweep_tick(state: &AppState, sweep: &mut IncrementalSweepState) {
+    let rows = match media::claim_pending_remote_previews(state.store().pool(), SWEEP_BATCH).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "could not claim pending remote media previews");
+            Vec::new()
+        }
+    };
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(FETCH_SPACING).await;
+        }
+        let Ok(_permit) = semaphore().acquire().await else {
+            return;
+        };
+        enrich_row(state, &row).await;
+    }
+    incremental_sweep(state, sweep).await;
+}
+
 /// Periodically claims pending remote attachments and federates them with gentle spacing
-/// so remote CDNs are never overwhelmed.
+/// so remote CDNs are never overwhelmed. A PostgreSQL advisory lock makes only one API
+/// replica run a sweep tick at a time; the lock is released at the end of every tick,
+/// whether work ran, the batch was empty, or an error occurred.
 pub(crate) async fn run(state: AppState) {
     tokio::time::sleep(STARTUP_DELAY).await;
     let mut interval = tokio::time::interval(SWEEP_INTERVAL);
@@ -1030,24 +1347,21 @@ pub(crate) async fn run(state: AppState) {
     let mut sweep = IncrementalSweepState::default();
     loop {
         interval.tick().await;
-        let rows =
-            match media::claim_pending_remote_previews(state.store().pool(), SWEEP_BATCH).await {
-                Ok(rows) => rows,
-                Err(error) => {
-                    tracing::debug!(%error, "could not claim pending remote media previews");
-                    Vec::new()
+        let pool = state.store().pool();
+        match try_acquire_sweep_lock(pool).await {
+            Ok(Some(tx)) => {
+                run_sweep_tick(&state, &mut sweep).await;
+                if let Err(error) = tx.commit().await {
+                    tracing::debug!(%error, "could not release media sweep advisory lock");
                 }
-            };
-        for (index, row) in rows.into_iter().enumerate() {
-            if index > 0 {
-                tokio::time::sleep(FETCH_SPACING).await;
             }
-            let Ok(_permit) = semaphore().acquire().await else {
-                return;
-            };
-            enrich_row(&state, &row).await;
+            Ok(None) => {
+                tracing::debug!("another API replica holds the media sweep lock");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not acquire media sweep advisory lock");
+            }
         }
-        incremental_sweep(&state, &mut sweep).await;
     }
 }
 
@@ -1182,5 +1496,146 @@ mod tests {
         sweep.remember_attempt("account:one");
         assert!(!sweep.can_attempt("account:one"));
         assert!(sweep.can_attempt("account:two"));
+    }
+
+    #[test]
+    fn a_failed_key_is_retried_after_cooldown_without_blocking_the_scan() {
+        let mut retries: SweepRetries<String> =
+            SweepRetries::new(SweepDirection::Descending, Duration::from_secs(60));
+        let start = Instant::now();
+        retries.record_failure("03".to_owned(), start);
+        assert_eq!(
+            retries.due_anchor(start),
+            None,
+            "a cooling failure does not pin the query bound"
+        );
+        assert_eq!(retries.due_anchor(start + Duration::from_secs(59)), None);
+        assert_eq!(
+            retries.due_anchor(start + Duration::from_secs(60)),
+            Some("03".to_owned()),
+            "once the cooldown ends the failed key becomes the retry anchor"
+        );
+        retries.record_success(&"03".to_owned());
+        assert_eq!(retries.due_anchor(start + Duration::from_secs(60)), None);
+        assert_eq!(retries.len(), 0);
+    }
+
+    #[test]
+    fn repeated_failures_drop_out_so_permanently_broken_rows_do_not_starve() {
+        let mut retries: SweepRetries<String> =
+            SweepRetries::new(SweepDirection::Descending, Duration::from_secs(60));
+        let start = Instant::now();
+        retries.record_failure("broken".to_owned(), start);
+        assert_eq!(
+            retries.due_anchor(start + Duration::from_secs(60)),
+            Some("broken".to_owned())
+        );
+        retries.record_failure("broken".to_owned(), start + Duration::from_secs(60));
+        assert_eq!(
+            retries.due_anchor(start + Duration::from_secs(120)),
+            Some("broken".to_owned())
+        );
+        retries.record_failure("broken".to_owned(), start + Duration::from_secs(120));
+        assert_eq!(
+            retries.due_anchor(start + Duration::from_secs(180)),
+            None,
+            "after the attempt budget is spent the cursor advances until the next pass"
+        );
+        assert_eq!(retries.len(), 0);
+    }
+
+    #[test]
+    fn retry_anchor_picks_the_edge_of_the_scan_for_each_direction() {
+        let start = Instant::now();
+        let mut descending: SweepRetries<String> =
+            SweepRetries::new(SweepDirection::Descending, Duration::from_secs(1));
+        descending.record_failure("10".to_owned(), start);
+        descending.record_failure("30".to_owned(), start);
+        descending.record_failure("20".to_owned(), start);
+        assert_eq!(
+            descending.due_anchor(start + Duration::from_secs(1)),
+            Some("30".to_owned()),
+            "descending queries start at the highest due key so lower due keys are included"
+        );
+
+        let mut ascending: SweepRetries<(String, String)> =
+            SweepRetries::new(SweepDirection::Ascending, Duration::from_secs(1));
+        ascending.record_failure(("a".to_owned(), "z.test".to_owned()), start);
+        ascending.record_failure(("c".to_owned(), "x.test".to_owned()), start);
+        ascending.record_failure(("b".to_owned(), "y.test".to_owned()), start);
+        assert_eq!(
+            ascending.due_anchor(start + Duration::from_secs(1)),
+            Some(("a".to_owned(), "z.test".to_owned())),
+            "ascending queries start at the lowest due key so higher due keys are included"
+        );
+    }
+
+    #[test]
+    fn inclusive_upper_bound_stays_just_above_the_anchor() {
+        let bound = inclusive_upper_bound("abc");
+        assert!(bound.starts_with("abc"));
+        assert!(bound.as_str() > "abc");
+        assert!("abd" > bound.as_str());
+        assert!("abb" < bound.as_str());
+    }
+
+    #[test]
+    fn preview_card_external_url_detection_matches_local_urls() {
+        let instance = crate::state::InstanceConfig {
+            domain: "social.test".to_owned(),
+            base_url: "https://social.test".to_owned(),
+            title: "Nodus test".to_owned(),
+            description: String::new(),
+            contact_email: None,
+            api_version: "4.3.0".to_owned(),
+            version: "0.1.0".to_owned(),
+            registrations_open: false,
+        };
+        assert!(!preview_card_has_external_url(
+            &serde_json::json!({
+                "image": "https://social.test/media/01J00000000000000000000000",
+                "favicon": "/media/01J00000000000000000000001"
+            }),
+            &instance
+        ));
+        assert!(preview_card_has_external_url(
+            &serde_json::json!({ "image": "https://cdn.example/pic.png" }),
+            &instance
+        ));
+        assert!(preview_card_has_external_url(
+            &serde_json::json!({ "favicon": "https://cdn.example/favicon.ico" }),
+            &instance
+        ));
+        assert!(!preview_card_has_external_url(
+            &serde_json::json!({}),
+            &instance
+        ));
+    }
+
+    #[tokio::test]
+    async fn advisory_sweep_lock_allows_one_holder_at_a_time() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(pool) = sqlx::PgPool::connect(&url).await else {
+            return;
+        };
+        let first = try_acquire_sweep_lock(&pool)
+            .await
+            .expect("lock query")
+            .expect("first replica holds the sweep lock");
+        let second = try_acquire_sweep_lock(&pool)
+            .await
+            .expect("second lock query");
+        assert!(
+            second.is_none(),
+            "a second replica must skip the tick while the lock is held"
+        );
+        first.commit().await.expect("release the sweep lock");
+        let third = try_acquire_sweep_lock(&pool)
+            .await
+            .expect("third lock query")
+            .expect("lock is released at the end of the tick");
+        third.rollback().await.expect("release the third lock");
     }
 }

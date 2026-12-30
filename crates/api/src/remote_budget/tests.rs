@@ -170,6 +170,80 @@ fn a_full_gate_map_keeps_in_flight_gates_and_uses_an_unshared_overflow_gate() {
     drop(others);
 }
 
+#[tokio::test]
+async fn acquire_wait_waits_for_a_refilling_host_token() {
+    let budget = RemoteBudget::new(RemoteBudgetConfig {
+        per_host_per_minute: 600,
+        per_host_burst: 1,
+        acquire_timeout: Duration::from_millis(50),
+        ..generous()
+    });
+    let started = Instant::now();
+    let first = budget.acquire("a.test").await.expect("burst token");
+    drop(first);
+    assert!(budget.acquire("a.test").await.is_none());
+    let second = budget
+        .acquire_wait("a.test", Duration::from_millis(400))
+        .await
+        .expect("waits for the host bucket to refill");
+    assert!(
+        started.elapsed() >= Duration::from_millis(80),
+        "the wait covered the time the spent token needed to refill: {:?}",
+        started.elapsed()
+    );
+    drop(second);
+}
+
+#[tokio::test]
+async fn acquire_wait_times_out_and_records_one_denial() {
+    let budget = RemoteBudget::new(RemoteBudgetConfig {
+        per_host_per_minute: 60,
+        per_host_burst: 1,
+        acquire_timeout: Duration::from_millis(20),
+        ..generous()
+    });
+    let first = budget.acquire("a.test").await.expect("burst token");
+    drop(first);
+    let started = Instant::now();
+    assert!(
+        budget
+            .acquire_wait("a.test", Duration::from_millis(80))
+            .await
+            .is_none(),
+        "a bucket that cannot refill within the timeout still denies"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(70));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the bounded wait returns promptly after its deadline"
+    );
+    assert_eq!(
+        budget.denials.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "polling for a refill records one final denial, not one per poll"
+    );
+}
+
+#[tokio::test]
+async fn acquire_wait_waits_for_a_released_concurrency_slot() {
+    let budget = RemoteBudget::new(RemoteBudgetConfig {
+        concurrency: 1,
+        acquire_timeout: Duration::from_millis(15),
+        ..generous()
+    });
+    let first = budget.acquire("a.test").await.expect("only slot");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(first);
+    });
+    let second = budget
+        .acquire_wait("a.test", Duration::from_millis(500))
+        .await
+        .expect("waits for the slot to be released");
+    drop(second);
+    release.await.expect("release task");
+}
+
 #[test]
 fn a_long_single_flight_key_is_capped_before_lookup_and_storage() {
     let budget = RemoteBudget::new(generous());

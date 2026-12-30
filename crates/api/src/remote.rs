@@ -454,6 +454,16 @@ const MEDIA_FETCH_MAX: usize = 8 * 1024 * 1024;
 
 /// A media host that has not answered in this long is not going to answer usefully.
 const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Total attempts for one media fetch, including the first request.
+const MEDIA_FETCH_ATTEMPTS: usize = 3;
+/// First retry delay when the host sends no usable `Retry-After`.
+const MEDIA_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+/// Upper bound for an honoured `Retry-After`, so a hostile or broken peer cannot pin a
+/// worker for hours.
+const MEDIA_RETRY_AFTER_MAX: Duration = Duration::from_secs(5);
+/// Background media federation waits this long for a token bucket refill instead of
+/// dropping the row the moment a burst is exhausted.
+const MEDIA_BUDGET_WAIT: Duration = Duration::from_secs(2);
 
 /// Reads a remote attachment, so the content-set check can hash it.
 ///
@@ -473,13 +483,23 @@ pub(crate) async fn fetch_media_bytes_guarded(state: &AppState, url: &str) -> Op
 
 /// Reads a remote attachment along with its upstream `Content-Type` header (if sent),
 /// using the SSRF-pinned client, byte limit, timeout, and outbound fetch budget.
+///
+/// Background federation uses this path: it waits briefly for a budget refill and
+/// retries transient `429`/`5xx`/network failures with `Retry-After` respect.
 pub(crate) async fn fetch_media_with_type_capped(
     state: &AppState,
     url: &str,
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<(Vec<u8>, Option<String>)> {
-    fetch_media_with_type_inner(Some(state), url, max_bytes, timeout).await
+    fetch_media_with_type_inner(
+        Some(state),
+        url,
+        max_bytes,
+        timeout,
+        Some(MEDIA_BUDGET_WAIT),
+    )
+    .await
 }
 
 async fn fetch_media_bytes_inner(
@@ -488,7 +508,7 @@ async fn fetch_media_bytes_inner(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    fetch_media_with_type_inner(state, url, max_bytes, timeout)
+    fetch_media_with_type_inner(state, url, max_bytes, timeout, None)
         .await
         .map(|(bytes, _)| bytes)
 }
@@ -498,13 +518,10 @@ async fn fetch_media_with_type_inner(
     url: &str,
     max_bytes: usize,
     timeout: Duration,
+    budget_wait: Option<Duration>,
 ) -> Option<(Vec<u8>, Option<String>)> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
-    let _permit = match state {
-        Some(state) => Some(state.remote_budget().acquire(&host).await?),
-        None => None,
-    };
     let client = match client_for_with(&parsed, timeout).await {
         Ok(client) => client,
         Err(error) => {
@@ -512,6 +529,92 @@ async fn fetch_media_with_type_inner(
             return None;
         }
     };
+    fetch_media_with_retry(state, &host, &client, url, max_bytes, timeout, budget_wait).await
+}
+
+enum MediaFetchFailure {
+    Retryable { retry_after: Option<Duration> },
+    Permanent,
+}
+
+fn parse_retry_after(raw: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let target = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let delta = target.with_timezone(&chrono::Utc) - now;
+    if delta <= chrono::Duration::zero() {
+        Some(Duration::ZERO)
+    } else {
+        delta.to_std().ok()
+    }
+}
+
+fn media_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(delay) = retry_after {
+        delay.min(MEDIA_RETRY_AFTER_MAX)
+    } else {
+        let multiplier = 1u32 << attempt.min(2);
+        MEDIA_RETRY_BASE_DELAY.saturating_mul(multiplier)
+    }
+}
+
+async fn fetch_media_with_retry(
+    state: Option<&AppState>,
+    host: &str,
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    budget_wait: Option<Duration>,
+) -> Option<(Vec<u8>, Option<String>)> {
+    for attempt in 0..MEDIA_FETCH_ATTEMPTS {
+        let result = {
+            let _permit = match (state, budget_wait) {
+                (Some(state), Some(wait)) => {
+                    Some(state.remote_budget().acquire_wait(host, wait).await?)
+                }
+                (Some(state), None) => Some(state.remote_budget().acquire(host).await?),
+                (None, _) => None,
+            };
+            fetch_media_once(client, url, max_bytes, timeout).await
+        };
+        match result {
+            Ok(result) => return Some(result),
+            Err(MediaFetchFailure::Permanent) => return None,
+            Err(MediaFetchFailure::Retryable { retry_after }) => {
+                if attempt + 1 >= MEDIA_FETCH_ATTEMPTS {
+                    tracing::warn!(
+                        %url,
+                        attempts = attempt + 1,
+                        "media fetch failed after transient retries"
+                    );
+                    return None;
+                }
+                let delay = media_retry_delay(attempt, retry_after);
+                tracing::warn!(
+                    %url,
+                    attempt = attempt + 1,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "media fetch hit a transient failure; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_media_once(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Option<String>), MediaFetchFailure> {
     let request = client.get(url).header(
         reqwest::header::ACCEPT,
         "image/*, video/*, audio/*, */*;q=0.1",
@@ -520,31 +623,35 @@ async fn fetch_media_with_type_inner(
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::debug!(%url, %error, "media fetch failed");
-            return None;
+            return Err(MediaFetchFailure::Retryable { retry_after: None });
         }
         Err(_) => {
             tracing::debug!(%url, "media fetch timed out");
-            return None;
+            return Err(MediaFetchFailure::Retryable { retry_after: None });
         }
     };
     let status = response.status();
     if !status.is_success() {
+        let retry_after_header = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         if status.is_client_error() || status.is_server_error() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("");
             tracing::warn!(
                 %url,
                 %status,
-                retry_after,
+                retry_after = retry_after_header.as_deref().unwrap_or(""),
                 "media host refused the read"
             );
         } else {
             tracing::debug!(%url, %status, "media host returned a non-success status");
         }
-        return None;
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let retry_after = parse_retry_after(retry_after_header.as_deref(), chrono::Utc::now());
+            return Err(MediaFetchFailure::Retryable { retry_after });
+        }
+        return Err(MediaFetchFailure::Permanent);
     }
     let content_type = response
         .headers()
@@ -553,7 +660,7 @@ async fn fetch_media_with_type_inner(
         .map(str::to_owned);
     if response.content_length().unwrap_or(0) > max_bytes as u64 {
         tracing::debug!(%url, "media is larger than the check will read");
-        return None;
+        return Err(MediaFetchFailure::Permanent);
     }
     let mut bytes: Vec<u8> = Vec::new();
     loop {
@@ -562,20 +669,20 @@ async fn fetch_media_with_type_inner(
             Ok(Ok(None)) => break,
             Ok(Err(error)) => {
                 tracing::debug!(%url, %error, "media read failed midway");
-                return None;
+                return Err(MediaFetchFailure::Retryable { retry_after: None });
             }
             Err(_) => {
                 tracing::debug!(%url, "media read timed out midway");
-                return None;
+                return Err(MediaFetchFailure::Retryable { retry_after: None });
             }
         };
         if bytes.len() + chunk.len() > max_bytes {
             tracing::debug!(%url, "media grew past the size the check will read");
-            return None;
+            return Err(MediaFetchFailure::Permanent);
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some((bytes, content_type))
+    Ok((bytes, content_type))
 }
 
 /// Finds the actor document for `@user@host` through WebFinger.
@@ -855,6 +962,12 @@ fn not_an_actor() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use axum::response::IntoResponse;
+
     use super::*;
 
     #[test]
@@ -1065,5 +1178,192 @@ mod tests {
             "id": "https://remote.test/notes/1",
             "type": "Note"
         })));
+    }
+
+    #[derive(Clone)]
+    struct MockStep {
+        status: u16,
+        headers: Vec<(&'static str, &'static str)>,
+        body: &'static [u8],
+    }
+
+    async fn spawn_media_mock(steps: Vec<MockStep>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock media server");
+        let port = listener.local_addr().expect("mock address").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler_hits = Arc::clone(&hits);
+        let steps = Arc::new(steps);
+        let app = axum::Router::new().route(
+            "/image.png",
+            axum::routing::get(move || {
+                let hits = Arc::clone(&handler_hits);
+                let steps = Arc::clone(&steps);
+                async move {
+                    let index = hits.fetch_add(1, Ordering::SeqCst);
+                    let step = steps.get(index).cloned().unwrap_or_else(|| MockStep {
+                        status: 500,
+                        headers: Vec::new(),
+                        body: &[],
+                    });
+                    let status = axum::http::StatusCode::from_u16(step.status)
+                        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                    let mut headers = axum::http::HeaderMap::new();
+                    if !step.body.is_empty() {
+                        headers.insert(
+                            axum::http::header::CONTENT_TYPE,
+                            axum::http::HeaderValue::from_static("image/png"),
+                        );
+                    }
+                    for (name, value) in step.headers {
+                        headers.insert(
+                            axum::http::HeaderName::from_static(name),
+                            axum::http::HeaderValue::from_static(value),
+                        );
+                    }
+                    (status, headers, step.body.to_vec()).into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}/image.png"), hits)
+    }
+
+    fn direct_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("direct test client")
+    }
+
+    #[tokio::test]
+    async fn media_fetch_retries_transient_429_and_5xx_then_succeeds() {
+        let (url, hits) = spawn_media_mock(vec![
+            MockStep {
+                status: 429,
+                headers: Vec::new(),
+                body: &[],
+            },
+            MockStep {
+                status: 500,
+                headers: Vec::new(),
+                body: &[],
+            },
+            MockStep {
+                status: 200,
+                headers: Vec::new(),
+                body: b"png-bytes",
+            },
+        ])
+        .await;
+        let client = direct_client();
+        let (bytes, content_type) = fetch_media_with_retry(
+            None,
+            "media.test",
+            &client,
+            &url,
+            1024,
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+        .expect("third attempt succeeds");
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(content_type.as_deref(), Some("image/png"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn media_fetch_honors_retry_after_header() {
+        let (url, hits) = spawn_media_mock(vec![
+            MockStep {
+                status: 429,
+                headers: vec![("retry-after", "1")],
+                body: &[],
+            },
+            MockStep {
+                status: 200,
+                headers: Vec::new(),
+                body: b"ok",
+            },
+        ])
+        .await;
+        let client = direct_client();
+        let started = Instant::now();
+        let result = fetch_media_with_retry(
+            None,
+            "media.test",
+            &client,
+            &url,
+            1024,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert_eq!(result.expect("retry succeeds").0, b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "Retry-After: 1 should delay the retry instead of using the 500ms default; elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn media_fetch_does_not_retry_permanent_404() {
+        let (url, hits) = spawn_media_mock(vec![MockStep {
+            status: 404,
+            headers: Vec::new(),
+            body: &[],
+        }])
+        .await;
+        let client = direct_client();
+        let result = fetch_media_with_retry(
+            None,
+            "media.test",
+            &client,
+            &url,
+            1024,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retry_after_and_backoff_delays_are_bounded() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            parse_retry_after(Some("2"), now),
+            Some(Duration::from_secs(2))
+        );
+        let past = now - chrono::Duration::seconds(5);
+        assert_eq!(
+            parse_retry_after(Some(&past.to_rfc2822()), now),
+            Some(Duration::ZERO)
+        );
+        let future = now + chrono::Duration::seconds(3);
+        let parsed = parse_retry_after(Some(&future.to_rfc2822()), now).expect("future date");
+        assert!(parsed >= Duration::from_secs(2) && parsed <= Duration::from_secs(4));
+        assert_eq!(parse_retry_after(Some("not-a-date"), now), None);
+        assert_eq!(parse_retry_after(None, now), None);
+
+        assert_eq!(media_retry_delay(0, None), Duration::from_millis(500));
+        assert_eq!(media_retry_delay(1, None), Duration::from_millis(1_000));
+        assert_eq!(media_retry_delay(5, None), Duration::from_millis(2_000));
+        assert_eq!(
+            media_retry_delay(0, Some(Duration::from_secs(9))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            media_retry_delay(0, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
     }
 }

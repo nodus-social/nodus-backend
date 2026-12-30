@@ -685,25 +685,6 @@ pub async fn delete_expired_variants(pool: &PgPool) -> Result<Vec<String>, sqlx:
     Ok(rows.into_iter().map(|(digest,)| digest).collect())
 }
 
-/// Deletes the untouched upload for posts that did not opt into lossless after the
-/// decision window. Returns the digests removed.
-pub async fn expired_originals(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "WITH picked AS ( \
-             SELECT m.id FROM media_attachment m WHERE m.lossless = false \
-               AND m.status_id IS NOT NULL AND m.original_pruned = false \
-               AND m.created_at < now() - interval '24 hours' \
-               AND NOT EXISTS (SELECT 1 FROM media_variant v \
-                                WHERE v.media_id = m.id AND v.layer = 'lossless') \
-             LIMIT 200) \
-         UPDATE media_attachment m SET original_pruned = true FROM picked \
-          WHERE m.id = picked.id RETURNING m.digest",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(digest,)| digest).collect())
-}
-
 /// One page of catalogue digests, ordered by id, strictly after the previous page's last
 /// id.
 ///

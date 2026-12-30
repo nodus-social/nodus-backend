@@ -25,7 +25,7 @@ pub use config::RemoteBudgetConfig;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -108,22 +108,64 @@ impl RemoteBudget {
     /// while queued consumes no token. Then the per-host and global buckets are checked
     /// together; `None` means the caller should degrade gracefully rather than wait.
     pub async fn acquire(&self, host: &str) -> Option<BudgetPermit> {
-        let Ok(Ok(permit)) = tokio::time::timeout(
-            self.config.acquire_timeout,
-            Arc::clone(&self.semaphore).acquire_owned(),
-        )
-        .await
-        else {
-            self.record_denial(host, BudgetDenial::Concurrency);
-            return None;
-        };
-        let username = self.try_tokens_at(host, Instant::now());
-        match username {
-            Ok(()) => Some(BudgetPermit { _permit: permit }),
-            Err(denial) => {
-                drop(permit);
-                self.record_denial(host, denial);
-                None
+        self.acquire_until(host, None).await
+    }
+
+    /// Acquires room for one outbound request to `host`, waiting up to `timeout` for a
+    /// token or concurrency slot to become available.
+    ///
+    /// This is for background federation work that already paces itself and must not
+    /// silently drop rows merely because a burst was exhausted moments before the token
+    /// bucket refills. Request-triggered paths keep using [`Self::acquire`].
+    pub async fn acquire_wait(&self, host: &str, timeout: Duration) -> Option<BudgetPermit> {
+        self.acquire_until(host, Some(Instant::now() + timeout))
+            .await
+    }
+
+    async fn acquire_until(&self, host: &str, deadline: Option<Instant>) -> Option<BudgetPermit> {
+        let mut last_denial = BudgetDenial::Concurrency;
+        loop {
+            let wait = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.record_denial(host, last_denial);
+                        return None;
+                    }
+                    remaining.min(self.config.acquire_timeout)
+                }
+                None => self.config.acquire_timeout,
+            };
+            let Ok(Ok(permit)) =
+                tokio::time::timeout(wait, Arc::clone(&self.semaphore).acquire_owned()).await
+            else {
+                last_denial = BudgetDenial::Concurrency;
+                if let Some(deadline) = deadline {
+                    let now = Instant::now();
+                    if now < deadline {
+                        tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
+                        continue;
+                    }
+                }
+                self.record_denial(host, last_denial);
+                return None;
+            };
+            match self.try_tokens_at(host, Instant::now()) {
+                Ok(()) => return Some(BudgetPermit { _permit: permit }),
+                Err(denial) => {
+                    drop(permit);
+                    last_denial = denial;
+                    if let Some(deadline) = deadline {
+                        let now = Instant::now();
+                        if now < deadline {
+                            tokio::time::sleep((deadline - now).min(Duration::from_millis(25)))
+                                .await;
+                            continue;
+                        }
+                    }
+                    self.record_denial(host, denial);
+                    return None;
+                }
             }
         }
     }
