@@ -86,6 +86,11 @@ async fn the_handshake_omits_retired_recommender_flags_and_names_console_flags()
             "retired recommender flag `{retired}` must not be advertised"
         );
     }
+    // The media library is retired: Nodus does not offer a cloud media library.
+    assert!(
+        !published.iter().any(|name| name == "media_library"),
+        "retired media_library capability must not be advertised"
+    );
     // And the console doors this API itself answers for remain published.
     assert!(published.iter().any(|name| name == "admin"));
     assert_eq!(published, meta::FEATURES.map(str::to_owned));

@@ -7,20 +7,19 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use nodus_server_core::id::Id;
-use nodus_server_core::limits::{IMAGE_SIZE_LIMIT, PAGE_MAX, VIDEO_SIZE_LIMIT};
+use nodus_server_core::limits::{IMAGE_SIZE_LIMIT, VIDEO_SIZE_LIMIT};
 use nodus_server_core::mime::is_attachable_media_type;
-use nodus_server_core::PageSize;
 use nodus_server_media::{
     expires_in, plan_with_permissions, CachePolicy, Kind, Layer, LosslessPermissions, VariantSpec,
 };
@@ -42,8 +41,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/media", post(upload))
         .route("/api/v2/media", post(upload_deferred))
-        .route("/api/v1/media/library", get(library))
-        .route("/api/v1/media/library/{id}", delete(delete_library))
         .route("/api/v1/media/{id}", get(show).put(update))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
 }
@@ -978,173 +975,6 @@ pub async fn update(
         .await?
         .ok_or_else(|| ApiError::not_found("Record not found"))?;
     Ok(Json(MediaAttachmentDto::from_row(&row, state.instance())))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct LibraryQuery {
-    pub limit: Option<u32>,
-}
-
-/// One row of `GET /api/v1/media/library`.
-///
-/// The usage fields are two names for one fact: `usage` says which kind of thing holds the
-/// id, and `usage_id` is that thing's id when it has one. A published style is the account
-/// document, so it names no separate id.
-#[derive(Debug, Serialize)]
-struct LibraryItem {
-    id: String,
-    url: String,
-    preview_url: String,
-    #[serde(rename = "type")]
-    kind: String,
-    description: String,
-    size: i64,
-    width: Option<i32>,
-    height: Option<i32>,
-    created_at: DateTime<Utc>,
-    digest: String,
-    usage: &'static str,
-    usage_id: Option<String>,
-    duplicate_of: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct LibraryPayload {
-    media: Vec<LibraryItem>,
-    limit: u32,
-}
-
-/// `GET /api/v1/media/library` — the caller's uploaded pictures, newest first.
-///
-/// Mastodon has no such route: `GET /api/v1/media/{id}` reports one attachment, but there
-/// is no page that says what the account holds or what still uses it. The bound is a
-/// limit rather than a cursor because this is a repair view, not a feed: a reader removes
-/// what is unused and reloads.
-async fn library(
-    State(state): State<AppState>,
-    auth: Auth,
-    Query(query): Query<LibraryQuery>,
-) -> ApiResult<Json<LibraryPayload>> {
-    auth.require_scope("read:accounts")?;
-    let account = &auth.0.account.id;
-    let limit = PageSize::clamp(query.limit, PAGE_MAX);
-    let rows = media::library(state.store().pool(), account, limit.as_i64()).await?;
-    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let references = media::references_for(state.store().pool(), &ids).await?;
-    let media = rows
-        .into_iter()
-        .map(|row| {
-            let (usage, usage_id) = match references.get(&row.id) {
-                Some(refs) if refs.status_id.is_some() => ("status", refs.status_id.clone()),
-                Some(refs) if refs.published_style || refs.private_style => ("style", None),
-                Some(refs) if refs.library_id.is_some() => ("library", refs.library_id.clone()),
-                Some(refs) if refs.scheduled_id.is_some() => ("status", refs.scheduled_id.clone()),
-                _ => ("none", None),
-            };
-            LibraryItem {
-                url: state
-                    .instance()
-                    .url(&format!("/media/{}/compressed", row.id)),
-                preview_url: state.instance().url(&format!("/media/{}/preview", row.id)),
-                kind: MediaAttachmentDto::kind_name(&row.content_type).to_owned(),
-                id: row.id,
-                description: row.description,
-                size: row.size,
-                width: row.width,
-                height: row.height,
-                created_at: row.created_at,
-                digest: row.digest,
-                usage,
-                usage_id,
-                duplicate_of: row.duplicate_of,
-            }
-        })
-        .collect();
-    Ok(Json(LibraryPayload {
-        media,
-        limit: limit.get(),
-    }))
-}
-
-/// `DELETE /api/v1/media/library/{id}` — removes an upload nothing uses.
-///
-/// A picture a live status, profile, published style, library cover or scheduled post
-/// still names is refused with what names it; deleting it would leave that visible thing
-/// broken. The refusal is a `422`, not a `404`: the row exists and the caller can see it in
-/// the library. An id from another account is not in this account's library, so it is a
-/// `404`.
-async fn delete_library(
-    State(state): State<AppState>,
-    auth: Auth,
-    Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
-    auth.require_scope("write:accounts")?;
-    let account = &auth.0.account.id;
-    let pool = state.store().pool();
-    let Some(row) = media::by_id(pool, &id).await? else {
-        return Err(ApiError::not_found("Record not found"));
-    };
-    if row.account_id != *account || row.remote {
-        return Err(ApiError::not_found("Record not found"));
-    }
-    let refs = media::references(pool, &row.id).await?.unwrap_or_default();
-    if let Some(status_id) = refs.status_id {
-        return Err(ApiError::unprocessable(format!(
-            "This picture is used by status {status_id}"
-        )));
-    }
-    if refs.published_style {
-        return Err(ApiError::unprocessable(
-            "This picture is used by your published style",
-        ));
-    }
-    if refs.private_style {
-        return Err(ApiError::unprocessable(
-            "This picture is used by your profile style",
-        ));
-    }
-    if let Some(scheduled_id) = refs.scheduled_id {
-        return Err(ApiError::unprocessable(format!(
-            "This picture is used by scheduled post {scheduled_id}"
-        )));
-    }
-    if let Some(library_id) = refs.library_id {
-        return Err(ApiError::unprocessable(format!(
-            "This picture is used as the cover of library {library_id}"
-        )));
-    }
-    // A profile picture has no status, but the account names it as `<media id>/<layer>`
-    // and deleting it would remove the face the profile still points at. It is not one of
-    // the library's `usage` values because a profile is not a thing with its own id; it is
-    // only a refusal here.
-    if refs.avatar {
-        return Err(ApiError::unprocessable(
-            "This picture is used by your avatar",
-        ));
-    }
-    if refs.header {
-        return Err(ApiError::unprocessable(
-            "This picture is used by your header",
-        ));
-    }
-    if !media::delete(pool, &row.id).await? {
-        return Err(ApiError::not_found("Record not found"));
-    }
-    release_digest(&state, &row.digest).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Deletes the bytes behind a digest nobody references any more.
-///
-/// The unlink is the cluster-aware one, so every media node loses its copy. A digest still
-/// named by another attachment (a duplicate upload, or one whose original was not pruned)
-/// stays on disk.
-async fn release_digest(state: &AppState, digest: &str) -> ApiResult<()> {
-    if media::original_digest_referenced(state.store().pool(), digest).await? {
-        return Ok(());
-    }
-    delete_original(digest).await;
-    Ok(())
 }
 
 #[cfg(test)]

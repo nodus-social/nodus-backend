@@ -761,55 +761,6 @@ pub async fn reusable(
         .await
 }
 
-/// One row of the media library, with the facts the page needs that [`MediaRow`] does not
-/// carry: which earlier copy it duplicates.
-#[derive(Debug, Clone, FromRow)]
-pub struct LibraryRow {
-    pub id: String,
-    pub digest: String,
-    pub content_type: String,
-    pub description: String,
-    pub size: i64,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub created_at: DateTime<Utc>,
-    pub status_id: Option<String>,
-    /// The oldest row of the same account with this digest, when this row is a later copy.
-    pub duplicate_of: Option<String>,
-}
-
-/// A page of the account's own uploads, newest first.
-///
-/// `duplicate_of` names the oldest row with the same digest, so the page that surfaced the
-/// duplicate state can show it without a second request. The window looks at every row the
-/// account owns, not only the page: an older copy outside the page still decides which id
-/// is the original.
-///
-/// # Errors
-///
-/// When the page query fails.
-pub async fn library(
-    pool: &PgPool,
-    account_id: &str,
-    limit: i64,
-) -> Result<Vec<LibraryRow>, sqlx::Error> {
-    sqlx::query_as::<_, LibraryRow>(
-        "SELECT m.id, m.digest, m.content_type, m.description, m.size, m.width, m.height, \
-                m.created_at, m.status_id, \
-                CASE WHEN count(*) OVER w > 1 \
-                     THEN NULLIF(first_value(m.id) OVER w, m.id) END AS duplicate_of \
-         FROM media_attachment m \
-         WHERE m.account_id = $1 AND NOT m.remote \
-         WINDOW w AS (PARTITION BY m.digest ORDER BY m.created_at ASC, m.id ASC) \
-         ORDER BY m.created_at DESC, m.id DESC \
-         LIMIT $2",
-    )
-    .bind(account_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-}
-
 /// Records what the accepted bytes hashed to.
 ///
 /// Called once per attachment, right after the fetch that produced them; the hash is the

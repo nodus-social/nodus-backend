@@ -65,7 +65,7 @@ with no coordination: any shard can compute where a remote actor belongs.
 ### What it buys
 
 1. **Every affine read stays one-shard, unchanged.** Outbox (`statuses.rs::account_page`),
-   profile by id (`profile_rows`), export (`export_page`), media library rows (`media.rs`),
+   profile by id (`profile_rows`), export (`export_page`), media attachment rows (`media.rs`),
    preferences, filters, lists, markers, notification inbox, scheduled posts, tag follows.
    That is most of the request surface, and it is already written as `WHERE account_id = $1`.
 2. **Writes stay one account's rows per transaction.** The account key is already the

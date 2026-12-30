@@ -1,13 +1,13 @@
 # Capabilities: one question, three vocabularies
 
 Before paint a client answers one question: *what does this server actually serve?* Three
-vocabularies answer it — the API's list (`crates/api/src/meta.rs:38`, 72 names), the SDK's typed
+vocabularies answer it — the API's list (`crates/api/src/meta.rs:38`, 71 names), the SDK's typed
 `Feature` set baselined per protocol (`sdk/crates/nodus/src/baseline.rs`), and the shell's doors
 (`web/crates/ui/src/capabilities.rs:56` `admits`). One name means one surface everywhere.
 
-The 72 names are not only routes: thirteen administration pages and eight moderation sections are
+The 71 names are not only routes: thirteen administration pages and eight moderation sections are
 names of their own, while `admin` and `moderation` went on meaning the *area* (§5). An area bit
-says the room exists; a page name says which screens inside it answer. One of the 72 is an ability
+says the room exists; a page name says which screens inside it answer. One of the 71 is an ability
 of the shell with no route behind it (§1, "The shell's own").
 
 ## 1. The publication rule
@@ -62,7 +62,7 @@ path yet, and `status` is mapped but no row is created for it.
 
 ### The shell's own: `two_factor`
 
-One of the 72 names describes an ability of the **shell**, not of this API: `two_factor` — a
+One of the 71 names describes an ability of the **shell**, not of this API: `two_factor` — a
 second proof at sign-in, with the TOTP enrolment, verification and recovery codes that belong
 beside it. It has no JSON endpoint here or upstream: Mastodon keeps it in its HTML settings, and
 so does this instance — the second factor is proved by the shell's own login.
@@ -93,7 +93,7 @@ the shell's Export tab downloads it.
 
 ## 2. Every name is unconditional
 
-All 72 names are published unconditionally. The handshake answers `FEATURES` unchanged, so
+All 71 names are published unconditionally. The handshake answers `FEATURES` unchanged, so
 `/api/v1/meta` and `/api/v1/nodus/capabilities` are the same vocabulary on every deployment.
 
 ```rust
@@ -105,7 +105,9 @@ pub fn features() -> Vec<String> {
 
 Media uploads are direct (`POST /api/v1/media` / `POST /api/v2/media`). The retired cloud-drive
 names (`drive`, `drive_share`, `drive_attach`) are no longer published: a client never draws a
-door for a removed surface. `NODUS_DRIVE_SHARE_SECRET` and share links are gone with it.
+door for a removed surface. `NODUS_DRIVE_SHARE_SECRET` and share links are gone with it. The
+media library (`media_library`, `/api/v1/media/library`) is retired for the same reason: Nodus
+does not offer a cloud media library, so neither the capability nor its routes are served.
 
 ### `email`: deliberately unpublished
 
@@ -115,8 +117,8 @@ absent from `FEATURES` on purpose, and a client must not look for it.
 
 The blocker is the vocabulary contract, not an omission. `crates/api/tests/capabilities.rs::the_published_vocabulary_is_the_sdk_vocabulary`
 asserts, in both directions, that `meta::FEATURES` is exactly `nodus_protocol::Feature::ALL`,
-and `Feature::COUNT == 72` (`sdk/crates/nodus/src/feature.rs:175`; the three retired
-recommender flags are excluded from the comparison). That enum has no `Email`
+and `Feature::COUNT == 71` (`sdk/crates/nodus/src/feature.rs:175`; the three retired
+recommender flags and the retired `media_library` are in neither list). That enum has no `Email`
 variant. Adding the name to `FEATURES` without the SDK fails the test; adding it to the SDK is
 a three-repo change (variant, per-protocol baseline answers, count assertions), not a backend
 edit. Publishing a name no client can decode would also announce a door the shell has no
@@ -132,12 +134,20 @@ The legacy recommender (`nodus-feed` / `nodus-calc`) and its three flags `feed_a
 does not advertise them, and the API mounts none of `/api/v1/feed/accounts`,
 `/api/v1/events` or `/api/v1/sync/token`: each answers `404`
 (`crates/api/tests/capabilities.rs::retired_recommender_routes_are_not_mounted`). The
-published vocabulary is 72 names: 75 prior names minus those three. The legacy feed's
+published vocabulary is 71 names: 75 prior names minus those three recommender flags and the
+retired `media_library`. The legacy feed's
 Caddy matchers (`/api/v1/feed/*`, `/api/v1/browse`, `/api/v1/events`, `/api/v1/feedback/*`,
 `/api/v1/me`, `/api/v1/sync/*`, `/s/*`) are removed from both `deploy/ct100/nodus.caddy`
 and `integration/Caddyfile`, so `/api/*` — including `/api/v1/meta`, `/api/v1/sync/ws` and
 client sync — goes to `nodus-api`. `/api/v1/nodus/events` remains **410 Gone**, "replaced
 by `/api/v1/streaming`" (`crates/api/src/nodus.rs:87`).
+
+The media library (`media_library`, `GET /api/v1/media/library` and
+`DELETE /api/v1/media/library/{id}`) is also retired: the capability is absent from
+`FEATURES`, the item path answers `404`, and the list path falls through to the ordinary
+`GET /api/v1/media/{id}` route instead of serving a listing
+(`crates/api/tests/capabilities.rs::retired_media_library_routes_are_not_mounted`). Uploads
+stay direct at `POST /api/v1/media` / `POST /api/v2/media`.
 
 `assert_meta_contract` (`integration/scripts/common.sh:252`, from `integration/scripts/up.sh:66`)
 compares the origin through Caddy, the API on its own socket, and `FEATURES` parsed out of
@@ -260,7 +270,7 @@ inside the page name.
 
 ## 6. The compile-time guard
 
-`Feature` is closed: `#[repr(u8)]` (`sdk/crates/nodus/src/feature.rs:17`), `COUNT = 72`,
+`Feature` is closed: `#[repr(u8)]` (`sdk/crates/nodus/src/feature.rs:17`), `COUNT = 71`,
 `ALL: [Self; COUNT]` with `const _: () = assert!(Feature::COUNT == Feature::ALL.len())` (`:227`).
 The twenty new names are appended after the original forty-two, so the first 42 variants keep
 their bits. Answers are a `Copy`, allocation-free `ActiveFeatures(u64)` bitset

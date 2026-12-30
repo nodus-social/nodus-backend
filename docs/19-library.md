@@ -705,7 +705,7 @@ requires `meta::FEATURES` to equal `Feature::ALL` in both directions. The propos
 Registration is the full nine-step list in `docs/16-capabilities.md`, not just an array
 append. The backend steps:
 
-1. `crates/api/src/meta.rs:38`: `FEATURES` becomes `[&str; 72]`; append `"libraries"` and
+1. `crates/api/src/meta.rs:38`: `FEATURES` becomes `[&str; 71]`; append `"libraries"` and
    `"library_progress"` with comments naming `GET /api/v1/libraries` and
    `GET /api/v1/libraries/{id}/progress`. Append, never sort: clients compare the array.
 2. `crates/api/tests/capabilities.rs:58`: a `CAPABILITIES` row per name with its probe
@@ -720,7 +720,7 @@ append. The backend steps:
    `/api/v1/libraries`, which is what the both-directions test requires.
 4. `ROUTE_SOURCES`: add `crates/api/src/libraries.rs`.
 5. The SDK change is a prerequisite, not optional: `Feature::Libraries` and
-   `Feature::LibraryProgress`, `COUNT = 72`, `ALL` in the same order as `FEATURES`,
+   `Feature::LibraryProgress`, `COUNT = 71`, `ALL` in the same order as `FEATURES`,
    `feature/wire.rs` strings, `baseline/decision.rs` rows `[false, false, false]`
    (Mastodon and Misskey have no equivalent; Nodus reads its published list, not the
    baseline), and the probe rows pinned in

@@ -24,7 +24,9 @@ use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 ///
 /// The legacy recommender (`nodus-feed`/`nodus-calc`) and its three flags
 /// (`feed_accounts`, `events`, `sync_token`) are retired pending redesign and are no
-/// longer advertised here. Every name below is answered by this API (or the shell, as
+/// longer advertised here. The media library (`media_library`, `/api/v1/media/library`) is
+/// retired too: Nodus does not offer a cloud media library, and uploads remain direct at
+/// `/api/v1/media` and `/api/v2/media`. Every name below is answered by this API (or the shell, as
 /// documented in `tests/capabilities.rs`). `tests/capabilities.rs` holds the
 /// feature-to-path table and fails when a name here stops answering or a route appears
 /// that no name covers.
@@ -35,7 +37,7 @@ use nodus_shared::{Meta, CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 /// have without losing the area's door — and a peer that serves them all must draw every
 /// one. New names are appended rather than sorted: clients compare the array, so a reorder
 /// is churn with no meaning.
-pub const FEATURES: [&str; 72] = [
+pub const FEATURES: [&str; 71] = [
     // This API's own doors, in the order they were published.
     "admin",
     "moderation",
@@ -164,10 +166,6 @@ pub const FEATURES: [&str; 72] = [
     // delivery and encryption are not built yet, so the name says "this instance can hold
     // a subscription", which is exactly what the route does today.
     "push",
-    // The media library: a listing of every picture this account uploaded, with usage for
-    // each, and a remove route for what is unused. Shipped without a name in `86618da` — a
-    // screen nobody could reach — so the web child's tab stayed hidden.
-    "media_library", // GET /api/v1/media/library; DELETE /api/v1/media/library/{id}
     // Libraries: an account's ordered, publishable reading lists. `libraries` is the
     // owner's collection (`GET /api/v1/libraries`); `library_progress` is the reader's
     // place in one library (`GET /api/v1/libraries/{id}/progress`). The second name is not

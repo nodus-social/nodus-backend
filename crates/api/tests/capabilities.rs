@@ -22,6 +22,10 @@
 //! (`feed_accounts`, `events`, `sync_token`) are retired pending redesign: they are not
 //! advertised in `/api/v1/meta`, and `retired_recommender_routes_are_not_mounted` verifies
 //! their paths answer `404` on this router.
+//!
+//! The media library (`media_library`, `GET|DELETE /api/v1/media/library`) is retired too:
+//! Nodus does not offer a cloud media library, so the name is absent from `/api/v1/meta`
+//! and `retired_media_library_routes_are_not_mounted` verifies its handlers no longer serve.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -421,11 +425,6 @@ const CAPABILITIES: &[Capability] = &[
         owner: Owner::Api,
     },
     Capability {
-        name: "media_library",
-        path: "/api/v1/media/library",
-        owner: Owner::Api,
-    },
-    Capability {
         name: "libraries",
         path: "/api/v1/libraries",
         owner: Owner::Api,
@@ -807,12 +806,32 @@ async fn retired_recommender_routes_are_not_mounted() {
 }
 
 #[tokio::test]
+async fn retired_media_library_routes_are_not_mounted() {
+    // The delete route has no fallback match, so its absence is a direct 404.
+    let (status, _) = status_and_type("/api/v1/media/library/01j00000000000000000000000").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "retired media library item route must return 404 on nodus-api"
+    );
+
+    // The list path now matches `GET /api/v1/media/{id}` with id `library`, which answers
+    // the ordinary auth refusal without a grant rather than a library listing.
+    let (status, _) = status_and_type("/api/v1/media/library").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "retired media library list route must not answer an unauthenticated listing"
+    );
+}
+
+#[tokio::test]
 async fn the_published_list_and_the_capability_table_are_the_same_set() {
     let advertised_names = advertised(&document("/api/v1/meta").await);
     assert_eq!(
         advertised_names.len(),
-        72,
-        "/api/v1/meta must answer 72 unique names: {advertised_names:?}"
+        71,
+        "/api/v1/meta must answer 71 unique names: {advertised_names:?}"
     );
     let unique: BTreeSet<String> = advertised_names.iter().cloned().collect();
     assert_eq!(
@@ -822,9 +841,10 @@ async fn the_published_list_and_the_capability_table_are_the_same_set() {
     );
     assert_eq!(
         nodus_server_api::meta::FEATURES.len(),
-        72,
-        "the published vocabulary is 72 unique names (75 prior minus the 3 retired \
-         recommender flags: `feed_accounts`, `events`, `sync_token`)"
+        71,
+        "the published vocabulary is 71 unique names (75 prior minus the 3 retired \
+         recommender flags `feed_accounts`, `events`, `sync_token` and the retired \
+         `media_library`)"
     );
     let published: BTreeSet<String> = unique;
     let tabled: BTreeSet<String> = CAPABILITIES
@@ -1315,11 +1335,6 @@ const SURFACE_GROUPS: &[SurfaceGroup] = &[
         reason: "",
     },
     SurfaceGroup {
-        prefix: "/api/v1/media/library",
-        features: &["media_library"],
-        reason: "",
-    },
-    SurfaceGroup {
         prefix: "/api/v1/libraries",
         features: &["libraries", "library_progress"],
         reason: "",
@@ -1803,7 +1818,8 @@ fn covers(prefix: &str, route: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The most specific group covering a route, so `/api/v1/media/library` wins over `/api/v1/media`.
+/// The most specific group covering a route, so `/api/v1/statuses/{id}/attendance` wins over
+/// `/api/v1/statuses`.
 fn covering_group(route: &str) -> Option<usize> {
     SURFACE_GROUPS
         .iter()

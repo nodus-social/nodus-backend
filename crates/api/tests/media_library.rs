@@ -1,13 +1,11 @@
-//! Uploaded-file management: reuse, the library read, and safe deletion.
+//! Content-addressed uploads and attachment reuse.
 //!
-//! The operator's case is the same picture uploaded twice for a side banner. The library
-//! is the repair view that makes the duplicate and its users visible without collapsing
-//! existing rows; deletion is safe because it refuses anything a status, profile, published
-//! style, library cover or scheduled post still names.
+//! The operator's case is the same picture uploaded twice for a side banner. A retry
+//! reuses a finished attachment that nothing has claimed, while a published or unfinished
+//! row is never handed back.
 
 mod support;
 
-use std::path::PathBuf;
 use std::sync::Once;
 
 use axum::body::{Body, Bytes};
@@ -23,7 +21,7 @@ use tower::ServiceExt;
 use nodus_server_core::Id;
 use nodus_server_store::media::{self, MediaRow};
 
-use support::{create_account, create_status, create_token, run_db_test};
+use support::{create_account, create_token, run_db_test};
 
 static MEDIA_ENV: Once = Once::new();
 
@@ -49,10 +47,6 @@ fn init_media_env() {
         std::env::remove_var("NODUS_MEDIA_CLUSTER_URL");
         std::env::remove_var("NODUS_MEDIA_CLUSTER_TOKEN");
     });
-}
-
-fn media_dir() -> PathBuf {
-    PathBuf::from(std::env::var("NODUS_MEDIA_DIR").expect("media dir"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -128,21 +122,6 @@ async fn post_status(app: &Router, token: &str, media_ids: &[&str]) -> (StatusCo
     (status, serde_json::from_slice(&bytes).expect("json body"))
 }
 
-async fn library(app: &Router, token: &str) -> Value {
-    let (status, bytes) = answer(
-        app,
-        Request::builder()
-            .method("GET")
-            .uri("/api/v1/media/library")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("library request"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    serde_json::from_slice(&bytes).expect("json body")
-}
-
 /// The upload route answers while the row is still `pending` and finishes processing in
 /// the background. A non-pending row is the state the operator's second upload sees, so
 /// the reuse cases wait for it instead of racing the worker.
@@ -160,29 +139,6 @@ async fn wait_until_processed(pool: &PgPool, id: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("media {id} never left pending");
-}
-
-fn item<'a>(library: &'a Value, id: &str) -> &'a Value {
-    library["media"]
-        .as_array()
-        .expect("media array")
-        .iter()
-        .find(|item| item["id"] == id)
-        .expect("item in library")
-}
-
-async fn delete(app: &Router, token: &str, id: &str) -> (StatusCode, String) {
-    let (status, bytes) = answer(
-        app,
-        Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/v1/media/library/{id}"))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("delete request"),
-    )
-    .await;
-    (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Inserts a row directly, for states the upload route never leaves behind (a stuck
@@ -239,10 +195,6 @@ async fn the_same_bytes_from_one_account_reuse_the_attachment() {
         assert_eq!(second_status, StatusCode::OK);
         assert_eq!(second["id"], id);
         assert_eq!(second["url"], first["url"]);
-
-        let library = library(&app, &token).await;
-        assert_eq!(library["media"].as_array().expect("media").len(), 1);
-        assert!(library["media"][0]["duplicate_of"].is_null());
     })
     .await;
 }
@@ -323,12 +275,6 @@ async fn a_published_attachment_is_never_reused() {
             fresh.status_id.is_none(),
             "an upload hands back an unattached row: {fresh:?}"
         );
-
-        // The library still shows the earlier picture and reports the new row as its
-        // duplicate; nothing collapsed the two rows.
-        let library = library(&app, &token).await;
-        assert_eq!(item(&library, &first_id)["duplicate_of"], Value::Null);
-        assert_eq!(item(&library, &second_id)["duplicate_of"], first_id);
     })
     .await;
 }
@@ -382,24 +328,6 @@ async fn the_same_bytes_from_two_accounts_are_not_reused() {
         let first_id = first["id"].as_str().expect("id");
         let second_id = second["id"].as_str().expect("id");
         assert_ne!(first_id, second_id);
-
-        assert_eq!(
-            library(&app, &first_token).await["media"]
-                .as_array()
-                .expect("media")
-                .len(),
-            1
-        );
-        assert_eq!(
-            library(&app, &second_token).await["media"]
-                .as_array()
-                .expect("media")
-                .len(),
-            1
-        );
-
-        let (status, body) = delete(&app, &second_token, first_id).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     })
     .await;
 }
@@ -430,9 +358,6 @@ async fn a_different_description_on_reuse_is_refused() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(again["id"], id);
         assert_eq!(again["description"], "one");
-
-        let library = library(&app, &token).await;
-        assert_eq!(item(&library, &id)["description"], "one");
     })
     .await;
 }
@@ -479,170 +404,6 @@ async fn a_pending_row_is_not_reused() {
         assert_eq!(status, StatusCode::OK);
         let uploaded_id = uploaded["id"].as_str().expect("id").to_owned();
         assert_ne!(uploaded_id, pending_id);
-
-        let library = library(&app, &token).await;
-        let items = library["media"].as_array().expect("media");
-        assert_eq!(items.len(), 2);
-        assert_eq!(item(&library, &uploaded_id)["duplicate_of"], pending_id);
-        assert!(item(&library, &pending_id)["duplicate_of"].is_null());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn the_library_reports_a_status_as_the_user() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "status").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-        let (_, uploaded) = upload(&app, &token, None).await;
-        let id = uploaded["id"].as_str().expect("id").to_owned();
-        let status_id = create_status(&pool, &account, "with a picture", "public", &[], &[]).await;
-        media::attach(&pool, std::slice::from_ref(&id), &account, &status_id)
-            .await
-            .expect("attach media");
-
-        let library = library(&app, &token).await;
-        let row = item(&library, &id);
-        assert_eq!(row["usage"], "status");
-        assert_eq!(row["usage_id"], status_id);
-
-        let (status, body) = delete(&app, &token, &id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains(&status_id), "{body}");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn the_library_reports_a_library_cover_and_refuses_to_delete_it() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "cover").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-        let id = insert_row(&pool, &account, &hex(TINY_PNG), "ready").await;
-        let library_id = Id::new().to_string();
-        sqlx::query(
-            "INSERT INTO library (id, account_id, slug, name, format, cover_media_id) \
-             VALUES ($1, $2, 'reads', 'Reads', 'comic', $3)",
-        )
-        .bind(&library_id)
-        .bind(&account)
-        .bind(&id)
-        .execute(&pool)
-        .await
-        .expect("insert library cover");
-
-        let library = library(&app, &token).await;
-        assert_eq!(item(&library, &id)["usage"], "library");
-        assert_eq!(item(&library, &id)["usage_id"], library_id);
-
-        let (status, body) = delete(&app, &token, &id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains(&library_id), "{body}");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn the_library_reports_a_published_style_and_refuses_to_delete_it() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "style").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-        let (_, uploaded) = upload(&app, &token, None).await;
-        let id = uploaded["id"].as_str().expect("id").to_owned();
-
-        let (status, bytes) = answer(
-            &app,
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/style/public")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "top": {
-                            "slots": [
-                                { "url": "https://social.test/media/top", "media_id": id }
-                            ]
-                        }
-                    })
-                    .to_string(),
-                ))
-                .expect("style request"),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-
-        let library = library(&app, &token).await;
-        assert_eq!(item(&library, &id)["usage"], "style");
-        assert!(item(&library, &id)["usage_id"].is_null());
-
-        let (status, body) = delete(&app, &token, &id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains("published style"), "{body}");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn deleting_a_profile_picture_is_refused() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "profile").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-        let id = insert_row(&pool, &account, &hex(TINY_PNG), "ready").await;
-        sqlx::query("UPDATE account SET avatar_ref = $1 WHERE id = $2")
-            .bind(format!("{id}/avatar"))
-            .bind(&account)
-            .execute(&pool)
-            .await
-            .expect("set avatar");
-
-        // A profile is not one of the four usage kinds, so the row reads as unused; the
-        // refusal is what keeps the avatar from pointing at a deleted row.
-        assert_eq!(item(&library(&app, &token).await, &id)["usage"], "none");
-        let (status, body) = delete(&app, &token, &id).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body.contains("avatar"), "{body}");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn deleting_an_orphan_removes_the_row_and_the_blob() {
-    init_media_env();
-    run_db_test(|store, app| async move {
-        let pool = store.pool().clone();
-        let account = create_account(&pool, "orphan").await;
-        let token = create_token(&pool, &account, &["write", "read"]).await;
-        let digest = hex(TINY_PNG);
-        let id = insert_row(&pool, &account, &digest, "ready").await;
-        let blob = media_dir().join(&digest);
-        std::fs::write(&blob, TINY_PNG).expect("write blob");
-        assert!(blob.exists());
-
-        assert_eq!(item(&library(&app, &token).await, &id)["usage"], "none");
-        let (status, body) = delete(&app, &token, &id).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        assert!(!blob.exists(), "the blob should be unlinked");
-        assert_eq!(
-            library(&app, &token).await["media"]
-                .as_array()
-                .expect("media")
-                .len(),
-            0
-        );
     })
     .await;
 }

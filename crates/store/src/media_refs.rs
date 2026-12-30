@@ -1,8 +1,7 @@
 //! Who still names an uploaded media row, and which old uploads nothing names.
 //!
-//! Every live holder is checked here once so the prune worker, the library's delete refusal
-//! and the library's usage report cannot disagree about whether a picture is still in use.
-//! The references are:
+//! Every live holder is checked here once so the prune worker cannot mistake a picture
+//! still in use for an orphan. The references are:
 //!
 //! - a live status (`status.deleted_at IS NULL`);
 //! - an account's profile picture or header (`<media id>/<layer>` in `avatar_ref` /
@@ -27,8 +26,7 @@ use sqlx::{FromRow, PgConnection, PgPool};
 
 /// Every reference currently holding one media row.
 ///
-/// An all-empty value means the upload is unreferenced and may be pruned by the worker or
-/// deleted from the media library.
+/// An all-empty value means the upload is unreferenced and may be pruned by the worker.
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each bool is one independent kind of live reference"
@@ -84,8 +82,8 @@ pub(crate) fn card_references_media(card_alias: &str, media_expr: &str) -> Strin
 
 /// The shared reference projection used by every query below.
 ///
-/// One definition keeps the prune predicate and the library's detail lookup from drifting:
-/// both select these aliases against `media_attachment m`.
+/// One definition keeps the prune predicate and the reference lookups from drifting: both
+/// select these aliases against `media_attachment m`.
 fn reference_columns() -> String {
     let live_card = card_references_media("slp", "m.id");
     let live_url_card = card_references_media("lpu", "m.id");
