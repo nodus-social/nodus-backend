@@ -422,19 +422,47 @@ pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) ->
         tracing::debug!(media = %row.id, %url, header_ct = ?header_ct, "rejected unsupported federated attachment type");
         return false;
     };
-    let digest = hex_lower(&Sha256::digest(&bytes));
-    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let media_root = crate::media::storage_dir();
-    if let Err(error) = write_blob_atomically(&media_root, &digest, &bytes).await {
+    let variant_dir = crate::media::variants_dir();
+    promote_fetched_attachment(
+        pool,
+        row,
+        url,
+        &bytes,
+        &content_type,
+        &media_root,
+        &variant_dir,
+    )
+    .await
+}
+
+/// Writes fetched bytes, promotes the remote row to `remote = false`, and renders the
+/// post attachment's preview and compressed variants when its dimensions are known.
+///
+/// Variant rendering is best-effort after promotion: a renderer error is logged and the
+/// original stays servable through the existing variant fallback.
+#[allow(clippy::too_many_arguments)]
+async fn promote_fetched_attachment(
+    pool: &PgPool,
+    row: &MediaRow,
+    url: &str,
+    bytes: &[u8],
+    content_type: &str,
+    media_root: &Path,
+    variant_dir: &Path,
+) -> bool {
+    let digest = hex_lower(&Sha256::digest(bytes));
+    let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    if let Err(error) = write_blob_atomically(media_root, &digest, bytes).await {
         tracing::warn!(%error, media = %row.id, %digest, "could not write federated attachment blob");
         return false;
     }
-    let preview = crate::media_preview::compute_preview(&content_type, bytes).await;
-    let width = preview
+    let preview = crate::media_preview::compute_preview(content_type, bytes.to_vec()).await;
+    let preview_width = preview
         .as_ref()
         .and_then(|p| i32::try_from(p.width).ok())
         .filter(|w| *w > 0);
-    let height = preview
+    let preview_height = preview
         .as_ref()
         .and_then(|p| i32::try_from(p.height).ok())
         .filter(|h| *h > 0);
@@ -444,10 +472,10 @@ pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) ->
         pool,
         &row.id,
         &digest,
-        &content_type,
+        content_type,
         size,
-        width,
-        height,
+        preview_width,
+        preview_height,
         blurhash,
     )
     .await
@@ -463,7 +491,91 @@ pub(crate) async fn federate_attachment_row(state: &AppState, row: &MediaRow) ->
         }
     }
     let _ = media::record_federated_media_source(pool, url, &row.id).await;
+
+    let trimmed = content_type.split(';').next().unwrap_or_default().trim();
+    let renderable = trimmed.starts_with("image/") || trimmed.starts_with("video/");
+    if !renderable || row.status_id.is_none() {
+        return true;
+    }
+    let source = media_root.join(&digest);
+    let dimensions = attachment_variant_dimensions(
+        trimmed,
+        bytes,
+        &source,
+        preview_width,
+        preview_height,
+        row.width,
+        row.height,
+    )
+    .await;
+    if let Some((width, height)) = dimensions {
+        if let Err(error) = crate::media::render_attachment_variants(
+            pool,
+            &row.id,
+            &source,
+            &digest,
+            trimmed,
+            width,
+            height,
+            variant_dir,
+        )
+        .await
+        {
+            tracing::warn!(
+                %error,
+                media = %row.id,
+                %digest,
+                "could not render federated attachment variants"
+            );
+        }
+    } else {
+        tracing::warn!(
+            media = %row.id,
+            %content_type,
+            "skipping federated attachment variants: dimensions are unknown"
+        );
+    }
     true
+}
+
+/// Resolves the positive dimensions a variant plan needs, preferring the decoded preview
+/// and falling back to peer metadata and then a probe of the stored bytes.
+#[allow(clippy::too_many_arguments)]
+async fn attachment_variant_dimensions(
+    content_type: &str,
+    bytes: &[u8],
+    source: &Path,
+    preview_width: Option<i32>,
+    preview_height: Option<i32>,
+    row_width: Option<i32>,
+    row_height: Option<i32>,
+) -> Option<(u32, u32)> {
+    let mut width = preview_width.or_else(|| row_width.filter(|width| *width > 0));
+    let mut height = preview_height.or_else(|| row_height.filter(|height| *height > 0));
+    if width.is_none() || height.is_none() {
+        if content_type.starts_with("image/") {
+            if let Some((probed_width, probed_height)) =
+                nodus_server_media::process::image_dimensions(bytes)
+            {
+                width = width.or_else(|| i32::try_from(probed_width).ok().filter(|w| *w > 0));
+                height = height.or_else(|| i32::try_from(probed_height).ok().filter(|h| *h > 0));
+            }
+        } else if content_type.starts_with("video/") {
+            if let Some((probed_width, probed_height)) =
+                nodus_server_media::process::video_dimensions(source).await
+            {
+                width = width.or_else(|| i32::try_from(probed_width).ok().filter(|w| *w > 0));
+                height = height.or_else(|| i32::try_from(probed_height).ok().filter(|h| *h > 0));
+            }
+        }
+    }
+    let width = width
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)?;
+    let height = height
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)?;
+    Some((width, height))
 }
 
 /// Summary of assets federated for one account.
@@ -1087,7 +1199,31 @@ pub(crate) async fn federate_preview_image_fields(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use nodus_server_store::accounts::{self, NewAccount};
+
     use super::*;
+
+    fn test_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let value = ((x
+                .wrapping_mul(31)
+                .wrapping_add(y.wrapping_mul(17))
+                .wrapping_add(x.wrapping_mul(y)))
+                & 0xFF) as u8;
+            image::Rgb([
+                value,
+                value.wrapping_mul(3).wrapping_add((x & 0xFF) as u8),
+                (y & 0xFF) as u8,
+            ])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        png.into_inner()
+    }
 
     fn test_instance() -> InstanceConfig {
         InstanceConfig {
@@ -1167,5 +1303,96 @@ mod tests {
             validate_media_type(Some("application/octet-stream"), b"<html>"),
             None
         );
+    }
+
+    #[sqlx::test(migrations = "../store/migrations")]
+    async fn promoted_federated_attachment_gets_preview_and_compressed_variants(pool: PgPool) {
+        let dir = std::env::temp_dir().join(format!("nodus-api-federated-variants-{}", Id::new()));
+        let media_root = dir.join("media");
+        let variant_dir = dir.join("variants");
+        tokio::fs::create_dir_all(&variant_dir).await.unwrap();
+
+        let account = accounts::insert(
+            &pool,
+            &NewAccount {
+                username: &format!("fedvariants_{}", Id::new()),
+                display_name: "Federated Variants",
+                note: "",
+                bot: false,
+                locked: false,
+            },
+        )
+        .await
+        .unwrap();
+        let status_id = Id::new().to_string();
+        sqlx::query("INSERT INTO status (id, account_id, visibility) VALUES ($1, $2, 'public')")
+            .bind(&status_id)
+            .bind(&account.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let url = "https://remote.example/pic.png";
+        media::replace_remote(
+            &pool,
+            &status_id,
+            &account.id,
+            false,
+            &[media::RemoteAttachment {
+                url,
+                content_type: "image/png".to_owned(),
+                description: "",
+                width: None,
+                height: None,
+                blurhash: None,
+                sensitive: false,
+            }],
+        )
+        .await
+        .unwrap();
+        let remote = media::by_status(&pool, &status_id)
+            .await
+            .unwrap()
+            .pop()
+            .expect("remote placeholder row");
+        assert!(remote.remote);
+
+        let bytes = test_png(800, 600);
+        let promoted = promote_fetched_attachment(
+            &pool,
+            &remote,
+            url,
+            &bytes,
+            "image/png",
+            &media_root,
+            &variant_dir,
+        )
+        .await;
+        assert!(promoted, "promotion should succeed");
+
+        let row = media::by_id(&pool, &remote.id)
+            .await
+            .unwrap()
+            .expect("promoted row");
+        assert!(!row.remote);
+        assert_eq!((row.width, row.height), (Some(800), Some(600)));
+
+        let variants = media::variants(&pool, &row.id).await.unwrap();
+        assert_eq!(variants.len(), 2, "only preview and compressed for remote");
+        let preview = variants
+            .iter()
+            .find(|variant| variant.layer == "preview")
+            .expect("preview variant row");
+        let compressed = variants
+            .iter()
+            .find(|variant| variant.layer == "compressed")
+            .expect("compressed variant row");
+        assert_ne!(preview.digest, compressed.digest);
+        assert_ne!(preview.digest, row.digest);
+        assert_ne!(compressed.digest, row.digest);
+        assert!(variant_dir.join(&preview.digest).exists());
+        assert!(variant_dir.join(&compressed.digest).exists());
+        assert!(media_root.join(&row.digest).exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

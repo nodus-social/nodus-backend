@@ -54,7 +54,7 @@ pub(crate) fn storage_dir() -> PathBuf {
 }
 
 /// Where generated variants are kept, beside the originals unless the deployment separates them.
-fn variants_dir() -> PathBuf {
+pub(crate) fn variants_dir() -> PathBuf {
     std::env::var_os("NODUS_MEDIA_VARIANTS_DIR")
         .map_or_else(|| storage_dir().join("variants"), PathBuf::from)
 }
@@ -621,74 +621,26 @@ async fn process_upload_in(
         tracing::error!(%error, %id, "could not mark media processing");
         return UploadOutcome::Failed(error.to_string());
     }
-    let policy = CachePolicy::default();
     let mut rows = Vec::new();
     let total = plan.len().max(1);
     for (index, spec) in plan.iter().enumerate() {
         if spec.layer == Layer::Lossless && !lossless {
             continue;
         }
-        match nodus_server_media::process::render_one(&source, kind, spec).await {
-            Ok(rendered) => {
-                let digest = hex(&Sha256::digest(&rendered.bytes));
-                let dimensions = nodus_server_media::process::image_dimensions(&rendered.bytes);
-                let path = variant_dir.join(&digest);
-                if let Err(error) = tokio::fs::write(&path, &rendered.bytes).await {
-                    return UploadOutcome::Failed(error.to_string());
-                }
-                if spec.layer == Layer::Preview && rendered.content_type.starts_with("image/") {
-                    match nodus_server_media::blurhash(&rendered.bytes) {
-                        Ok(preview) => {
-                            if let Err(error) = media::fill_preview_missing(
-                                &pool,
-                                &id,
-                                Some(&preview.blurhash),
-                                i32::try_from(preview.width).ok(),
-                                i32::try_from(preview.height).ok(),
-                            )
-                            .await
-                            {
-                                tracing::debug!(
-                                    %error,
-                                    %id,
-                                    "could not fill missing preview metadata"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                %error,
-                                %id,
-                                "could not compute blurhash for preview variant"
-                            );
-                        }
-                    }
-                }
-                rows.push(VariantRow {
-                    media_id: id.clone(),
-                    layer: spec.layer.as_str().to_owned(),
-                    max_edge: i64::from(spec.max_edge),
-                    object_key: nodus_server_media::object_key(&source_digest, &digest, spec.layer),
-                    content_type: if spec.layer == Layer::Lossless {
-                        source_content_type.clone()
-                    } else {
-                        rendered.content_type.to_owned()
-                    },
-                    digest,
-                    size: i64::try_from(rendered.bytes.len()).unwrap_or(i64::MAX),
-                    width: dimensions.and_then(|(width, _)| i32::try_from(width).ok()),
-                    height: dimensions.and_then(|(_, height)| i32::try_from(height).ok()),
-                    expires_at: expires_in(policy, spec).and_then(|ttl| {
-                        chrono::Duration::from_std(ttl)
-                            .ok()
-                            .map(|ttl| Utc::now() + ttl)
-                    }),
-                    created_at: Utc::now(),
-                });
-            }
-            Err(error) => {
-                return UploadOutcome::Failed(error.to_string());
-            }
+        match render_variant_row(
+            &pool,
+            &id,
+            &source,
+            &source_digest,
+            &source_content_type,
+            kind,
+            spec,
+            variant_dir,
+        )
+        .await
+        {
+            Ok(row) => rows.push(row),
+            Err(error) => return UploadOutcome::Failed(error),
         }
         let progress = i16::try_from((index + 1) * 95 / total).unwrap_or(95);
         let _ = media::set_processing(&pool, &id, "processing", progress, None).await;
@@ -697,6 +649,152 @@ async fn process_upload_in(
         return UploadOutcome::Failed(error.to_string());
     }
     UploadOutcome::Ready
+}
+
+/// Renders one planned variant, stores its bytes under the content digest and returns its
+/// catalogue row.
+#[allow(clippy::too_many_arguments)]
+async fn render_variant_row(
+    pool: &PgPool,
+    id: &str,
+    source: &std::path::Path,
+    source_digest: &str,
+    source_content_type: &str,
+    kind: Kind,
+    spec: &VariantSpec,
+    variant_dir: &std::path::Path,
+) -> Result<VariantRow, String> {
+    let rendered = nodus_server_media::process::render_one(source, kind, spec)
+        .await
+        .map_err(|error| error.to_string())?;
+    let digest = hex(&Sha256::digest(&rendered.bytes));
+    let dimensions = nodus_server_media::process::image_dimensions(&rendered.bytes);
+    write_variant_file(variant_dir, &digest, &rendered.bytes).await?;
+    if spec.layer == Layer::Preview && rendered.content_type.starts_with("image/") {
+        match nodus_server_media::blurhash(&rendered.bytes) {
+            Ok(preview) => {
+                if let Err(error) = media::fill_preview_missing(
+                    pool,
+                    id,
+                    Some(&preview.blurhash),
+                    i32::try_from(preview.width).ok(),
+                    i32::try_from(preview.height).ok(),
+                )
+                .await
+                {
+                    tracing::debug!(%error, %id, "could not fill missing preview metadata");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, %id, "could not compute blurhash for preview variant");
+            }
+        }
+    }
+    let policy = CachePolicy::default();
+    Ok(VariantRow {
+        media_id: id.to_owned(),
+        layer: spec.layer.as_str().to_owned(),
+        max_edge: i64::from(spec.max_edge),
+        object_key: nodus_server_media::object_key(source_digest, &digest, spec.layer),
+        content_type: if spec.layer == Layer::Lossless {
+            source_content_type.to_owned()
+        } else {
+            rendered.content_type.to_owned()
+        },
+        digest,
+        size: i64::try_from(rendered.bytes.len()).unwrap_or(i64::MAX),
+        width: dimensions.and_then(|(width, _)| i32::try_from(width).ok()),
+        height: dimensions.and_then(|(_, height)| i32::try_from(height).ok()),
+        expires_at: expires_in(policy, spec).and_then(|ttl| {
+            chrono::Duration::from_std(ttl)
+                .ok()
+                .map(|ttl| Utc::now() + ttl)
+        }),
+        created_at: Utc::now(),
+    })
+}
+
+/// Writes one content-addressed variant file atomically, tolerating an existing copy.
+async fn write_variant_file(
+    variant_dir: &std::path::Path,
+    digest: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    tokio::fs::create_dir_all(variant_dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let target = variant_dir.join(digest);
+    if tokio::fs::metadata(&target).await.is_ok() {
+        return Ok(());
+    }
+    let staged = variant_dir.join(format!(".{digest}.{}.part", Id::new()));
+    if let Err(error) = tokio::fs::write(&staged, bytes).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error.to_string());
+    }
+    if let Err(error) = tokio::fs::rename(&staged, &target).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+/// Renders and persists the preview and compressed variants for a post attachment that
+/// did not go through the upload pipeline.
+///
+/// Federated attachments are promoted with only an original blob and catalogue row, and
+/// older rows may still lack variants. Remote media has no lossless opt-in, so only
+/// `Preview` and `Compressed` are planned. Callers only pass post attachments
+/// (`status_id` is set), because replacing variants clears every layer for the id and
+/// profile layers are managed separately.
+/// `variant_dir` is normally [`variants_dir`]; taking it explicitly keeps tests and
+/// callers with a separate directory independent of process-wide environment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_attachment_variants(
+    pool: &PgPool,
+    media_id: &str,
+    source: &std::path::Path,
+    source_digest: &str,
+    content_type: &str,
+    width: u32,
+    height: u32,
+    variant_dir: &std::path::Path,
+) -> Result<(), String> {
+    let trimmed = content_type.split(';').next().unwrap_or_default().trim();
+    if !(trimmed.starts_with("image/") || trimmed.starts_with("video/")) {
+        return Ok(());
+    }
+    if width == 0 || height == 0 {
+        return Err("attachment dimensions are unknown".to_owned());
+    }
+    let kind = Kind::from_content_type(content_type);
+    let plan = plan_with_permissions(kind, width, height, false, LosslessPermissions::none())
+        .map_err(|error| error.to_string())?;
+    let mut rows = Vec::with_capacity(plan.len());
+    for spec in &plan {
+        if spec.layer == Layer::Lossless {
+            continue;
+        }
+        rows.push(
+            render_variant_row(
+                pool,
+                media_id,
+                source,
+                source_digest,
+                content_type,
+                kind,
+                spec,
+                variant_dir,
+            )
+            .await?,
+        );
+    }
+    if rows.is_empty() {
+        return Err("no preview or compressed variant was planned".to_owned());
+    }
+    media::replace_variants(pool, media_id, &rows)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Which profile picture a media id was chosen for.
@@ -1052,9 +1150,145 @@ async fn release_digest(state: &AppState, digest: &str) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::sync::Arc;
 
     use nodus_server_store::accounts::{self, NewAccount};
+
+    fn test_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let value = ((x
+                .wrapping_mul(31)
+                .wrapping_add(y.wrapping_mul(17))
+                .wrapping_add(x.wrapping_mul(y)))
+                & 0xFF) as u8;
+            image::Rgb([
+                value,
+                value.wrapping_mul(3).wrapping_add((x & 0xFF) as u8),
+                (y & 0xFF) as u8,
+            ])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        png.into_inner()
+    }
+
+    #[sqlx::test(migrations = "../store/migrations")]
+    async fn render_attachment_variants_renders_distinct_preview_and_compressed(pool: PgPool) {
+        let dir = std::env::temp_dir().join(format!("nodus-api-variants-test-{}", Id::new()));
+        let media_root = dir.join("media");
+        let variant_dir = dir.join("variants");
+        tokio::fs::create_dir_all(&media_root).await.unwrap();
+
+        let bytes = test_png(1600, 1200);
+        let source_digest = hex(&Sha256::digest(&bytes));
+        let source = media_root.join(&source_digest);
+        tokio::fs::write(&source, &bytes).await.unwrap();
+
+        let account = accounts::insert(
+            &pool,
+            &NewAccount {
+                username: &format!("variants_{}", Id::new()),
+                display_name: "Variants Test",
+                note: "",
+                bot: false,
+                locked: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let media_id = Id::new().to_string();
+        media::insert(
+            &pool,
+            &MediaRow {
+                id: media_id.clone(),
+                account_id: account.id.clone(),
+                status_id: None,
+                digest: source_digest.clone(),
+                content_type: "image/png".to_owned(),
+                size: i64::try_from(bytes.len()).unwrap(),
+                width: Some(1600),
+                height: Some(1200),
+                blurhash: None,
+                description: String::new(),
+                sensitive: false,
+                lossless: false,
+                processing_state: "ready".to_owned(),
+                processing_progress: 100,
+                processing_error: None,
+                original_pruned: false,
+                remote: false,
+                content_hash: None,
+                perceptual_hash: None,
+                quarantine_state: "none".to_owned(),
+                quarantine_set: None,
+                remote_url: None,
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+        render_attachment_variants(
+            &pool,
+            &media_id,
+            &source,
+            &source_digest,
+            "image/png",
+            1600,
+            1200,
+            &variant_dir,
+        )
+        .await
+        .expect("render attachment variants");
+
+        let variants = media::variants(&pool, &media_id).await.unwrap();
+        assert_eq!(variants.len(), 2, "no lossless layer for a post attachment");
+        let preview = variants
+            .iter()
+            .find(|variant| variant.layer == "preview")
+            .expect("preview variant row");
+        let compressed = variants
+            .iter()
+            .find(|variant| variant.layer == "compressed")
+            .expect("compressed variant row");
+        assert_ne!(preview.digest, compressed.digest);
+        assert_ne!(preview.digest, source_digest);
+        assert_ne!(compressed.digest, source_digest);
+
+        let preview_bytes = tokio::fs::read(variant_dir.join(&preview.digest))
+            .await
+            .unwrap();
+        let compressed_bytes = tokio::fs::read(variant_dir.join(&compressed.digest))
+            .await
+            .unwrap();
+        assert_ne!(preview_bytes, compressed_bytes);
+        assert!(
+            preview_bytes.len() < compressed_bytes.len(),
+            "preview should be smaller than compressed: {} vs {}",
+            preview_bytes.len(),
+            compressed_bytes.len()
+        );
+        assert!(
+            compressed_bytes.len() < bytes.len(),
+            "compressed should be smaller than the original: {} vs {}",
+            compressed_bytes.len(),
+            bytes.len()
+        );
+        assert_eq!(
+            nodus_server_media::process::image_dimensions(&preview_bytes),
+            Some((1280, 960))
+        );
+        assert_eq!(
+            nodus_server_media::process::image_dimensions(&compressed_bytes),
+            Some((1600, 1200))
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 
     #[sqlx::test(migrations = "../store/migrations")]
     async fn process_upload_succeeds_for_720p_video_with_multiple_compressed_renditions(

@@ -7,6 +7,7 @@
 //! all surfaces.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,13 @@ const INCREMENTAL_STATUS_BATCH: i64 = 24;
 const INCREMENTAL_EMOJI_BATCH: i64 = 12;
 const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
 const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
+/// Attachment variant backfill runs on its own clock so local re-encoding never delays
+/// the remote federation sweep.
+const VARIANT_BACKFILL_STARTUP_DELAY: Duration = Duration::from_secs(30);
+const VARIANT_BACKFILL_INTERVAL: Duration = Duration::from_secs(15);
+const VARIANT_BACKFILL_BATCH: i64 = 16;
+const VARIANT_BACKFILL_CONCURRENCY: usize = 2;
+const VARIANT_BACKFILL_FAILURE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// A row that keeps failing is retried on schedule this many times before the sweep lets
 /// the cursor move past it until the next full pass.
 const INCREMENTAL_MAX_FAILURE_ATTEMPTS: u32 = 3;
@@ -44,6 +52,8 @@ const INCREMENTAL_MAX_FAILURE_ATTEMPTS: u32 = 3;
 const INCREMENTAL_RETRY_CAP: usize = 4096;
 /// Cross-replica PostgreSQL advisory lock for one incremental sweep tick.
 const MEDIA_SWEEP_LOCK_KEY: i64 = 0x6E6F_6475_7365_7770;
+/// Cross-replica PostgreSQL advisory lock for one variant backfill tick.
+const VARIANT_BACKFILL_LOCK_KEY: i64 = 0x6E6F_6475_7376_6172;
 
 static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
@@ -1300,12 +1310,13 @@ async fn recompute_account_row(
 ///
 /// The lock is transaction-scoped, so committing or rolling back the returned transaction
 /// releases it without leaking a session lock back into the connection pool.
-async fn try_acquire_sweep_lock(
+async fn try_acquire_advisory_lock(
     pool: &sqlx::PgPool,
+    key: i64,
 ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(MEDIA_SWEEP_LOCK_KEY)
+        .bind(key)
         .fetch_one(&mut *tx)
         .await?;
     if acquired {
@@ -1313,6 +1324,280 @@ async fn try_acquire_sweep_lock(
     } else {
         tx.rollback().await?;
         Ok(None)
+    }
+}
+
+async fn try_acquire_sweep_lock(
+    pool: &sqlx::PgPool,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, sqlx::Error> {
+    try_acquire_advisory_lock(pool, MEDIA_SWEEP_LOCK_KEY).await
+}
+
+/// Local post attachments with no preview variant. Selecting on the long-lived preview
+/// layer keeps completed attachments out of every pass and avoids re-encoding the
+/// short-lived compressed layer after it expires.
+const MISSING_VARIANT_ATTACHMENTS_SQL: &str =
+    "SELECT m.id, m.digest, m.content_type, m.width, m.height \
+     FROM media_attachment m \
+     WHERE m.remote = false \
+       AND m.status_id IS NOT NULL \
+       AND m.quarantine_state <> 'quarantined' \
+       AND (m.content_type LIKE 'image/%' OR m.content_type LIKE 'video/%') \
+       AND ($1::text IS NULL OR m.id > $1) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM media_variant v \
+            WHERE v.media_id = m.id AND v.layer = 'preview' \
+       ) \
+     ORDER BY m.id ASC \
+     LIMIT $2";
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct VariantBackfillRow {
+    id: String,
+    digest: String,
+    content_type: String,
+    width: Option<i32>,
+    height: Option<i32>,
+}
+
+#[derive(Default)]
+struct VariantBackfillState {
+    cursor: Option<String>,
+    cooldown: HashMap<String, Instant>,
+}
+
+impl VariantBackfillState {
+    fn prune_cooldown(&mut self) {
+        self.cooldown
+            .retain(|_, at| at.elapsed() < VARIANT_BACKFILL_FAILURE_COOLDOWN);
+        if self.cooldown.len() > INCREMENTAL_RECENT_CAP {
+            let half = VARIANT_BACKFILL_FAILURE_COOLDOWN / 2;
+            self.cooldown.retain(|_, at| at.elapsed() < half);
+        }
+    }
+
+    fn cooling(&mut self, id: &str) -> bool {
+        self.prune_cooldown();
+        self.cooldown.contains_key(id)
+    }
+
+    fn cool(&mut self, id: &str) {
+        self.prune_cooldown();
+        self.cooldown.insert(id.to_owned(), Instant::now());
+    }
+}
+
+async fn list_missing_variant_attachments(
+    pool: &sqlx::PgPool,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<VariantBackfillRow>, sqlx::Error> {
+    sqlx::query_as::<_, VariantBackfillRow>(MISSING_VARIANT_ATTACHMENTS_SQL)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+async fn backfill_attachment_variants_tick(
+    pool: &sqlx::PgPool,
+    sweep: &mut VariantBackfillState,
+    media_root: &Path,
+    variant_dir: &Path,
+) -> usize {
+    let rows = match list_missing_variant_attachments(
+        pool,
+        sweep.cursor.as_deref(),
+        VARIANT_BACKFILL_BATCH,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "could not list attachments missing variants");
+            return 0;
+        }
+    };
+    if rows.is_empty() {
+        sweep.cursor = None;
+        return 0;
+    }
+    let page_len = rows.len();
+    let last_id = rows.last().map(|row| row.id.clone());
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        if sweep.cooling(&row.id) {
+            continue;
+        }
+        pending.push(row);
+    }
+    sweep.cursor = if page_len < usize::try_from(VARIANT_BACKFILL_BATCH).unwrap_or(usize::MAX) {
+        None
+    } else {
+        last_id
+    };
+    if pending.is_empty() {
+        return 0;
+    }
+
+    let sem = Arc::new(Semaphore::new(VARIANT_BACKFILL_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for row in pending {
+        let pool = pool.clone();
+        let media_root = media_root.to_path_buf();
+        let variant_dir = variant_dir.to_path_buf();
+        let sem = Arc::clone(&sem);
+        let row_id = row.id.clone();
+        tasks.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return (row_id, false);
+            };
+            let rendered = render_backfill_row(&pool, &row, &media_root, &variant_dir).await;
+            (row_id, rendered)
+        });
+    }
+    let mut rendered = 0usize;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((_, true)) => rendered += 1,
+            Ok((id, false)) => {
+                tracing::debug!(media = %id, "attachment variant backfill failed; cooling down");
+                sweep.cool(&id);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "attachment variant backfill task failed");
+            }
+        }
+    }
+    rendered
+}
+
+fn positive_dimension(value: Option<i32>) -> Option<u32> {
+    value
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+async fn backfill_dimensions(row: &VariantBackfillRow, source: &Path) -> Option<(u32, u32)> {
+    let width = positive_dimension(row.width);
+    let height = positive_dimension(row.height);
+    if let (Some(width), Some(height)) = (width, height) {
+        return Some((width, height));
+    }
+    let trimmed = row
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let probed = if trimmed.starts_with("video/") {
+        nodus_server_media::process::video_dimensions(source).await
+    } else if trimmed.starts_with("image/") {
+        match tokio::fs::read(source).await {
+            Ok(bytes) => match nodus_server_media::process::image_dimensions(&bytes) {
+                Some(dimensions) => Some(dimensions),
+                None => nodus_server_media::process::video_thumbnail_preview(source)
+                    .await
+                    .ok()
+                    .map(|preview| (preview.width, preview.height)),
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    match probed {
+        Some((probed_width, probed_height)) if probed_width > 0 && probed_height > 0 => Some((
+            width.unwrap_or(probed_width),
+            height.unwrap_or(probed_height),
+        )),
+        _ => width.zip(height),
+    }
+}
+
+async fn render_backfill_row(
+    pool: &sqlx::PgPool,
+    row: &VariantBackfillRow,
+    media_root: &Path,
+    variant_dir: &Path,
+) -> bool {
+    if !crate::media::is_digest(&row.digest) {
+        tracing::debug!(
+            media = %row.id,
+            digest = %row.digest,
+            "skipping variant backfill for a non-digest source"
+        );
+        return false;
+    }
+    let source = media_root.join(&row.digest);
+    if tokio::fs::metadata(&source).await.is_err() {
+        tracing::debug!(
+            media = %row.id,
+            digest = %row.digest,
+            "attachment original is missing; skipping variant backfill"
+        );
+        return false;
+    }
+    let Some((width, height)) = backfill_dimensions(row, &source).await else {
+        tracing::warn!(
+            media = %row.id,
+            content_type = %row.content_type,
+            "skipping variant backfill: dimensions are unknown"
+        );
+        return false;
+    };
+    match crate::media::render_attachment_variants(
+        pool,
+        &row.id,
+        &source,
+        &row.digest,
+        &row.content_type,
+        width,
+        height,
+        variant_dir,
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(media = %row.id, %error, "could not render backfilled attachment variants");
+            false
+        }
+    }
+}
+
+/// Periodically renders missing preview/compressed variants for already-local post
+/// attachments. One replica per tick is elected with a transaction-scoped advisory lock,
+/// so two API replicas never encode the same batch at once.
+pub(crate) async fn run_variant_backfill(state: AppState) {
+    tokio::time::sleep(VARIANT_BACKFILL_STARTUP_DELAY).await;
+    let mut interval = tokio::time::interval(VARIANT_BACKFILL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sweep = VariantBackfillState::default();
+    loop {
+        interval.tick().await;
+        let pool = state.store().pool();
+        match try_acquire_advisory_lock(pool, VARIANT_BACKFILL_LOCK_KEY).await {
+            Ok(Some(tx)) => {
+                let media_root = crate::media::storage_dir();
+                let variant_dir = crate::media::variants_dir();
+                let rendered =
+                    backfill_attachment_variants_tick(pool, &mut sweep, &media_root, &variant_dir)
+                        .await;
+                if rendered > 0 {
+                    tracing::debug!(rendered, "backfilled attachment media variants");
+                }
+                if let Err(error) = tx.commit().await {
+                    tracing::debug!(%error, "could not release variant backfill advisory lock");
+                }
+            }
+            Ok(None) => {
+                tracing::debug!("another API replica holds the variant backfill lock");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not acquire variant backfill advisory lock");
+            }
+        }
     }
 }
 
@@ -1370,6 +1655,10 @@ mod tests {
     use std::io::Cursor;
 
     use chrono::Utc;
+    use sha2::Digest as _;
+
+    use nodus_server_store::accounts::{self, NewAccount};
+    use nodus_server_store::media::VariantRow;
 
     use super::*;
 
@@ -1637,5 +1926,253 @@ mod tests {
             .expect("third lock query")
             .expect("lock is released at the end of the tick");
         third.rollback().await.expect("release the third lock");
+    }
+
+    #[test]
+    fn missing_variant_query_targets_local_post_media_without_preview() {
+        let sql = MISSING_VARIANT_ATTACHMENTS_SQL;
+        assert!(sql.contains("m.remote = false"));
+        assert!(sql.contains("m.status_id IS NOT NULL"));
+        assert!(sql.contains("v.layer = 'preview'"));
+        assert!(sql.contains("NOT EXISTS"));
+        assert!(sql.contains("m.id > $1"));
+        assert!(sql.contains("ORDER BY m.id ASC"));
+        assert!(sql.contains("LIMIT $2"));
+    }
+
+    #[test]
+    fn variant_backfill_cooldown_skips_a_recent_failure() {
+        let mut sweep = VariantBackfillState::default();
+        assert!(!sweep.cooling("row-a"));
+        sweep.cool("row-a");
+        assert!(sweep.cooling("row-a"));
+        assert!(!sweep.cooling("row-b"));
+    }
+
+    fn backfill_test_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let value = ((x
+                .wrapping_mul(31)
+                .wrapping_add(y.wrapping_mul(17))
+                .wrapping_add(x.wrapping_mul(y)))
+                & 0xFF) as u8;
+            image::Rgb([
+                value,
+                value.wrapping_mul(3).wrapping_add((x & 0xFF) as u8),
+                (y & 0xFF) as u8,
+            ])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        png.into_inner()
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_post_media(
+        pool: &sqlx::PgPool,
+        account_id: &str,
+        status_id: &str,
+        id: &str,
+        digest: &str,
+        content_type: &str,
+        size: i64,
+        width: Option<i32>,
+        height: Option<i32>,
+    ) {
+        media::insert(
+            pool,
+            &MediaRow {
+                id: id.to_owned(),
+                account_id: account_id.to_owned(),
+                status_id: Some(status_id.to_owned()),
+                digest: digest.to_owned(),
+                content_type: content_type.to_owned(),
+                size,
+                width,
+                height,
+                blurhash: None,
+                description: String::new(),
+                sensitive: false,
+                lossless: false,
+                processing_state: "ready".to_owned(),
+                processing_progress: 100,
+                processing_error: None,
+                original_pruned: false,
+                remote: false,
+                content_hash: None,
+                perceptual_hash: None,
+                quarantine_state: "none".to_owned(),
+                quarantine_set: None,
+                remote_url: None,
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "../store/migrations")]
+    async fn backfill_renders_missing_variants_and_skips_completed_rows(pool: sqlx::PgPool) {
+        let dir = std::env::temp_dir().join(format!("nodus-api-variant-backfill-{}", Id::new()));
+        let media_root = dir.join("media");
+        let variant_dir = dir.join("variants");
+        tokio::fs::create_dir_all(&media_root).await.unwrap();
+
+        let account = accounts::insert(
+            &pool,
+            &NewAccount {
+                username: &format!("backfill_{}", Id::new()),
+                display_name: "Variant Backfill",
+                note: "",
+                bot: false,
+                locked: false,
+            },
+        )
+        .await
+        .unwrap();
+        let status_id = Id::new().to_string();
+        sqlx::query("INSERT INTO status (id, account_id, visibility) VALUES ($1, $2, 'public')")
+            .bind(&status_id)
+            .bind(&account.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let png = backfill_test_png(800, 600);
+        let missing_id = Id::new().to_string();
+        let missing_digest = hex_lower(&sha2::Sha256::digest(&png));
+        tokio::fs::write(media_root.join(&missing_digest), &png)
+            .await
+            .unwrap();
+        insert_post_media(
+            &pool,
+            &account.id,
+            &status_id,
+            &missing_id,
+            &missing_digest,
+            "image/png",
+            i64::try_from(png.len()).unwrap(),
+            None,
+            None,
+        )
+        .await;
+
+        let completed_id = Id::new().to_string();
+        let completed_digest = "b".repeat(64);
+        insert_post_media(
+            &pool,
+            &account.id,
+            &status_id,
+            &completed_id,
+            &completed_digest,
+            "image/png",
+            10,
+            Some(10),
+            Some(10),
+        )
+        .await;
+        let now = Utc::now();
+        let dummy = |layer: &str| VariantRow {
+            media_id: completed_id.clone(),
+            layer: layer.to_owned(),
+            max_edge: 64,
+            object_key: format!("media/{completed_digest}/{layer}/dummy"),
+            content_type: "image/webp".to_owned(),
+            digest: "d".repeat(64),
+            size: 4,
+            width: Some(10),
+            height: Some(10),
+            expires_at: None,
+            created_at: now,
+        };
+        media::replace_variants(
+            &pool,
+            &completed_id,
+            &[dummy("preview"), dummy("compressed")],
+        )
+        .await
+        .unwrap();
+
+        let preview_only_id = Id::new().to_string();
+        insert_post_media(
+            &pool,
+            &account.id,
+            &status_id,
+            &preview_only_id,
+            &"e".repeat(64),
+            "image/png",
+            10,
+            Some(10),
+            Some(10),
+        )
+        .await;
+        media::replace_variants(
+            &pool,
+            &preview_only_id,
+            &[VariantRow {
+                media_id: preview_only_id.clone(),
+                ..dummy("preview")
+            }],
+        )
+        .await
+        .unwrap();
+
+        let selected = list_missing_variant_attachments(&pool, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![missing_id.as_str()],
+            "rows that already have preview/compressed must not be selected"
+        );
+
+        let mut sweep = VariantBackfillState::default();
+        let rendered =
+            backfill_attachment_variants_tick(&pool, &mut sweep, &media_root, &variant_dir).await;
+        assert_eq!(rendered, 1, "only the row missing variants is rendered");
+
+        let variants = media::variants(&pool, &missing_id).await.unwrap();
+        assert_eq!(variants.len(), 2);
+        let preview = variants
+            .iter()
+            .find(|variant| variant.layer == "preview")
+            .expect("preview variant row");
+        let compressed = variants
+            .iter()
+            .find(|variant| variant.layer == "compressed")
+            .expect("compressed variant row");
+        assert_ne!(preview.digest, compressed.digest);
+        assert_ne!(preview.digest, missing_digest);
+        assert!(variant_dir.join(&preview.digest).exists());
+        assert!(variant_dir.join(&compressed.digest).exists());
+
+        let completed_variants = media::variants(&pool, &completed_id).await.unwrap();
+        assert_eq!(completed_variants.len(), 2);
+        assert!(completed_variants
+            .iter()
+            .all(|variant| variant.digest == "d".repeat(64)));
+
+        let rendered_again =
+            backfill_attachment_variants_tick(&pool, &mut sweep, &media_root, &variant_dir).await;
+        assert_eq!(
+            rendered_again, 0,
+            "rows that have preview and compressed are not selected again"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -142,6 +142,9 @@ where
     }
     tokio::spawn(crate::schedules::run(state.clone()));
     tokio::spawn(crate::media_preview::run(state.clone()));
+    // Backfills preview/compressed variants for local post attachments that predate the
+    // upload pipeline or were federated without them, on its own lock and clock.
+    tokio::spawn(crate::media_preview::run_variant_backfill(state.clone()));
     // The subscription sweep lives here rather than in the pruning worker: it is an
     // outbound fetch, and the outbound guard, the client and the import path all live in
     // this process. One more loop on a clock, not a third service.
