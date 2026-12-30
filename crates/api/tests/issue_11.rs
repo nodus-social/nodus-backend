@@ -1,7 +1,8 @@
 #![allow(clippy::too_many_lines)]
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use nodus_server_api::{root_router, AppState, InstanceConfig};
 use nodus_server_core::Id;
@@ -970,6 +972,269 @@ async fn a_peer_we_hold_a_key_for_is_authenticated_without_dialling_its_host() {
             status,
             StatusCode::ACCEPTED,
             "a delivery signed by a peer whose key we store must be accepted: {resp}"
+        );
+    })
+    .await;
+}
+
+/// Signs a request the way Misskey's `ApRequestCreator.createSignedPost` does:
+/// `(request-target) date host digest` in that order, with lowercase header names.
+fn misskey_signed_headers(
+    private: &RsaPrivateKey,
+    key_id: &str,
+    path: &str,
+    body: &[u8],
+) -> (String, String, String) {
+    let digest = format!("SHA-256={}", BASE64.encode(Sha256::digest(body)));
+    let date = Utc::now().to_rfc2822();
+    let signature = sign_headers(
+        private,
+        key_id,
+        "(request-target) date host digest",
+        &[
+            format!("(request-target): post {path}"),
+            format!("date: {date}"),
+            "host: social.test".to_owned(),
+            format!("digest: {digest}"),
+        ],
+    );
+    (date, digest, signature)
+}
+
+async fn send_misskey_signed(
+    state: &AppState,
+    private: &RsaPrivateKey,
+    key_id: &str,
+    path: &str,
+    activity: &Value,
+) -> (StatusCode, String) {
+    let body = serde_json::to_vec(activity).expect("json bytes");
+    let (date, digest, signature) = misskey_signed_headers(private, key_id, path, &body);
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", "social.test")
+        .header("content-type", "application/activity+json")
+        .header("date", date)
+        .header("digest", digest)
+        .header("signature", signature)
+        .body(Body::from(body))
+        .expect("request");
+    send(state, request).await
+}
+
+#[tokio::test]
+async fn accepts_misskey_style_signed_creates_on_shared_and_user_inboxes() {
+    run_db_test(|store, state| async move {
+        let pool = store.pool();
+        let (_local_id, local_username) = create_account(pool, "misskeyinbox").await;
+        let (key, pem) = generate_keypair();
+        let actor = "https://misskey.test/users/9abc";
+        seed_remote_actor(pool, actor, "alice", "misskey.test", Some(&pem)).await;
+
+        for (index, path) in [
+            "/inbox".to_owned(),
+            format!("/users/{local_username}/inbox"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let note_uri = format!("https://misskey.test/notes/misskey-{index}");
+            let activity = json!({
+                "@context": [
+                    "https://www.w3.org/ns/activitystreams",
+                    "https://w3id.org/security/v1"
+                ],
+                "id": format!("{note_uri}/activity"),
+                "type": "Create",
+                "actor": actor,
+                "published": "2026-12-30T01:39:41.565Z",
+                "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                "cc": [format!("{actor}/followers")],
+                "object": {
+                    "id": note_uri,
+                    "type": "Note",
+                    "attributedTo": actor,
+                    "content": "hello from misskey",
+                    "published": "2026-12-30T01:39:41.565Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [format!("{actor}/followers")],
+                    "inReplyTo": null,
+                    "attachment": [],
+                    "sensitive": false,
+                    "tag": []
+                }
+            });
+            let (status, resp) =
+                send_misskey_signed(&state, &key, &format!("{actor}#main-key"), &path, &activity)
+                    .await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "Misskey-style Create to {path} must be accepted: {resp}"
+            );
+            assert!(
+                statuses::by_uri(pool, &note_uri)
+                    .await
+                    .expect("lookup")
+                    .is_some(),
+                "note delivered to {path} must be stored"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn accepts_a_remote_accept_for_a_pending_outbound_follow() {
+    run_db_test(|store, state| async move {
+        let pool = store.pool();
+        let (local_id, local_username) = create_account(pool, "lockfollow").await;
+        let (key, pem) = generate_keypair();
+        let remote_uri = "https://misskey.test/users/9locked";
+        let inbox_url = format!("{remote_uri}/inbox");
+        let remote = accounts::upsert_remote(
+            pool,
+            &RemoteAccount {
+                uri: remote_uri,
+                username: "locked",
+                domain: "misskey.test",
+                display_name: "Locked",
+                note: "",
+                avatar_url: None,
+                header_url: None,
+                inbox_url: Some(&inbox_url),
+                shared_inbox_url: None,
+                public_key_pem: Some(&pem),
+                locked: true,
+                bot: false,
+            },
+        )
+        .await
+        .expect("seed locked remote actor");
+        let outcome = social::follow(pool, &local_id, &remote.id, true, false)
+            .await
+            .expect("local follow request");
+        assert_eq!(outcome, social::FollowOutcome::Requested);
+        assert!(
+            social::relationship(pool, &local_id, &remote.id)
+                .await
+                .expect("relationship")
+                .requested
+        );
+
+        let local_actor = format!("https://social.test/users/{local_username}");
+        let follow_id = format!("{local_actor}#follows/{remote_uri}");
+        let accept = json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{remote_uri}#accepts/1"),
+            "type": "Accept",
+            "actor": remote_uri,
+            "object": {
+                "id": follow_id,
+                "type": "Follow",
+                "actor": local_actor,
+                "object": remote_uri
+            }
+        });
+        let (status, resp) = send_misskey_signed(
+            &state,
+            &key,
+            &format!("{remote_uri}#main-key"),
+            "/inbox",
+            &accept,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "Accept for a pending follow must be accepted: {resp}"
+        );
+        let relationship = social::relationship(pool, &local_id, &remote.id)
+            .await
+            .expect("relationship");
+        assert!(relationship.following);
+        assert!(!relationship.requested);
+    })
+    .await;
+}
+
+struct CaptureWarnings(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureWarnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut fields = String::new();
+        event.record(&mut Fields(&mut fields));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields);
+    }
+}
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let _ = write!(self.0, "{}={} ", field.name(), value);
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        let _ = write!(self.0, "{}={value} ", field.name());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+fn captured_warnings() -> &'static Arc<Mutex<Vec<String>>> {
+    static WARNINGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    WARNINGS.get_or_init(|| {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(CaptureWarnings(Arc::clone(&warnings)));
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        warnings
+    })
+}
+
+#[tokio::test]
+async fn a_rejected_inbox_request_logs_the_path_key_id_reason_and_status() {
+    run_db_test(|_store, state| async move {
+        let warnings = captured_warnings();
+        let marker = format!("logcheck{}", Id::new());
+        let key_id = format!("https://reject-log.test/users/{marker}#main-key");
+        let signature = format!(
+            "keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date digest\",signature=\"AAAA\""
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/inbox")
+            .header("host", "social.test")
+            .header("signature", signature)
+            .body(Body::from("{}"))
+            .expect("request");
+        let (status, _) = send(&state, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let logs = warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n");
+        assert!(
+            logs.contains(&marker)
+                && logs.contains("path=/inbox")
+                && logs.contains("inbox=shared")
+                && logs.contains("status=401")
+                && logs.contains("rejected inbound activity"),
+            "expected structured rejection log, got: {logs}"
         );
     })
     .await;

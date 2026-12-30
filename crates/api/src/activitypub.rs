@@ -24,7 +24,7 @@ use sqlx::types::Json as SqlJson;
 
 use nodus_server_core::limits::{LIBRARY_MAX_ITEMS, PAGE_MAX};
 use nodus_server_core::PageParams;
-use nodus_server_federation::{prepare, verify_prepared};
+use nodus_server_federation::{parse_header, prepare, verify_prepared};
 use nodus_server_sdk::activitypub::context::activity_context;
 use nodus_server_sdk::activitypub::{
     Activity, ActivityKind, ActivityObject, Actor, Attachment, Collection, CollectionPage, Mention,
@@ -37,6 +37,7 @@ use nodus_server_store::polls;
 use nodus_server_store::relay;
 use nodus_server_store::statuses::{self, EventWindow, StatusDetails, StatusPlace, StatusRow};
 
+use crate::auth::Peer;
 use crate::dto::profile_picture_url;
 use crate::error::{ApiError, ApiResult};
 use crate::media::ProfileSlot;
@@ -448,23 +449,76 @@ async fn note(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
     Ok(document_response(&value))
 }
 
+struct InboundContext<'a> {
+    inbox: &'static str,
+    path: &'a str,
+    remote_ip: Option<String>,
+}
+
+impl InboundContext<'_> {
+    fn warn(
+        &self,
+        status: StatusCode,
+        reason: &str,
+        key_id: Option<&str>,
+        kind: Option<&str>,
+        actor: Option<&str>,
+    ) {
+        tracing::warn!(
+            method = "POST",
+            path = %self.path,
+            inbox = self.inbox,
+            remote_ip = self.remote_ip.as_deref().unwrap_or("-"),
+            status = status.as_u16(),
+            activity_kind = kind.unwrap_or("-"),
+            actor = actor.unwrap_or("-"),
+            key_id = key_id.unwrap_or("-"),
+            reason = %reason,
+            "rejected inbound activity"
+        );
+    }
+}
+
+struct VerifiedActivity {
+    activity: Activity,
+    key_id: String,
+}
+
 async fn inbox(
     State(state): State<AppState>,
     Path(username): Path<String>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
+    peer: Peer,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
-    accept_activity(&state, Some(&username), &headers, &uri, &body).await
+    accept_activity(
+        &state,
+        Some(&username),
+        &headers,
+        &uri,
+        &body,
+        peer.0.map(|address| address.ip().to_string()),
+    )
+    .await
 }
 
 async fn shared_inbox(
     State(state): State<AppState>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
+    peer: Peer,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
-    accept_activity(&state, None, &headers, &uri, &body).await
+    accept_activity(
+        &state,
+        None,
+        &headers,
+        &uri,
+        &body,
+        peer.0.map(|address| address.ip().to_string()),
+    )
+    .await
 }
 
 async fn accept_activity(
@@ -473,20 +527,70 @@ async fn accept_activity(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
     body: &[u8],
+    remote_ip: Option<String>,
 ) -> ApiResult<StatusCode> {
+    let context = InboundContext {
+        inbox: if username.is_some() { "user" } else { "shared" },
+        path: uri.path(),
+        remote_ip,
+    };
     if let Some(username) = username {
-        let _ = accounts::local_by_username(state.store().pool(), username)
-            .await?
-            .ok_or_else(|| ApiError::not_found("No such account"))?;
+        match accounts::local_by_username(state.store().pool(), username).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let error = ApiError::not_found("No such account");
+                context.warn(error.status(), error.message(), None, None, None);
+                return Err(error);
+            }
+            Err(error) => {
+                let error = ApiError::from(error);
+                context.warn(error.status(), error.message(), None, None, None);
+                return Err(error);
+            }
+        }
     }
-    let activity = verify_signature(state, headers, uri, body).await?;
-    ingest_activity(state, &activity).await?;
+    let verified = verify_signature(state, headers, uri, body, &context).await?;
+    if let Err(error) = ingest_activity(state, &verified.activity).await {
+        context.warn(
+            error.status(),
+            error.message(),
+            Some(&verified.key_id),
+            Some(verified.activity.kind.as_str()),
+            Some(&verified.activity.actor),
+        );
+        return Err(error);
+    }
     tracing::info!(
-        kind = %activity.kind.as_str(),
-        actor = %activity.actor,
+        method = "POST",
+        path = %context.path,
+        inbox = context.inbox,
+        remote_ip = context.remote_ip.as_deref().unwrap_or("-"),
+        status = StatusCode::ACCEPTED.as_u16(),
+        key_id = %verified.key_id,
+        kind = %verified.activity.kind.as_str(),
+        actor = %verified.activity.actor,
         "accepted inbound activity"
     );
     Ok(StatusCode::ACCEPTED)
+}
+
+/// Best-effort metadata for logging a rejected request without ever exposing header values.
+fn signature_key_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("signature")?.to_str().ok()?;
+    parse_header(raw).ok().map(|params| params.key_id)
+}
+
+fn body_activity_hint(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return (None, None);
+    };
+    let kind = value.get("type").and_then(Value::as_str).map(str::to_owned);
+    let actor = match value.get("actor") {
+        Some(Value::String(actor)) => Some(actor.clone()),
+        Some(Value::Object(map)) => map.get("id").and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    };
+    (kind, actor)
 }
 
 async fn verify_signature(
@@ -494,53 +598,65 @@ async fn verify_signature(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
     body: &[u8],
-) -> ApiResult<Activity> {
+    context: &InboundContext<'_>,
+) -> ApiResult<VerifiedActivity> {
+    let key_id_hint = signature_key_id(headers);
+    let (kind_hint, actor_hint) = body_activity_hint(body);
+    let fail = |error: ApiError| {
+        context.warn(
+            error.status(),
+            error.message(),
+            key_id_hint.as_deref(),
+            kind_hint.as_deref(),
+            actor_hint.as_deref(),
+        );
+        error
+    };
     let mut header_pairs = Vec::with_capacity(headers.len());
     for (name, value) in headers {
         let value = value
             .to_str()
-            .map_err(|_| ApiError::unauthorized("invalid header encoding"))?;
+            .map_err(|_| fail(ApiError::unauthorized("invalid header encoding")))?;
         header_pairs.push((name.as_str().to_owned(), value.to_owned()));
     }
     let prepared = prepare("POST", uri.path(), &header_pairs, body, chrono::Utc::now())
-        .map_err(|error| ApiError::unauthorized(error.to_string()))?;
+        .map_err(|error| fail(ApiError::unauthorized(error.to_string())))?;
 
     let value: Value = serde_json::from_slice(body)
-        .map_err(|_| ApiError::unprocessable("The activity is not JSON"))?;
-    let activity = Activity::from_json(&value).or_else(|error| {
-        flag_activity(&value)
-            .or_else(|| emoji_react_activity(&value))
-            .ok_or_else(|| ApiError::unprocessable(error.to_string()))
-    })?;
+        .map_err(|_| fail(ApiError::unprocessable("The activity is not JSON")))?;
+    let activity = Activity::from_json(&value)
+        .or_else(|error| {
+            flag_activity(&value)
+                .or_else(|| emoji_react_activity(&value))
+                .ok_or_else(|| ApiError::unprocessable(error.to_string()))
+        })
+        .map_err(fail)?;
 
-    let key_actor = prepared
-        .params
-        .key_id
-        .split('#')
-        .next()
-        .unwrap_or(&prepared.params.key_id);
+    let key_id = prepared.params.key_id.clone();
+    let key_actor = key_id.split('#').next().unwrap_or(&key_id);
     if key_actor.is_empty() || key_actor != activity.actor {
-        return Err(ApiError::unauthorized(
+        return Err(fail(ApiError::unauthorized(
             "signing key does not match activity actor",
-        ));
+        )));
     }
 
     let parsed_actor = validate_remote_url(key_actor)
-        .map_err(|_| ApiError::unauthorized("signing key actor URL is invalid"))?;
+        .map_err(|_| fail(ApiError::unauthorized("signing key actor URL is invalid")))?;
     let domain = parsed_actor
         .host_str()
-        .ok_or_else(|| ApiError::unauthorized("signing key actor URL has no host"))?;
-    ensure_domain_allowed(state, domain).await?;
+        .ok_or_else(|| fail(ApiError::unauthorized("signing key actor URL has no host")))?;
+    ensure_domain_allowed(state, domain).await.map_err(fail)?;
 
     // Our own actors answer from local data: a POST signed by this instance (an operator
     // tool, a second service on the same key) must not be refused by the unsigned HTTP
     // fetch that secure mode itself closes.
-    if let Some(pem) =
-        crate::authorized_fetch::local_actor_key(state, key_actor, &prepared.params.key_id).await?
+    if let Some(pem) = crate::authorized_fetch::local_actor_key(state, key_actor, &key_id)
+        .await
+        .map_err(fail)?
     {
         return verify_prepared(&prepared, &pem)
-            .map(|()| activity)
-            .map_err(|error| ApiError::unauthorized(error.to_string()));
+            .map(|()| VerifiedActivity { activity, key_id })
+            .map_err(|error| fail(ApiError::unauthorized(error.to_string())));
     }
     // A peer we already hold a key for is authenticated from that key, so delivery costs
     // no request to the sender's host — a peer whose host no longer resolves still gets
@@ -549,35 +665,41 @@ async fn verify_signature(
     // key learned for one actor is never tried against an activity claiming to be
     // another. A key we hold that does not verify is not fatal: the peer may have
     // rotated it, and the fetch below is how that converges.
-    if let Some(pem) = crate::authorized_fetch::known_actor_key(state, key_actor).await? {
+    if let Some(pem) = crate::authorized_fetch::known_actor_key(state, key_actor)
+        .await
+        .map_err(fail)?
+    {
         if verify_prepared(&prepared, &pem).is_ok() {
-            return Ok(activity);
+            return Ok(VerifiedActivity { activity, key_id });
         }
     }
     let actor = state
         .fediverse_client()
         .actor_url(key_actor)
         .await
-        .map_err(|error| ApiError::unauthorized(error.to_string()))?;
+        .map_err(|error| fail(ApiError::unauthorized(error.to_string())))?;
     if actor.id != key_actor {
-        return Err(ApiError::unauthorized(
+        return Err(fail(ApiError::unauthorized(
             "fetched actor id does not match signing key",
-        ));
+        )));
     }
     if let Some(public_key_id) = actor.public_key_id.as_deref() {
-        if public_key_id != prepared.params.key_id {
-            return Err(ApiError::unauthorized(
+        if public_key_id != key_id {
+            return Err(fail(ApiError::unauthorized(
                 "signing key id does not match actor public key",
-            ));
+            )));
         }
     }
     let pem = actor
         .public_key_pem
         .clone()
-        .ok_or_else(|| ApiError::unauthorized("Actor has no public key"))?;
-    verify_prepared(&prepared, &pem).map_err(|error| ApiError::unauthorized(error.to_string()))?;
-    let _ = upsert_remote_actor(state, key_actor, domain, &actor).await?;
-    Ok(activity)
+        .ok_or_else(|| fail(ApiError::unauthorized("Actor has no public key")))?;
+    verify_prepared(&prepared, &pem)
+        .map_err(|error| fail(ApiError::unauthorized(error.to_string())))?;
+    let _ = upsert_remote_actor(state, key_actor, domain, &actor)
+        .await
+        .map_err(fail)?;
+    Ok(VerifiedActivity { activity, key_id })
 }
 
 async fn ingest_activity(state: &AppState, activity: &Activity) -> ApiResult<()> {
@@ -637,6 +759,15 @@ async fn ingest_activity(state: &AppState, activity: &Activity) -> ApiResult<()>
         }
         ActivityKind::Flag => report_remote_flag(state, &remote, activity).await?,
         ActivityKind::Move => move_remote_actor(state, &remote, activity).await?,
+        ActivityKind::Accept | ActivityKind::Reject => {
+            answer_outbound_follow(
+                state,
+                &remote,
+                activity.kind == ActivityKind::Accept,
+                activity,
+            )
+            .await?;
+        }
         _ => {}
     }
     Ok(())
@@ -680,6 +811,58 @@ async fn relay_answer(state: &AppState, activity: &Activity) -> ApiResult<bool> 
         "relay answered our follow"
     );
     Ok(true)
+}
+
+/// Applies a peer's `Accept` or `Reject` to a local follow that was waiting for it.
+///
+/// Only the remote actor a local account followed may answer its `Follow`, and the
+/// deterministic `#follows/<remote actor>` activity id ties the answer to that pair.
+/// The store only changes a `pending` row, so a stale or repeated answer is harmless.
+async fn answer_outbound_follow(
+    state: &AppState,
+    remote: &AccountRow,
+    accepted: bool,
+    activity: &Activity,
+) -> ApiResult<()> {
+    let Some(follow_id) = follow_id_of(activity) else {
+        return Ok(());
+    };
+    let Some(local_actor) = outbound_follow_local_actor(follow_id, &activity.actor) else {
+        tracing::debug!(
+            actor = %activity.actor,
+            follow_id = %follow_id,
+            "ignored follow answer that does not name a local follow"
+        );
+        return Ok(());
+    };
+    let Some(local) = local_target(state, local_actor).await? else {
+        return Ok(());
+    };
+    if actor_url(state, &local) != local_actor {
+        return Ok(());
+    }
+    let pool = state.store().pool();
+    let changed = if accepted {
+        nodus_server_store::social::accept_follow(pool, &remote.id, &local.id).await?
+    } else {
+        nodus_server_store::social::reject_follow(pool, &remote.id, &local.id).await?
+    };
+    if changed {
+        tracing::info!(
+            local_actor = %local_actor,
+            remote_actor = %activity.actor,
+            accepted,
+            "remote actor answered our follow"
+        );
+    }
+    Ok(())
+}
+
+/// The local actor named by an outbound `Follow` id when the target matches the answering
+/// remote actor. `pointing` in `outbox` builds these ids as `<actor>#follows/<object>`.
+fn outbound_follow_local_actor<'a>(follow_id: &'a str, remote_actor: &str) -> Option<&'a str> {
+    let (local_actor, target) = follow_id.split_once("#follows/")?;
+    (target == remote_actor && !local_actor.is_empty()).then_some(local_actor)
 }
 
 /// The `id` of the `Follow` an `Accept` or `Reject` answers.
