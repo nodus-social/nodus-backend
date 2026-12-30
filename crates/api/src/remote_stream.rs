@@ -754,13 +754,13 @@ async fn upsert_note_author(
         following_visibility: user_collection_visibility(&user_val, "followingVisibility"),
         ..RemoteBackfill::default()
     };
-    Some(
-        accounts::save_remote_backfill(pool, &row.id, &found)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(row),
-    )
+    let saved = accounts::save_remote_backfill(pool, &row.id, &found)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(row);
+    crate::federated_media::spawn_account_asset_federation(state.clone(), saved.clone());
+    Some(saved)
 }
 
 /// Syncs one Misskey note into Postgres without extra remote fetches beyond cached emoji
@@ -829,6 +829,7 @@ async fn delete_stream_note(state: &AppState, origin: &str, note_id: &str) -> Op
     }
     match statuses::delete_remote(pool, &note_uri, &row.account_id).await {
         Ok(true) => {
+            crate::federated_media::clear_status_media_references(state, &row.id).await;
             live::status_deleted(&row.account_id, &row.id, &[]);
             Some(row.id)
         }

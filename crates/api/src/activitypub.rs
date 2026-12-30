@@ -1036,6 +1036,17 @@ pub async fn apply_actor_refresh(
             changed.push("header_url".to_owned());
         }
     }
+    let avatar_changed = avatar_url.is_some_and(|url| existing.avatar_url.as_deref() != Some(url));
+    let header_changed = header_url.is_some_and(|url| existing.header_url.as_deref() != Some(url));
+    if avatar_changed || header_changed {
+        crate::federated_media::clear_stale_profile_refs(
+            pool,
+            &existing.id,
+            avatar_changed,
+            header_changed,
+        )
+        .await?;
+    }
     let details = crate::backfill::actor_extra_details(&actor.extra);
     changed.extend(crate::backfill::changed_profile_details(existing, &details));
     let updated = accounts::update_remote_profile(
@@ -1079,6 +1090,7 @@ pub async fn apply_actor_refresh(
         updated
     };
     accounts::set_also_known_as(pool, &actor.id, &also_known_as(actor)).await?;
+    crate::federated_media::spawn_account_asset_federation(state.clone(), updated.clone());
     Ok((changed, updated))
 }
 
@@ -1087,6 +1099,31 @@ async fn update_remote_actor_document(
     value: &Value,
     actor: &Actor,
 ) -> ApiResult<()> {
+    let pool = state.store().pool();
+    let existing = accounts::by_uri(pool, &actor.id).await?;
+    let avatar_url = actor
+        .avatar
+        .as_deref()
+        .filter(|url| validate_remote_url(url).is_ok());
+    let header_url = actor
+        .header
+        .as_deref()
+        .filter(|url| validate_remote_url(url).is_ok());
+    let avatar_changed = existing
+        .as_ref()
+        .is_some_and(|row| avatar_url.is_some_and(|url| row.avatar_url.as_deref() != Some(url)));
+    let header_changed = existing
+        .as_ref()
+        .is_some_and(|row| header_url.is_some_and(|url| row.header_url.as_deref() != Some(url)));
+    if avatar_changed || header_changed {
+        crate::federated_media::clear_stale_profile_refs(
+            pool,
+            &actor.id,
+            avatar_changed,
+            header_changed,
+        )
+        .await?;
+    }
     let display_name = value
         .get("name")
         .and_then(Value::as_str)
@@ -1102,19 +1139,13 @@ async fn update_remote_actor_document(
         .map(|decos| crate::roles::stored_decorations(&decos));
     let details = crate::backfill::actor_profile_details(value);
     let updated = accounts::update_remote_profile(
-        state.store().pool(),
+        pool,
         &actor.id,
         &accounts::RemoteProfile {
             display_name: display_name.as_deref(),
             note: note.as_deref(),
-            avatar_url: actor
-                .avatar
-                .as_deref()
-                .filter(|url| validate_remote_url(url).is_ok()),
-            header_url: actor
-                .header
-                .as_deref()
-                .filter(|url| validate_remote_url(url).is_ok()),
+            avatar_url,
+            header_url,
             emojis: Some(&emojis),
             roles: roles.as_ref(),
             avatar_decorations: avatar_decorations.as_ref(),
@@ -1130,11 +1161,12 @@ async fn update_remote_actor_document(
         },
     )
     .await?;
-    if updated.is_none() {
+    let Some(updated) = updated else {
         tracing::debug!(actor = %actor.id, "ignored an update for an unknown actor");
         return Ok(());
-    }
-    accounts::set_also_known_as(state.store().pool(), &actor.id, &also_known_as(actor)).await?;
+    };
+    accounts::set_also_known_as(pool, &actor.id, &also_known_as(actor)).await?;
+    crate::federated_media::spawn_account_asset_federation(state.clone(), updated);
     Ok(())
 }
 
@@ -1588,48 +1620,7 @@ async fn upsert_remote_actor(
     let saved = accounts::set_also_known_as(state.store().pool(), actor_url, &also_known_as(actor))
         .await?
         .unwrap_or(row);
-    {
-        let state_bg = state.clone();
-        let row_bg = saved.clone();
-        tokio::spawn(async move {
-            let mut emojis = row_bg.emojis.clone();
-            let mut roles = row_bg.roles.clone();
-            let mut decorations = row_bg.avatar_decorations.clone();
-            let assets = crate::federated_media::federate_account_assets(
-                &state_bg,
-                &row_bg.id,
-                row_bg.avatar_url.as_deref(),
-                row_bg.header_url.as_deref(),
-                &mut emojis,
-                &mut roles,
-                &mut decorations,
-            )
-            .await;
-            let pool = state_bg.store().pool();
-            if assets.avatar_ref.is_some()
-                || assets.header_ref.is_some()
-                || assets.avatar_blurhash.is_some()
-                || assets.banner_blurhash.is_some()
-            {
-                let _ = accounts::set_profile_refs(
-                    pool,
-                    &row_bg.id,
-                    assets.avatar_ref.as_deref(),
-                    assets.header_ref.as_deref(),
-                    assets.avatar_blurhash.as_deref(),
-                    assets.banner_blurhash.as_deref(),
-                )
-                .await;
-            }
-            if assets.changed_json {
-                if let Some(uri) = row_bg.uri.as_deref() {
-                    let _ = accounts::set_emojis(pool, uri, &emojis).await;
-                    let _ = accounts::set_roles(pool, uri, &roles).await;
-                    let _ = accounts::set_avatar_decorations(pool, uri, &decorations).await;
-                }
-            }
-        });
-    }
+    crate::federated_media::spawn_account_asset_federation(state.clone(), saved.clone());
     Ok(saved)
 }
 
@@ -1729,6 +1720,7 @@ async fn react_local(
     // One account holds one reaction, so a second, different glyph replaces the first —
     // the same rule `reactions/create` follows.
     statuses::set_reaction(state.store().pool(), &row.id, &remote.id, &glyph).await?;
+    crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
     if content.is_none() {
         // The store notifies the author on the row it actually inserted, so a retried
         // Like tells the author once.
@@ -1799,6 +1791,7 @@ async fn undo_reaction(
     // Retracting needs no visibility check: an actor whose post is gone from its view
     // still gets its own row removed, exactly as the local reaction path allows.
     statuses::remove_reaction(state.store().pool(), &row.id, &remote.id).await?;
+    crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
     if content.is_none() {
         nodus_server_store::social::unfavourite(state.store().pool(), &remote.id, &row.id).await?;
     }
@@ -6100,5 +6093,280 @@ mod tests {
         assert_eq!(parsed[0].blurhash, Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj"));
         assert!(parsed[1].sensitive);
         assert_eq!(parsed[1].blurhash, Some("L6PZfSi_.AyE_3t7t7R**0o#DgR4"));
+    }
+
+    #[tokio::test]
+    async fn an_actor_update_clears_stale_avatar_and_header_refs_when_urls_change() {
+        with_isolated_state(|store, state| async move {
+            let pool = store.pool();
+            let actor_url = "https://remote.test/users/avatar_editor";
+            let seeded = seed_remote(&store, actor_url).await;
+            accounts::update_remote_profile(
+                pool,
+                actor_url,
+                &accounts::RemoteProfile {
+                    avatar_url: Some("https://remote.test/old-avatar.png"),
+                    header_url: Some("https://remote.test/old-banner.png"),
+                    ..accounts::RemoteProfile::default()
+                },
+            )
+            .await
+            .expect("seed old picture urls");
+            accounts::set_profile_refs(
+                pool,
+                &seeded.id,
+                Some("stale-avatar/avatar"),
+                Some("stale-header/header"),
+                Some("stalehash"),
+                Some("stalebanner"),
+            )
+            .await
+            .expect("seed stale refs");
+            let existing = accounts::by_uri(pool, actor_url)
+                .await
+                .expect("read actor")
+                .expect("actor exists");
+            nodus_server_store::pauses::upsert(
+                pool,
+                &nodus_server_store::pauses::NewDomainPause {
+                    domain: "remote.test",
+                    reason: "test pause",
+                    expires_at: None,
+                    created_by: None,
+                },
+            )
+            .await
+            .expect("pause test host");
+            let actor = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "avatar_editor",
+                "name": "Avatar Editor",
+                "icon": {"type": "Image", "url": "https://remote.test/new-avatar.png"},
+                "image": {"type": "Image", "url": "https://remote.test/new-banner.png"}
+            }))
+            .expect("parse actor with new pictures");
+            let (changed, refreshed) = apply_actor_refresh(&state, &existing, &actor)
+                .await
+                .expect("apply actor refresh");
+            assert!(changed.contains(&"avatar_url".to_owned()));
+            assert!(changed.contains(&"header_url".to_owned()));
+            assert_eq!(
+                refreshed.avatar_url.as_deref(),
+                Some("https://remote.test/new-avatar.png")
+            );
+            assert!(refreshed.avatar_ref.is_none(), "stale ref must be cleared");
+            assert!(refreshed.header_ref.is_none(), "stale ref must be cleared");
+            assert!(refreshed.avatar_blurhash.is_none());
+            assert!(refreshed.banner_blurhash.is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_actor_refresh_federates_a_local_avatar_and_persists_its_reference() {
+        with_isolated_state(|store, state| async move {
+            let pool = store.pool();
+            let actor_url = "https://remote.test/users/local_avatar";
+            let seeded = seed_remote(&store, actor_url).await;
+            let media_id = Id::new().to_string();
+            media::insert_federated_asset(
+                pool,
+                &media_id,
+                &seeded.id,
+                "https://cdn.remote.test/avatar.png",
+                &format!("digest-{media_id}"),
+                "image/png",
+                1,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("insert local media row");
+            let local_url = state.instance().url(&format!("/media/{media_id}"));
+            let actor = Actor::from_json(&serde_json::json!({
+                "id": actor_url,
+                "type": "Person",
+                "preferredUsername": "local_avatar",
+                "name": "Local Avatar",
+                "icon": {"type": "Image", "url": local_url}
+            }))
+            .expect("parse actor with local avatar");
+            apply_actor_refresh(&state, &seeded, &actor)
+                .await
+                .expect("apply actor refresh");
+            let mut stored = None;
+            for _ in 0..40 {
+                if let Some(row) = accounts::by_uri(pool, actor_url).await.expect("read actor") {
+                    if row.avatar_ref.as_deref() == Some(media_id.as_str()) {
+                        stored = Some(row);
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let row = stored.expect("background asset federation persisted the ref");
+            assert_eq!(row.avatar_url.as_deref(), Some(local_url.as_str()));
+            assert_eq!(row.avatar_ref.as_deref(), Some(media_id.as_str()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reaction_and_local_status_emoji_refs_track_replacements_and_removal() {
+        with_isolated_state(|store, state| async move {
+            let pool = store.pool();
+            let author = accounts::insert(
+                pool,
+                &accounts::NewAccount {
+                    username: "ref_author",
+                    display_name: "Ref Author",
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert author");
+            let reactor = accounts::insert(
+                pool,
+                &accounts::NewAccount {
+                    username: "ref_reactor",
+                    display_name: "Ref Reactor",
+                    note: "",
+                    bot: false,
+                    locked: false,
+                },
+            )
+            .await
+            .expect("insert reactor");
+            let media_id = Id::new().to_string();
+            media::insert_federated_asset(
+                pool,
+                &media_id,
+                &author.id,
+                "https://cdn.remote.test/blob.png",
+                &format!("digest-{media_id}"),
+                "image/png",
+                1,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("insert emoji media");
+            sqlx::query(
+                "INSERT INTO custom_emoji (shortcode, host, url, visible_in_picker, media_id) \
+                 VALUES ('blob', '', $1, true, $2)",
+            )
+            .bind(state.instance().url(&format!("/media/{media_id}")))
+            .bind(&media_id)
+            .execute(pool)
+            .await
+            .expect("insert custom emoji");
+            let status_id = Id::new().to_string();
+            statuses::create(
+                pool,
+                &statuses::NewStatus {
+                    id: &status_id,
+                    account_id: &author.id,
+                    content: "hello :blob:",
+                    content_html: "<p>hello :blob:</p>",
+                    content_source: Some("hello :blob:"),
+                    content_format: "html",
+                    spoiler_text: "",
+                    visibility: "public",
+                    sensitive: false,
+                    in_reply_to_id: None,
+                    in_reply_to_account_id: None,
+                    reblog_of_id: None,
+                    language: None,
+                },
+                &[],
+                &[],
+                &[],
+            )
+            .await
+            .expect("create local status");
+
+            let emoji_refs: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM media_reference WHERE holder_kind = $1 AND holder_id = $2",
+            )
+            .bind(media::HOLDER_STATUS_EMOJI)
+            .bind(&status_id)
+            .fetch_one(pool)
+            .await
+            .expect("count emoji refs");
+            crate::federated_media::record_local_status_emoji_refs(
+                &state,
+                &author.id,
+                &status_id,
+                &["hello :blob:"],
+            )
+            .await;
+            let with_emoji: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM media_reference WHERE holder_kind = $1 AND holder_id = $2",
+            )
+            .bind(media::HOLDER_STATUS_EMOJI)
+            .bind(&status_id)
+            .fetch_one(pool)
+            .await
+            .expect("count emoji refs after record");
+            assert_eq!(with_emoji, 1);
+            assert_eq!(emoji_refs, 0);
+            crate::federated_media::record_local_status_emoji_refs(
+                &state,
+                &author.id,
+                &status_id,
+                &["hello"],
+            )
+            .await;
+            let without_emoji: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM media_reference WHERE holder_kind = $1 AND holder_id = $2",
+            )
+            .bind(media::HOLDER_STATUS_EMOJI)
+            .bind(&status_id)
+            .fetch_one(pool)
+            .await
+            .expect("count emoji refs after removal");
+            assert_eq!(without_emoji, 0, "editing out the emoji releases the ref");
+
+            let reaction_refs = || async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM media_reference WHERE holder_kind = $1 AND holder_id = $2",
+                )
+                .bind(media::HOLDER_STATUS_REACTION_EMOJI)
+                .bind(&status_id)
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0)
+            };
+            statuses::set_reaction(pool, &status_id, &reactor.id, ":blob:")
+                .await
+                .expect("set custom reaction");
+            crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status_id).await;
+            assert_eq!(reaction_refs().await, 1);
+            statuses::set_reaction(pool, &status_id, &reactor.id, "🔥")
+                .await
+                .expect("replace reaction");
+            crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status_id).await;
+            assert_eq!(
+                reaction_refs().await,
+                0,
+                "replacing the custom glyph releases its ref"
+            );
+            statuses::set_reaction(pool, &status_id, &reactor.id, ":blob:")
+                .await
+                .expect("set custom reaction again");
+            crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status_id).await;
+            assert_eq!(reaction_refs().await, 1);
+            statuses::remove_reaction(pool, &status_id, &reactor.id)
+                .await
+                .expect("remove reaction");
+            crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status_id).await;
+            assert_eq!(reaction_refs().await, 0);
+        })
+        .await;
     }
 }

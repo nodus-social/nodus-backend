@@ -920,6 +920,7 @@ pub async fn destroy(
     let json = Json(dto(&state, &row, Some(&auth)).await?);
     nodus_server_store::statuses::delete_owned(state.store().pool(), &id, &auth.0.account.id)
         .await?;
+    crate::federated_media::clear_status_media_references(&state, &id).await;
     // Gone here means gone from every follower's cache: the row outlives the post, so
     // hydration could not tell a deleted id from a live one on its own.
     crate::home::hide(&state, &row.account_id, &id).await;

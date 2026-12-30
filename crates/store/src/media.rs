@@ -8,10 +8,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
 pub use crate::media_refs::{
-    add_media_reference, delete_expired_orphans, federated_media_by_url, prune_dangling_references,
-    record_federated_media_source, references, references_for, replace_media_references,
-    MediaReferences, PrunedMedia, HOLDER_ACCOUNT_DECORATION, HOLDER_ACCOUNT_EMOJI,
-    HOLDER_ACCOUNT_ROLE_ICON, HOLDER_CUSTOM_EMOJI, HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_EMOJI,
+    add_media_reference, delete_expired_orphans, delete_expired_remote_orphans,
+    federated_media_by_url, prune_dangling_references, record_federated_media_source, references,
+    references_for, replace_media_references, MediaReferences, PrunedMedia,
+    HOLDER_ACCOUNT_DECORATION, HOLDER_ACCOUNT_EMOJI, HOLDER_ACCOUNT_ROLE_ICON, HOLDER_CUSTOM_EMOJI,
+    HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_EMOJI, HOLDER_STATUS_LINK_PREVIEW,
     HOLDER_STATUS_REACTION_EMOJI,
 };
 

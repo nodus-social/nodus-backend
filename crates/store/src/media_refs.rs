@@ -12,15 +12,18 @@
 //! - a library cover (`library.cover_media_id`);
 //! - a scheduled post's `media_ids` (stored in `scheduled_status.params`);
 //! - a custom emoji (`custom_emoji.media_id`);
+//! - a live status link preview card (`status_link_preview.card` image/favicon);
 //! - a live `media_reference` holder (status/reaction emojis, account emojis/role icons/
-//!   avatar decorations, link preview images, custom emojis).
+//!   avatar decorations, link preview images, custom emojis, status link previews).
 //!
-//! Remote attachments never count: their bytes live on the peer and their digest is a
-//! synthetic key, so only local uploads and federated media (`remote = false`) are pruned.
+//! Remote attachments never count as local blobs: their bytes live on the peer and their
+//! digest is a synthetic key, so only local uploads and federated media (`remote = false`)
+//! are pruned by digest. Remote `media_attachment` metadata rows are still swept when no
+//! live holder names them, through [`delete_expired_remote_orphans`].
 
 use std::collections::HashMap;
 
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 
 /// Every reference currently holding one media row.
 ///
@@ -48,7 +51,8 @@ pub struct MediaReferences {
     pub private_style: bool,
     /// The library whose cover names this media id, when one does.
     pub library_id: Option<String>,
-    /// True when a custom emoji or live `media_reference` row names this media id.
+    /// True when a custom emoji, link preview card, or live `media_reference` names this
+    /// media id.
     pub asset_referenced: bool,
 }
 
@@ -67,52 +71,84 @@ impl MediaReferences {
     }
 }
 
+/// Whether a preview card's `image` or `favicon` names `/media/{media_id}`.
+///
+/// The same predicate is shared with `link_previews::prune` so a cached URL expiring at
+/// seven days can never make a live status card's image look unreferenced.
+pub(crate) fn card_references_media(card_alias: &str, media_expr: &str) -> String {
+    format!(
+        "(strpos(COALESCE({card_alias}.card->>'image', ''), '/media/' || {media_expr}) > 0 \
+          OR strpos(COALESCE({card_alias}.card->>'favicon', ''), '/media/' || {media_expr}) > 0)"
+    )
+}
+
 /// The shared reference projection used by every query below.
 ///
 /// One definition keeps the prune predicate and the library's detail lookup from drifting:
 /// both select these aliases against `media_attachment m`.
-const REFERENCE_COLUMNS: &str = "\
-    (SELECT s.id FROM status s \
+fn reference_columns() -> String {
+    let live_card = card_references_media("slp", "m.id");
+    let live_url_card = card_references_media("lpu", "m.id");
+    let url_card = card_references_media("lpu", "mr.media_id");
+    let status_card = card_references_media("slp", "mr.media_id");
+    format!(
+        "  (SELECT s.id FROM status s \
       WHERE s.id = m.status_id AND s.deleted_at IS NULL) AS status_id, \
-    (SELECT sch.id FROM scheduled_status sch \
+     (SELECT sch.id FROM scheduled_status sch \
       WHERE EXISTS ( \
         SELECT 1 FROM jsonb_array_elements_text( \
           COALESCE(sch.params -> 'media_ids', '[]'::jsonb) \
         ) AS entry(value) \
         WHERE entry.value = m.id \
       ) ORDER BY sch.scheduled_at ASC, sch.id ASC LIMIT 1) AS scheduled_id, \
-    EXISTS (SELECT 1 FROM account a \
+     EXISTS (SELECT 1 FROM account a \
              WHERE split_part(a.avatar_ref, '/', 1) = m.id) AS avatar, \
-    EXISTS (SELECT 1 FROM account a \
+     EXISTS (SELECT 1 FROM account a \
              WHERE split_part(a.header_ref, '/', 1) = m.id) AS header, \
-    EXISTS (SELECT 1 FROM account_style_public sp \
+     EXISTS (SELECT 1 FROM account_style_public sp \
              CROSS JOIN LATERAL jsonb_array_elements( \
                COALESCE(sp.regions -> 'top' -> 'slots', '[]'::jsonb) \
                || COALESCE(sp.regions -> 'left' -> 'slots', '[]'::jsonb) \
                || COALESCE(sp.regions -> 'right' -> 'slots', '[]'::jsonb) \
              ) AS slot(value) \
              WHERE slot.value ->> 'media_id' = m.id) AS published_style, \
-    EXISTS (SELECT 1 FROM account a \
+     EXISTS (SELECT 1 FROM account a \
              WHERE EXISTS ( \
                SELECT 1 FROM jsonb_path_query(a.client_metadata, '$.**.media_id') AS entry(value) \
                WHERE entry.value = to_jsonb(m.id) \
              )) AS private_style, \
-    (SELECT l.id FROM library l \
-      WHERE l.cover_media_id = m.id \
-      ORDER BY l.created_at ASC, l.id ASC LIMIT 1) AS library_id, \
-    (EXISTS (SELECT 1 FROM custom_emoji ce WHERE ce.media_id = m.id) \
-     OR EXISTS (SELECT 1 FROM media_reference mr \
-                 WHERE mr.media_id = m.id \
-                   AND ((mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
-                         AND EXISTS (SELECT 1 FROM status s \
-                                      WHERE s.id = mr.holder_id AND s.deleted_at IS NULL)) \
-                        OR (mr.holder_kind IN ('account_emoji', 'account_role_icon', 'account_decoration') \
-                            AND EXISTS (SELECT 1 FROM account a \
-                                         WHERE a.id = mr.holder_id AND a.deleted_at IS NULL)) \
-                        OR (mr.holder_kind = 'link_preview_image' \
-                            AND EXISTS (SELECT 1 FROM link_preview_url lpu \
-                                         WHERE lpu.url = mr.holder_id)) \
-                        OR mr.holder_kind = 'custom_emoji'))) AS asset_referenced";
+     (SELECT l.id FROM library l \
+       WHERE l.cover_media_id = m.id \
+       ORDER BY l.created_at ASC, l.id ASC LIMIT 1) AS library_id, \
+     (EXISTS (SELECT 1 FROM custom_emoji ce WHERE ce.media_id = m.id) \
+      OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                  JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                 WHERE {live_card}) \
+      OR EXISTS (SELECT 1 FROM link_preview_url lpu WHERE {live_url_card}) \
+      OR EXISTS (SELECT 1 FROM media_reference mr \
+                  WHERE mr.media_id = m.id \
+                    AND ((mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
+                          AND EXISTS (SELECT 1 FROM status s \
+                                       WHERE s.id = mr.holder_id AND s.deleted_at IS NULL)) \
+                         OR (mr.holder_kind IN ('account_emoji', 'account_role_icon', 'account_decoration') \
+                             AND EXISTS (SELECT 1 FROM account a \
+                                          WHERE a.id = mr.holder_id AND a.deleted_at IS NULL)) \
+                         OR (mr.holder_kind = 'link_preview_image' \
+                             AND (EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                           WHERE lpu.url = mr.holder_id AND {url_card}) \
+                                  OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                                              JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                             WHERE slp.url = mr.holder_id AND {status_card}))) \
+                         OR (mr.holder_kind = 'custom_emoji' \
+                             AND EXISTS (SELECT 1 FROM custom_emoji ce \
+                                          WHERE ce.host || ':' || ce.shortcode = mr.holder_id \
+                                            AND ce.media_id = mr.media_id)) \
+                         OR (mr.holder_kind = 'status_link_preview' \
+                             AND EXISTS (SELECT 1 FROM status_link_preview slp \
+                                          JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                         WHERE slp.status_id = mr.holder_id AND {status_card}))))) AS asset_referenced"
+    )
+}
 
 /// References for one media row, or `None` when the row does not exist.
 ///
@@ -123,8 +159,9 @@ pub async fn references(
     pool: &PgPool,
     media_id: &str,
 ) -> Result<Option<MediaReferences>, sqlx::Error> {
+    let columns = reference_columns();
     let sql = format!(
-        "SELECT m.id AS media_id, {REFERENCE_COLUMNS} \
+        "SELECT m.id AS media_id, {columns} \
          FROM media_attachment m WHERE m.id = $1"
     );
     sqlx::query_as::<_, MediaReferences>(&sql)
@@ -148,8 +185,9 @@ pub async fn references_for(
     if media_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let columns = reference_columns();
     let sql = format!(
-        "SELECT m.id AS media_id, {REFERENCE_COLUMNS} \
+        "SELECT m.id AS media_id, {columns} \
          FROM media_attachment m WHERE m.id = ANY($1)"
     );
     let rows = sqlx::query_as::<_, MediaReferences>(&sql)
@@ -183,9 +221,10 @@ pub struct PrunedMedia {
 /// When the transaction or one of its statements fails.
 pub async fn delete_expired_orphans(pool: &PgPool) -> Result<PrunedMedia, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let columns = reference_columns();
     let sql = format!(
         "WITH refs AS ( \
-             SELECT m.id AS media_id, {REFERENCE_COLUMNS} \
+             SELECT m.id AS media_id, {columns} \
              FROM media_attachment m \
              WHERE NOT m.remote AND m.created_at < now() - interval '24 hours' \
          ) \
@@ -221,6 +260,49 @@ pub async fn delete_expired_orphans(pool: &PgPool) -> Result<PrunedMedia, sqlx::
     })
 }
 
+/// Deletes expired `remote = true` attachment metadata rows that no live holder names.
+///
+/// These rows carry no local bytes or digests: they exist only while a status or other
+/// holder refers to a peer-hosted attachment. Rows still attached to a live status survive;
+/// rows left behind by a soft-deleted, replaced, or purged holder expire after the same
+/// 24-hour grace window as local uploads.
+///
+/// # Errors
+///
+/// When the transaction or one of its statements fails.
+pub async fn delete_expired_remote_orphans(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let columns = reference_columns();
+    let sql = format!(
+        "WITH refs AS ( \
+             SELECT m.id AS media_id, {columns} \
+             FROM media_attachment m \
+             WHERE m.remote AND m.created_at < now() - interval '24 hours' \
+         ) \
+         SELECT m.id FROM media_attachment m \
+         JOIN refs r ON r.media_id = m.id \
+         WHERE r.status_id IS NULL AND r.scheduled_id IS NULL \
+           AND NOT r.avatar AND NOT r.header \
+           AND NOT r.published_style AND NOT r.private_style \
+           AND r.library_id IS NULL AND NOT r.asset_referenced \
+         ORDER BY m.created_at ASC, m.id ASC \
+         LIMIT 200 \
+         FOR UPDATE OF m SKIP LOCKED"
+    );
+    let ids: Vec<String> = sqlx::query_scalar(&sql).fetch_all(&mut *tx).await?;
+    if ids.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let deleted = sqlx::query("DELETE FROM media_attachment WHERE id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(deleted)
+}
+
 /// Holder kinds recorded in `media_reference`.
 pub const HOLDER_STATUS_EMOJI: &str = "status_emoji";
 pub const HOLDER_STATUS_REACTION_EMOJI: &str = "status_reaction_emoji";
@@ -229,6 +311,7 @@ pub const HOLDER_ACCOUNT_ROLE_ICON: &str = "account_role_icon";
 pub const HOLDER_ACCOUNT_DECORATION: &str = "account_decoration";
 pub const HOLDER_LINK_PREVIEW_IMAGE: &str = "link_preview_image";
 pub const HOLDER_CUSTOM_EMOJI: &str = "custom_emoji";
+pub const HOLDER_STATUS_LINK_PREVIEW: &str = "status_link_preview";
 
 /// Records one `(media_id, holder_kind, holder_id)` reference, ignoring duplicates.
 pub async fn add_media_reference(
@@ -258,10 +341,23 @@ pub async fn replace_media_references(
     media_ids: &[String],
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    replace_media_references_conn(&mut tx, holder_kind, holder_id, media_ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Replaces all `media_reference` rows owned by `(holder_kind, holder_id)` inside a
+/// caller's transaction.
+pub(crate) async fn replace_media_references_conn(
+    conn: &mut PgConnection,
+    holder_kind: &str,
+    holder_id: &str,
+    media_ids: &[String],
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM media_reference WHERE holder_kind = $1 AND holder_id = $2")
         .bind(holder_kind)
         .bind(holder_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     if !media_ids.is_empty() {
         let mut unique: Vec<&str> = media_ids.iter().map(String::as_str).collect();
@@ -276,11 +372,10 @@ pub async fn replace_media_references(
             .bind(media_id)
             .bind(holder_kind)
             .bind(holder_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -302,8 +397,15 @@ pub async fn federated_media_by_url(
 /// Deletes `media_reference` rows whose holder is no longer live so a single pruning pass
 /// can immediately release the underlying `media_attachment`, `federated_media_source`
 /// (`ON DELETE CASCADE`), and unreferenced disk blobs.
+///
+/// Custom emoji references are validated against the live `custom_emoji` row (keyed by the
+/// canonical `host:shortcode` holder id), and link preview references are validated against
+/// either the live URL cache or a live status card whose `image`/`favicon` still names the
+/// media row.
 pub async fn prune_dangling_references(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+    let lpu_card = card_references_media("lpu", "mr.media_id");
+    let slp_card = card_references_media("slp", "mr.media_id");
+    let sql = format!(
         "DELETE FROM media_reference mr \
          WHERE (mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
                 AND NOT EXISTS (SELECT 1 FROM status s \
@@ -312,11 +414,25 @@ pub async fn prune_dangling_references(pool: &PgPool) -> Result<u64, sqlx::Error
                 AND NOT EXISTS (SELECT 1 FROM account a \
                                  WHERE a.id = mr.holder_id AND a.deleted_at IS NULL)) \
             OR (mr.holder_kind = 'link_preview_image' \
-                AND NOT EXISTS (SELECT 1 FROM link_preview_url lpu \
-                                 WHERE lpu.url = mr.holder_id))",
-    )
-    .execute(pool)
-    .await?;
+                AND NOT (EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                  WHERE lpu.url = mr.holder_id AND {lpu_card}) \
+                         OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                                     JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                    WHERE slp.url = mr.holder_id AND {slp_card}))) \
+            OR (mr.holder_kind = 'custom_emoji' \
+                AND NOT EXISTS (SELECT 1 FROM custom_emoji ce \
+                                 WHERE ce.host || ':' || ce.shortcode = mr.holder_id \
+                                   AND ce.media_id = mr.media_id)) \
+            OR (mr.holder_kind = 'status_link_preview' \
+                AND NOT EXISTS (SELECT 1 FROM status_link_preview slp \
+                                 JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                WHERE slp.status_id = mr.holder_id AND {slp_card})) \
+            OR mr.holder_kind NOT IN ( \
+                'status_emoji', 'status_reaction_emoji', 'account_emoji', \
+                'account_role_icon', 'account_decoration', 'link_preview_image', \
+                'custom_emoji', 'status_link_preview')",
+    );
+    let result = sqlx::query(&sql).execute(pool).await?;
     Ok(result.rows_affected())
 }
 
@@ -336,4 +452,158 @@ pub async fn record_federated_media_source(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// A media id owned by an account that another live holder still names.
+///
+/// Account-scoped holders belonging to the purged account are deliberately excluded: a
+/// deleted author's own profile and posts must not keep their uploads alive, but shared
+/// federated assets used by another account's live status, emoji, or preview must survive.
+fn external_reference_clause() -> String {
+    let live_card = card_references_media("slp", "m.id");
+    let lpu_media_card = card_references_media("lpu", "m.id");
+    let url_card = card_references_media("lpu", "mr.media_id");
+    let status_card = card_references_media("slp", "mr.media_id");
+    format!(
+        "EXISTS (SELECT 1 FROM status s \
+                  WHERE s.id = m.status_id AND s.deleted_at IS NULL AND s.account_id <> $1) \
+         OR EXISTS (SELECT 1 FROM scheduled_status sch \
+                    WHERE sch.account_id <> $1 AND EXISTS ( \
+                      SELECT 1 FROM jsonb_array_elements_text( \
+                        COALESCE(sch.params -> 'media_ids', '[]'::jsonb) \
+                      ) AS entry(value) \
+                      WHERE entry.value = m.id \
+                    )) \
+         OR EXISTS (SELECT 1 FROM account a \
+                    WHERE a.id <> $1 \
+                      AND (split_part(a.avatar_ref, '/', 1) = m.id \
+                           OR split_part(a.header_ref, '/', 1) = m.id)) \
+         OR EXISTS (SELECT 1 FROM account_style_public sp \
+                    WHERE sp.account_id <> $1 AND EXISTS ( \
+                      SELECT 1 FROM jsonb_array_elements( \
+                        COALESCE(sp.regions -> 'top' -> 'slots', '[]'::jsonb) \
+                        || COALESCE(sp.regions -> 'left' -> 'slots', '[]'::jsonb) \
+                        || COALESCE(sp.regions -> 'right' -> 'slots', '[]'::jsonb) \
+                      ) AS slot(value) \
+                      WHERE slot.value ->> 'media_id' = m.id \
+                    )) \
+         OR EXISTS (SELECT 1 FROM account a \
+                    WHERE a.id <> $1 AND EXISTS ( \
+                      SELECT 1 FROM jsonb_path_query(a.client_metadata, '$.**.media_id') AS entry(value) \
+                      WHERE entry.value = to_jsonb(m.id) \
+                    )) \
+         OR EXISTS (SELECT 1 FROM custom_emoji ce \
+                    WHERE ce.media_id = m.id \
+                      AND (ce.owner_account_id IS NULL OR ce.owner_account_id <> $1)) \
+         OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                     JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                    WHERE s.account_id <> $1 AND {live_card}) \
+         OR EXISTS (SELECT 1 FROM link_preview_url lpu WHERE {lpu_media_card}) \
+         OR EXISTS (SELECT 1 FROM media_reference mr \
+                    WHERE mr.media_id = m.id AND (( \
+                      mr.holder_kind IN ('status_emoji', 'status_reaction_emoji') \
+                      AND EXISTS (SELECT 1 FROM status s \
+                                   WHERE s.id = mr.holder_id AND s.deleted_at IS NULL \
+                                     AND s.account_id <> $1)) \
+                      OR (mr.holder_kind IN ('account_emoji', 'account_role_icon', 'account_decoration') \
+                          AND EXISTS (SELECT 1 FROM account a \
+                                       WHERE a.id = mr.holder_id AND a.deleted_at IS NULL \
+                                         AND a.id <> $1)) \
+                      OR (mr.holder_kind = 'link_preview_image' \
+                          AND (EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                        WHERE lpu.url = mr.holder_id AND {url_card}) \
+                               OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                                           JOIN status s ON s.id = slp.status_id \
+                                             AND s.deleted_at IS NULL AND s.account_id <> $1 \
+                                          WHERE slp.url = mr.holder_id AND {status_card}))) \
+                      OR (mr.holder_kind = 'custom_emoji' \
+                          AND EXISTS (SELECT 1 FROM custom_emoji ce \
+                                       WHERE ce.host || ':' || ce.shortcode = mr.holder_id \
+                                         AND ce.media_id = mr.media_id \
+                                         AND (ce.owner_account_id IS NULL \
+                                              OR ce.owner_account_id <> $1))) \
+                      OR (mr.holder_kind = 'status_link_preview' \
+                          AND EXISTS (SELECT 1 FROM status_link_preview slp \
+                                       JOIN status s ON s.id = slp.status_id \
+                                         AND s.deleted_at IS NULL AND s.account_id <> $1 \
+                                      WHERE slp.status_id = mr.holder_id AND {status_card}))))"
+    )
+}
+
+/// System owner used only when a purged account owns shared media and no other live local
+/// account exists to take it over. The sentinel is hidden from lookups/search and never
+/// selected by `purge_due`.
+const MEDIA_SYSTEM_OWNER_ID: &str = "00000000000000000000000000";
+
+async fn fallback_media_owner(
+    conn: &mut PgConnection,
+    excluded_account_id: &str,
+) -> Result<String, sqlx::Error> {
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM account \
+          WHERE local AND deleted_at IS NULL AND id <> $1 \
+          ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .bind(excluded_account_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    sqlx::query(
+        "INSERT INTO account \
+             (id, username, display_name, note, local, deleted_at, suspended_at, approved) \
+         VALUES ($1, $2, '', '', true, now(), now(), true) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(MEDIA_SYSTEM_OWNER_ID)
+    .bind(format!("__nodus_media_{MEDIA_SYSTEM_OWNER_ID}"))
+    .execute(&mut *conn)
+    .await?;
+    Ok(MEDIA_SYSTEM_OWNER_ID.to_owned())
+}
+
+/// Detaches or deletes media owned by an account that is being erased.
+///
+/// Media still named by another live holder (another account's status, emoji, profile, or
+/// preview, or a shared global custom emoji / URL preview cache) is reassigned to a surviving
+/// owner before the account's own rows are deleted. This prevents `ON DELETE CASCADE` on
+/// `media_attachment.account_id` from wiping shared federated assets. Returns the number of
+/// unshared rows deleted.
+pub(crate) async fn purge_account_media(
+    conn: &mut PgConnection,
+    account_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let clause = external_reference_clause();
+    let sql = format!(
+        "SELECT m.id FROM media_attachment m \
+          WHERE m.account_id = $1 AND ({clause}) \
+          FOR UPDATE OF m"
+    );
+    let shared: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(account_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    if !shared.is_empty() {
+        let owner = fallback_media_owner(&mut *conn, account_id).await?;
+        sqlx::query(
+            "UPDATE library SET cover_media_id = NULL \
+              WHERE account_id = $1 AND cover_media_id = ANY($2)",
+        )
+        .bind(account_id)
+        .bind(&shared)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("UPDATE media_attachment SET account_id = $2 WHERE id = ANY($1)")
+            .bind(&shared)
+            .bind(&owner)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let deleted = sqlx::query("DELETE FROM media_attachment WHERE account_id = $1")
+        .bind(account_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(deleted)
 }

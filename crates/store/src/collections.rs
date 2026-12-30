@@ -170,7 +170,7 @@ pub async fn delete_user_custom_emoji(
 }
 
 /// Extracts a local media ULID from `/media/{id}` or `https://host/media/{id}`.
-fn extract_local_media_id(url: &str) -> Option<String> {
+pub(crate) fn extract_local_media_id(url: &str) -> Option<String> {
     let path = if url.starts_with('/') {
         url
     } else {
@@ -254,6 +254,45 @@ pub async fn list_custom_emojis_for_federation(
     )
     .bind(limit)
     .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// Lists `custom_emoji` rows that still need local media federation, ordered by
+/// `(shortcode, host)` with keyset pagination.
+///
+/// A row whose URL is already local to this instance is skipped; a row with no
+/// `media_id` whose URL points at `/media/{id}` is included so the local id can be
+/// attached without a fetch. The caller binds its own origin prefixes so the query
+/// narrows as rows are rewritten to local `/media/{id}` URLs.
+pub async fn list_custom_emojis_needing_federation(
+    pool: &PgPool,
+    after: Option<(&str, &str)>,
+    media_prefix: &str,
+    origin_prefix: &str,
+    domain_https: &str,
+    domain_http: &str,
+    limit: i64,
+) -> Result<Vec<CustomEmojiBackfillRow>, sqlx::Error> {
+    let (after_shortcode, after_host) = after.map_or((None, None), |(s, h)| (Some(s), Some(h)));
+    sqlx::query_as::<_, CustomEmojiBackfillRow>(
+        "SELECT shortcode, host, url, media_id, owner_account_id FROM custom_emoji \
+         WHERE ($1::text IS NULL OR (shortcode, host) > ($1::text, $2::text)) \
+           AND ( \
+             ((url LIKE 'http://%' OR url LIKE 'https://%') \
+              AND url NOT LIKE $3 || '%' AND url NOT LIKE $4 || '%' \
+              AND url NOT LIKE $5 || '%' AND url NOT LIKE $6 || '%') \
+             OR (media_id IS NULL AND (url LIKE '/media/%' OR url LIKE $3 || '%')) \
+           ) \
+         ORDER BY shortcode ASC, host ASC LIMIT $7",
+    )
+    .bind(after_shortcode)
+    .bind(after_host)
+    .bind(media_prefix)
+    .bind(origin_prefix)
+    .bind(domain_https)
+    .bind(domain_http)
+    .bind(limit)
     .fetch_all(pool)
     .await
 }

@@ -178,7 +178,7 @@ async fn refresh_rows_within(
 /// Reads one due status's counts and stores them, or records the failed read.
 async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -> StatusRow {
     let before = budget.refusals();
-    let Some(counts) = fetch_counts(state, &row, budget).await else {
+    let Some(mut counts) = fetch_counts(state, &row, budget).await else {
         if budget.refused_since(before) {
             tracing::debug!(
                 status = %row.id,
@@ -189,8 +189,31 @@ async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -
         record_failure(state, &row.id).await;
         return row;
     };
+    let reactions_emojis_updated = counts.reaction_emojis.is_some();
+    let mut pending_reaction_emojis = None;
+    if let Some(incoming) = counts.reaction_emojis.as_ref() {
+        let landed =
+            crate::federated_media::land_reaction_emoji_map(state, &row.id, incoming).await;
+        if !landed.pending.is_empty() {
+            pending_reaction_emojis = Some(landed.pending);
+        }
+        counts.reaction_emojis = Some(landed.landed);
+    }
     match store_counts::save(state.store().pool(), &row.id, &counts).await {
-        Ok(Some(updated)) => updated,
+        Ok(Some(updated)) => {
+            if reactions_emojis_updated {
+                crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
+            }
+            if let Some(pending) = pending_reaction_emojis {
+                crate::federated_media::spawn_reaction_emoji_federation(
+                    state.clone(),
+                    row.account_id.clone(),
+                    row.id.clone(),
+                    pending,
+                );
+            }
+            updated
+        }
         Ok(None) => row,
         Err(error) => {
             tracing::warn!(status = %row.id, %error, "could not store remote status counts");

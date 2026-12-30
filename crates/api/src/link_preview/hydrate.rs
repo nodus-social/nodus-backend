@@ -110,7 +110,10 @@ pub(super) async fn refresh_cards_for_rows(
     for (row, link, previous) in pending {
         if let Some(cached) = url_cache.get(&link.url) {
             if !link_previews::due_url(Some(cached), now) {
-                let card = cached.card.clone();
+                let mut card = cached.card.clone();
+                if federate_card(state, &row.account_id, &link.url, &mut card).await {
+                    save_url(pool, &link.url, &card, cached.failed).await;
+                }
                 save_status(pool, &row.id, &link.url, &card, cached.failed).await;
                 result.insert(row.id.clone(), card);
                 continue;
@@ -129,16 +132,27 @@ pub(super) async fn refresh_cards_for_rows(
             .map(|previous| previous.card.clone())
             .or_else(|| url_cache.get(&link.url).map(|cached| cached.card.clone()));
         let failed = resolved.failed;
-        let card = match (resolved.card, old_card) {
+        let mut card = match (resolved.card, old_card) {
             (Some(card), _) => card.to_json(),
             (None, Some(old)) => old,
             (None, None) => cards::fallback_card(&link.url).to_json(),
         };
+        federate_card(state, &row.account_id, &link.url, &mut card).await;
         save_url(pool, &link.url, &card, failed).await;
         save_status(pool, &row.id, &link.url, &card, failed).await;
         result.insert(row.id.clone(), card);
     }
     result
+}
+
+async fn federate_card(
+    state: &AppState,
+    owner_account_id: &str,
+    link_url: &str,
+    card: &mut Value,
+) -> bool {
+    crate::federated_media::federate_preview_image_fields(state, owner_account_id, link_url, card)
+        .await
 }
 
 fn unique_non_wrappers(rows: &[StatusRow]) -> Vec<&StatusRow> {

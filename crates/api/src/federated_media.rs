@@ -9,17 +9,19 @@
 //! `media_reference` tracks every live non-attachment holder (including posts/reactions
 //! that use an emoji) so orphan pruning keeps referenced media alive.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use tokio::sync::Notify;
 
 use nodus_server_core::id::Id;
 use nodus_server_core::instance::InstanceConfig;
+use nodus_server_store::accounts::{self, AccountRow};
 use nodus_server_store::media::{
     self, MediaRow, HOLDER_ACCOUNT_DECORATION, HOLDER_ACCOUNT_EMOJI, HOLDER_ACCOUNT_ROLE_ICON,
     HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_EMOJI, HOLDER_STATUS_REACTION_EMOJI,
@@ -380,24 +382,6 @@ pub(crate) async fn ingest_url(
     Some(media_id)
 }
 
-/// Ingests `remote_url` and records a `media_reference` row for `(holder_kind, holder_id)`.
-pub(crate) async fn ingest_url_and_ref(
-    state: &AppState,
-    owner_account_id: &str,
-    remote_url: &str,
-    max_bytes: usize,
-    holder_kind: &str,
-    holder_id: &str,
-) -> Option<String> {
-    let media_id = ingest_url(state, owner_account_id, remote_url, max_bytes).await?;
-    if let Err(error) =
-        media::add_media_reference(state.store().pool(), &media_id, holder_kind, holder_id).await
-    {
-        tracing::debug!(%error, %media_id, %holder_kind, %holder_id, "could not record media_reference");
-    }
-    Some(media_id)
-}
-
 /// Promotes an existing `remote = true` `media_attachment` row into a local federated row
 /// by fetching its bytes, writing them to `<NODUS_MEDIA_DIR>/<digest>`, computing BlurHash
 /// and dimensions, and setting `remote = false`.
@@ -490,6 +474,129 @@ pub(crate) struct AccountAssetResult {
     pub avatar_blurhash: Option<String>,
     pub banner_blurhash: Option<String>,
     pub changed_json: bool,
+}
+
+/// Clears stale profile picture references and their placeholders when a remote actor
+/// republishes a new avatar or header URL, so DTO fallback serves the new URL and the
+/// incremental sweep can re-federate it while any fetch is pending.
+pub(crate) async fn clear_stale_profile_refs(
+    pool: &PgPool,
+    account_id: &str,
+    avatar_changed: bool,
+    header_changed: bool,
+) -> Result<(), sqlx::Error> {
+    if !avatar_changed && !header_changed {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE account SET \
+             avatar_ref = CASE WHEN $2 THEN NULL ELSE avatar_ref END, \
+             avatar_blurhash = CASE WHEN $2 THEN NULL ELSE avatar_blurhash END, \
+             header_ref = CASE WHEN $3 THEN NULL ELSE header_ref END, \
+             banner_blurhash = CASE WHEN $3 THEN NULL ELSE banner_blurhash END, \
+             updated_at = now() \
+         WHERE id = $1 AND NOT local",
+    )
+    .bind(account_id)
+    .bind(avatar_changed)
+    .bind(header_changed)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether an existing profile reference already points at `remote_url`.
+async fn profile_ref_matches_url(
+    pool: &PgPool,
+    reference: Option<&str>,
+    remote_url: Option<&str>,
+) -> bool {
+    let Some(reference) = reference else {
+        return false;
+    };
+    let Some(remote_url) = remote_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return false;
+    };
+    let Some(media_id) = reference.split('/').next().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    match media::by_id(pool, media_id).await {
+        Ok(Some(row)) => row.remote_url.as_deref() == Some(remote_url),
+        _ => false,
+    }
+}
+
+/// Federates and persists an account row's profile assets in the current task, returning
+/// the federation result.
+pub(crate) async fn persist_account_assets(
+    state: &AppState,
+    row: &AccountRow,
+) -> AccountAssetResult {
+    let pool = state.store().pool();
+    let mut emojis = row.emojis.clone();
+    let mut roles = row.roles.clone();
+    let mut decorations = row.avatar_decorations.clone();
+    let assets = federate_account_assets(
+        state,
+        &row.id,
+        row.avatar_url.as_deref(),
+        row.header_url.as_deref(),
+        &mut emojis,
+        &mut roles,
+        &mut decorations,
+    )
+    .await;
+
+    let clear_avatar = assets.avatar_ref.is_none()
+        && row.avatar_ref.is_some()
+        && row
+            .avatar_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+        && !profile_ref_matches_url(pool, row.avatar_ref.as_deref(), row.avatar_url.as_deref())
+            .await;
+    let clear_header = assets.header_ref.is_none()
+        && row.header_ref.is_some()
+        && row
+            .header_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+        && !profile_ref_matches_url(pool, row.header_ref.as_deref(), row.header_url.as_deref())
+            .await;
+    if clear_avatar || clear_header {
+        let _ = clear_stale_profile_refs(pool, &row.id, clear_avatar, clear_header).await;
+    }
+    if assets.avatar_ref.is_some()
+        || assets.header_ref.is_some()
+        || assets.avatar_blurhash.is_some()
+        || assets.banner_blurhash.is_some()
+    {
+        let _ = accounts::set_profile_refs(
+            pool,
+            &row.id,
+            assets.avatar_ref.as_deref(),
+            assets.header_ref.as_deref(),
+            assets.avatar_blurhash.as_deref(),
+            assets.banner_blurhash.as_deref(),
+        )
+        .await;
+    }
+    if assets.changed_json {
+        if let Some(uri) = row.uri.as_deref() {
+            let _ = accounts::set_emojis(pool, uri, &emojis).await;
+            let _ = accounts::set_roles(pool, uri, &roles).await;
+            let _ = accounts::set_avatar_decorations(pool, uri, &decorations).await;
+        }
+    }
+    assets
+}
+
+/// Spawns background federation of an account's profile assets and persists the refs,
+/// BlurHashes, and rewritten JSON.
+pub(crate) fn spawn_account_asset_federation(state: AppState, row: AccountRow) {
+    tokio::spawn(async move {
+        let _ = persist_account_assets(&state, &row).await;
+    });
 }
 
 /// Federates an account's avatar/header URLs and its `emojis`, `roles[].icon_url`, and
@@ -620,8 +727,8 @@ pub(crate) async fn federate_account_assets(
 }
 
 /// Parses `:shortcode:` tokens from `texts`, resolves matching `custom_emoji.media_id`
-/// rows visible to `account_id`, and records `media_reference` rows under
-/// `HOLDER_STATUS_EMOJI` so posts using an emoji keep its media referenced.
+/// rows visible to `account_id`, and replaces the status's `HOLDER_STATUS_EMOJI`
+/// references so an edit or removal cannot leave an old emoji held.
 pub(crate) async fn record_local_status_emoji_refs(
     state: &AppState,
     account_id: &str,
@@ -637,55 +744,204 @@ pub(crate) async fn record_local_status_emoji_refs(
             }
         }
     }
-    if shortcodes.is_empty() {
-        return;
-    }
     let pool = state.store().pool();
-    let Ok(media_ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
-        pool,
-        &shortcodes,
-        Some(account_id),
-    )
-    .await
-    else {
-        return;
-    };
-    for media_id in media_ids {
-        let _ = media::add_media_reference(pool, &media_id, HOLDER_STATUS_EMOJI, status_id).await;
+    let mut media_ids = Vec::new();
+    if !shortcodes.is_empty() {
+        if let Ok(ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
+            pool,
+            &shortcodes,
+            Some(account_id),
+        )
+        .await
+        {
+            media_ids = ids;
+        }
     }
+    let _ = media::replace_media_references(pool, HOLDER_STATUS_EMOJI, status_id, &media_ids).await;
 }
 
-/// Resolves a reaction's `:shortcode:` key to `custom_emoji.media_id` and records a
-/// `media_reference` under `HOLDER_STATUS_REACTION_EMOJI`.
-pub(crate) async fn record_local_reaction_emoji_ref(
-    state: &AppState,
-    account_id: &str,
-    status_id: &str,
-    reaction: &str,
-) {
-    let shortcodes = extract_shortcodes(reaction);
-    if shortcodes.is_empty() {
-        return;
-    }
+/// Recomputes `HOLDER_STATUS_REACTION_EMOJI` references for `status_id` from every
+/// reaction source currently held: the origin's `remote_reaction_emojis` map (whose
+/// local `/media/{id}` values name media directly) and the local `status_reaction` rows
+/// (`:shortcode:` keys resolved through `custom_emoji`). Replacing the whole holder set
+/// clears references left behind by a replaced or removed reaction.
+pub(crate) async fn refresh_status_reaction_emoji_refs(state: &AppState, status_id: &str) {
     let pool = state.store().pool();
-    let Ok(media_ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
-        pool,
-        &shortcodes,
-        Some(account_id),
-    )
-    .await
-    else {
-        return;
-    };
-    for media_id in media_ids {
-        let _ =
-            media::add_media_reference(pool, &media_id, HOLDER_STATUS_REACTION_EMOJI, status_id)
-                .await;
+    let instance = state.instance();
+    let mut media_ids: Vec<String> = Vec::new();
+
+    let reactions: Vec<(String, String)> =
+        sqlx::query_as("SELECT account_id, reaction FROM status_reaction WHERE status_id = $1")
+            .bind(status_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    for (account_id, reaction) in reactions {
+        let shortcodes = extract_shortcodes(&reaction);
+        if shortcodes.is_empty() {
+            continue;
+        }
+        if let Ok(ids) = nodus_server_store::collections::custom_emoji_media_ids_by_shortcodes(
+            pool,
+            &shortcodes,
+            Some(&account_id),
+        )
+        .await
+        {
+            media_ids.extend(ids);
+        }
     }
+
+    let map: Option<Value> = sqlx::query_scalar(
+        "SELECT remote_reaction_emojis FROM status WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if let Some(Value::Object(map)) = map {
+        for value in map.values() {
+            if let Some(url) = value.as_str() {
+                if let Some(media_id) = extract_local_media_id(url, instance) {
+                    media_ids.push(media_id);
+                }
+            }
+        }
+    }
+    let _ =
+        media::replace_media_references(pool, HOLDER_STATUS_REACTION_EMOJI, status_id, &media_ids)
+            .await;
+}
+
+/// Drops all status emoji and reaction emoji references when a status is deleted.
+pub(crate) async fn clear_status_media_references(state: &AppState, status_id: &str) {
+    let pool = state.store().pool();
+    let _ = media::replace_media_references(pool, HOLDER_STATUS_EMOJI, status_id, &[]).await;
+    let _ =
+        media::replace_media_references(pool, HOLDER_STATUS_REACTION_EMOJI, status_id, &[]).await;
+}
+
+/// The reaction emoji map a count read lands in storage and the external entries left
+/// for background federation.
+pub(crate) struct LandedReactionEmojiMap {
+    pub landed: BTreeMap<String, String>,
+    pub pending: BTreeMap<String, String>,
+}
+
+/// Resolves freshly read reaction emoji URLs against what is already stored without any
+/// outbound fetch.
+///
+/// A value that is already local, or whose peer URL is present in
+/// `federated_media_source`, resolves to its local `/media/{id}` URL. A stored local value
+/// for the same key is kept when the fresh URL has no local row yet so a refresh cannot
+/// regress a chip back to an external peer URL; any external URL with no source mapping
+/// is returned in `pending` for the background federator.
+pub(crate) async fn land_reaction_emoji_map(
+    state: &AppState,
+    status_id: &str,
+    incoming: &BTreeMap<String, String>,
+) -> LandedReactionEmojiMap {
+    let pool = state.store().pool();
+    let instance = state.instance();
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT remote_reaction_emojis FROM status WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let previous_map = previous.as_ref().and_then(Value::as_object);
+    let mut landed = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    for (key, raw) in incoming {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if is_local_url(raw, instance) {
+            landed.insert(key.clone(), raw.to_owned());
+            continue;
+        }
+        if let Ok(Some(media_id)) = media::federated_media_by_url(pool, raw).await {
+            landed.insert(key.clone(), instance.url(&format!("/media/{media_id}")));
+            continue;
+        }
+        pending.insert(key.clone(), raw.to_owned());
+        if let Some(previous_url) = previous_map
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| is_local_url(value, instance))
+        {
+            landed.insert(key.clone(), previous_url.to_owned());
+        } else {
+            landed.insert(key.clone(), raw.to_owned());
+        }
+    }
+    LandedReactionEmojiMap { landed, pending }
+}
+
+/// Spawns the background hop that fetches and rewrites external custom reaction emoji URLs
+/// from one `notes/show` read so the read path never waits on an origin CDN.
+pub(crate) fn spawn_reaction_emoji_federation(
+    state: AppState,
+    owner_account_id: String,
+    status_id: String,
+    pending: BTreeMap<String, String>,
+) {
+    tokio::spawn(async move {
+        let instance = state.instance();
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for (key, raw) in &pending {
+            let raw = raw.trim();
+            if raw.is_empty() || is_local_url(raw, instance) {
+                continue;
+            }
+            if let Some(media_id) =
+                ingest_url(&state, &owner_account_id, raw, ASSET_MAX_BYTES).await
+            {
+                updates.push((key.clone(), instance.url(&format!("/media/{media_id}"))));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let pool = state.store().pool();
+        let current: Option<Value> = sqlx::query_scalar(
+            "SELECT remote_reaction_emojis FROM status WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(&status_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let Some(Value::Object(mut map)) = current else {
+            return;
+        };
+        let mut changed = false;
+        for (key, url) in updates {
+            if map.get(&key).and_then(Value::as_str) != Some(url.as_str()) {
+                map.insert(key, Value::String(url));
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = sqlx::query(
+                "UPDATE status SET remote_reaction_emojis = $2 WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(&status_id)
+            .bind(Value::Object(map))
+            .execute(pool)
+            .await;
+        }
+        refresh_status_reaction_emoji_refs(&state, &status_id).await;
+    });
 }
 
 /// Federates all `status_emoji` and `status.remote_reaction_emojis` URLs for `status_id`,
 /// rewriting their stored URLs to `/media/{id}` and updating `media_reference`.
+/// Already-local values are preserved as written.
 pub(crate) async fn federate_status_emoji_urls(
     state: &AppState,
     owner_account_id: &str,
@@ -698,11 +954,20 @@ pub(crate) async fn federate_status_emoji_urls(
     if let Ok(rows) = nodus_server_store::statuses::emojis_of(pool, status_id).await {
         let mut refs = Vec::new();
         for row in rows {
-            if let Some(media_id) =
-                ingest_url(state, owner_account_id, &row.url, ASSET_MAX_BYTES).await
+            let raw = row.url.trim().to_owned();
+            if raw.is_empty() {
+                continue;
+            }
+            if is_local_url(&raw, instance) {
+                if let Some(media_id) = extract_local_media_id(&raw, instance) {
+                    refs.push(media_id);
+                }
+                continue;
+            }
+            if let Some(media_id) = ingest_url(state, owner_account_id, &raw, ASSET_MAX_BYTES).await
             {
                 let local_url = instance.url(&format!("/media/{media_id}"));
-                if row.url != local_url {
+                if raw != local_url {
                     let _ = sqlx::query(
                         "UPDATE status_emoji SET url = $3 WHERE status_id = $1 AND shortcode = $2",
                     )
@@ -728,19 +993,21 @@ pub(crate) async fn federate_status_emoji_urls(
             .flatten();
     if let Some(Value::Object(mut map)) = map_opt {
         let mut changed = false;
-        let mut refs = Vec::new();
         for value in map.values_mut() {
             let Some(raw) = value.as_str().map(str::to_owned) else {
                 continue;
             };
-            if let Some(media_id) = ingest_url(state, owner_account_id, &raw, ASSET_MAX_BYTES).await
+            let raw = raw.trim();
+            if raw.is_empty() || is_local_url(raw, instance) {
+                continue;
+            }
+            if let Some(media_id) = ingest_url(state, owner_account_id, raw, ASSET_MAX_BYTES).await
             {
                 let local_url = instance.url(&format!("/media/{media_id}"));
                 if raw != local_url {
                     *value = Value::String(local_url);
                     changed = true;
                 }
-                refs.push(media_id);
             }
         }
         if changed {
@@ -750,14 +1017,12 @@ pub(crate) async fn federate_status_emoji_urls(
                 .execute(pool)
                 .await;
         }
-        let _ =
-            media::replace_media_references(pool, HOLDER_STATUS_REACTION_EMOJI, status_id, &refs)
-                .await;
     }
+    refresh_status_reaction_emoji_refs(state, status_id).await;
 }
 
-/// Federates a link preview card's `image` and `favicon` URLs and records
-/// `HOLDER_LINK_PREVIEW_IMAGE` references against `link_url`.
+/// Federates a link preview card's `image` and `favicon` URLs and replaces
+/// `HOLDER_LINK_PREVIEW_IMAGE` references against `link_url` to match the card.
 pub(crate) async fn federate_preview_image_fields(
     state: &AppState,
     owner_account_id: &str,
@@ -769,30 +1034,37 @@ pub(crate) async fn federate_preview_image_fields(
     };
     let mut changed = false;
     let instance = state.instance();
+    let mut refs = Vec::new();
     for key in ["image", "favicon"] {
         let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
-        if raw.trim().is_empty() {
+        let raw = raw.trim().to_owned();
+        if raw.is_empty() {
             continue;
         }
-        if let Some(media_id) = ingest_url_and_ref(
-            state,
-            owner_account_id,
-            &raw,
-            ASSET_MAX_BYTES,
-            HOLDER_LINK_PREVIEW_IMAGE,
-            link_url,
-        )
-        .await
-        {
+        if is_local_url(&raw, instance) {
+            if let Some(media_id) = extract_local_media_id(&raw, instance) {
+                refs.push(media_id);
+            }
+            continue;
+        }
+        if let Some(media_id) = ingest_url(state, owner_account_id, &raw, ASSET_MAX_BYTES).await {
             let local_url = instance.url(&format!("/media/{media_id}"));
             if raw != local_url {
                 obj.insert(key.to_owned(), Value::String(local_url));
                 changed = true;
             }
+            refs.push(media_id);
         }
     }
+    let _ = media::replace_media_references(
+        state.store().pool(),
+        HOLDER_LINK_PREVIEW_IMAGE,
+        link_url,
+        &refs,
+    )
+    .await;
     changed
 }
 

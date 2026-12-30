@@ -6,8 +6,9 @@
 //! color BlurHash placeholders and dimensions, and records `media_reference` rows across
 //! all surfaces.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -29,6 +30,14 @@ const STARTUP_DELAY: Duration = Duration::from_secs(15);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 const SWEEP_BATCH: i64 = 16;
 const FETCH_SPACING: Duration = Duration::from_millis(250);
+const INCREMENTAL_RETRY_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const INCREMENTAL_RECENT_CAP: usize = 50_000;
+const INCREMENTAL_ACCOUNT_BATCH: i64 = 12;
+const INCREMENTAL_STATUS_BATCH: i64 = 24;
+const INCREMENTAL_EMOJI_BATCH: i64 = 12;
+const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
+const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
+const INCREMENTAL_FETCH_SPACING: Duration = Duration::from_millis(150);
 
 static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
@@ -165,6 +174,438 @@ pub(crate) fn enqueue_status(state: AppState, status_id: String, domain: Option<
             enrich_row(&state, &row).await;
         }
     });
+}
+
+/// Local-origin URL prefixes used by the incremental sweep's "still external" SQL
+/// predicates. They mirror `federated_media::is_local_url`: a stored URL is skipped when
+/// it is a relative path or belongs to this instance's origin or domain.
+struct LocalUrlPatterns {
+    media_prefix: String,
+    origin_prefix: String,
+    domain_https: String,
+    domain_http: String,
+}
+
+impl LocalUrlPatterns {
+    fn for_state(state: &AppState) -> Self {
+        let instance = state.instance();
+        let base = instance.base_url.trim_end_matches('/');
+        Self {
+            media_prefix: format!("{base}/media/"),
+            origin_prefix: format!("{base}/"),
+            domain_https: format!("https://{}/", instance.domain),
+            domain_http: format!("http://{}/", instance.domain),
+        }
+    }
+}
+
+fn external_url_sql(expr: &str) -> String {
+    format!(
+        "(({expr}) LIKE 'http://%' OR ({expr}) LIKE 'https://%') \
+         AND ({expr}) NOT LIKE $3 || '%' \
+         AND ({expr}) NOT LIKE $4 || '%' \
+         AND ({expr}) NOT LIKE $5 || '%' \
+         AND ({expr}) NOT LIKE $6 || '%'"
+    )
+}
+
+/// Remote accounts missing a local avatar/header ref or carrying external asset URLs in
+/// their profile JSON. Paused domains are excluded in SQL so those rows never churn.
+fn accounts_needing_asset_federation_sql() -> String {
+    let emoji = external_url_sql("e->>'url'");
+    let role = external_url_sql("r->>'icon_url'");
+    let deco = external_url_sql("d->>'url'");
+    format!(
+        "SELECT a.id FROM account a \
+         WHERE a.deleted_at IS NULL AND a.domain IS NOT NULL \
+           AND ($1::text IS NULL OR a.id < $1) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM domain_pause dp \
+                WHERE dp.domain = a.domain::text \
+                  AND (dp.expires_at IS NULL OR dp.expires_at > now()) \
+           ) \
+           AND ( \
+               (NULLIF(BTRIM(COALESCE(a.avatar_url, '')), '') IS NOT NULL AND a.avatar_ref IS NULL) \
+               OR (NULLIF(BTRIM(COALESCE(a.header_url, '')), '') IS NOT NULL AND a.header_ref IS NULL) \
+               OR EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements( \
+                       CASE WHEN jsonb_typeof(a.emojis) = 'array' THEN a.emojis ELSE '[]'::jsonb END \
+                   ) e WHERE (e->>'url') IS NOT NULL AND {emoji} \
+               ) \
+               OR EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements( \
+                       CASE WHEN jsonb_typeof(a.roles) = 'array' THEN a.roles ELSE '[]'::jsonb END \
+                   ) r WHERE (r->>'icon_url') IS NOT NULL AND {role} \
+               ) \
+               OR EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements( \
+                       CASE WHEN jsonb_typeof(a.avatar_decorations) = 'array' \
+                            THEN a.avatar_decorations ELSE '[]'::jsonb END \
+                   ) d WHERE (d->>'url') IS NOT NULL AND {deco} \
+               ) \
+           ) \
+         ORDER BY a.id DESC LIMIT $2"
+    )
+}
+
+/// Live remote statuses whose `status_emoji` rows or `remote_reaction_emojis` map still
+/// contain an external URL. Paused author domains are excluded in SQL.
+fn statuses_needing_emoji_federation_sql() -> String {
+    let se = external_url_sql("se.url");
+    let map = external_url_sql("r.value");
+    format!(
+        "SELECT s.id, s.account_id FROM status s \
+         WHERE s.deleted_at IS NULL AND NOT s.local \
+           AND ($1::text IS NULL OR s.id < $1) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM account a JOIN domain_pause dp ON dp.domain = a.domain::text \
+                WHERE a.id = s.account_id \
+                  AND (dp.expires_at IS NULL OR dp.expires_at > now()) \
+           ) \
+           AND ( \
+               EXISTS (SELECT 1 FROM status_emoji se WHERE se.status_id = s.id AND {se}) \
+               OR EXISTS ( \
+                   SELECT 1 FROM jsonb_each_text( \
+                       CASE WHEN jsonb_typeof(s.remote_reaction_emojis) = 'object' \
+                            THEN s.remote_reaction_emojis ELSE '{{}}'::jsonb END \
+                   ) r WHERE {map} \
+               ) \
+           ) \
+         ORDER BY s.id DESC LIMIT $2"
+    )
+}
+
+fn link_preview_urls_needing_federation_sql() -> String {
+    let image = external_url_sql("card->>'image'");
+    let favicon = external_url_sql("card->>'favicon'");
+    format!(
+        "SELECT url, card FROM link_preview_url \
+         WHERE ($1::text IS NULL OR url < $1) \
+           AND (((card->>'image') IS NOT NULL AND {image}) \
+                OR ((card->>'favicon') IS NOT NULL AND {favicon})) \
+         ORDER BY url DESC LIMIT $2"
+    )
+}
+
+fn status_link_previews_needing_federation_sql() -> String {
+    let image = external_url_sql("card->>'image'");
+    let favicon = external_url_sql("card->>'favicon'");
+    format!(
+        "SELECT status_id, url, card FROM status_link_preview \
+         WHERE ($1::text IS NULL OR status_id < $1) \
+           AND (((card->>'image') IS NOT NULL AND {image}) \
+                OR ((card->>'favicon') IS NOT NULL AND {favicon})) \
+         ORDER BY status_id DESC LIMIT $2"
+    )
+}
+
+/// Process-local cursor and failure/retry cooldown for the incremental sweep.
+#[derive(Default)]
+struct IncrementalSweepState {
+    account_cursor: Option<String>,
+    status_cursor: Option<String>,
+    emoji_cursor: Option<(String, String)>,
+    link_url_cursor: Option<String>,
+    status_card_cursor: Option<String>,
+    recent: HashMap<String, Instant>,
+}
+
+impl IncrementalSweepState {
+    fn prune_recent(&mut self) {
+        self.recent
+            .retain(|_, at| at.elapsed() < INCREMENTAL_RETRY_COOLDOWN);
+        if self.recent.len() > INCREMENTAL_RECENT_CAP {
+            let half = INCREMENTAL_RETRY_COOLDOWN / 2;
+            self.recent.retain(|_, at| at.elapsed() < half);
+        }
+    }
+
+    fn can_attempt(&mut self, key: &str) -> bool {
+        self.prune_recent();
+        self.recent
+            .get(key)
+            .is_none_or(|at| at.elapsed() >= INCREMENTAL_RETRY_COOLDOWN)
+    }
+
+    fn remember_attempt(&mut self, key: &str) {
+        self.prune_recent();
+        self.recent.insert(key.to_owned(), Instant::now());
+    }
+}
+
+async fn incremental_sweep(state: &AppState, sweep: &mut IncrementalSweepState) {
+    let patterns = LocalUrlPatterns::for_state(state);
+    let pool = state.store().pool();
+    let media_root = crate::media::storage_dir();
+    let fallback_owner: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM account WHERE local AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    sweep_accounts(state, &patterns, sweep, &media_root).await;
+    sweep_status_emojis(state, &patterns, sweep).await;
+    sweep_custom_emojis(state, &patterns, sweep, fallback_owner.as_deref()).await;
+    sweep_link_previews(state, &patterns, sweep, fallback_owner.as_deref()).await;
+}
+
+async fn sweep_accounts(
+    state: &AppState,
+    patterns: &LocalUrlPatterns,
+    sweep: &mut IncrementalSweepState,
+    media_root: &std::path::Path,
+) {
+    let pool = state.store().pool();
+    let sql = accounts_needing_asset_federation_sql();
+    let rows: Vec<String> = match sqlx::query_scalar(&sql)
+        .bind(sweep.account_cursor.as_deref())
+        .bind(INCREMENTAL_ACCOUNT_BATCH)
+        .bind(&patterns.media_prefix)
+        .bind(&patterns.origin_prefix)
+        .bind(&patterns.domain_https)
+        .bind(&patterns.domain_http)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list accounts needing asset federation");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        sweep.account_cursor = None;
+        return;
+    }
+    sweep.account_cursor = rows.last().cloned();
+    let accounts = match state.store().batch().accounts(&rows).run().await {
+        Ok(outcome) => outcome.accounts,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not read account batch");
+            return;
+        }
+    };
+    for id in &rows {
+        let Some(account) = accounts.get(id) else {
+            continue;
+        };
+        let key = format!("account:{id}");
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        sweep.remember_attempt(&key);
+        match recompute_account_row(state, media_root, account).await {
+            AccountRecomputeOutcome::Updated | AccountRecomputeOutcome::Skipped => {}
+            AccountRecomputeOutcome::Failed => {
+                tracing::debug!(account = %id, "incremental sweep could not federate account assets");
+            }
+        }
+        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+    }
+}
+
+async fn sweep_status_emojis(
+    state: &AppState,
+    patterns: &LocalUrlPatterns,
+    sweep: &mut IncrementalSweepState,
+) {
+    let pool = state.store().pool();
+    let sql = statuses_needing_emoji_federation_sql();
+    let rows: Vec<(String, String)> = match sqlx::query_as(&sql)
+        .bind(sweep.status_cursor.as_deref())
+        .bind(INCREMENTAL_STATUS_BATCH)
+        .bind(&patterns.media_prefix)
+        .bind(&patterns.origin_prefix)
+        .bind(&patterns.domain_https)
+        .bind(&patterns.domain_http)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list statuses needing emoji federation");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        sweep.status_cursor = None;
+        return;
+    }
+    sweep.status_cursor = rows.last().map(|(id, _)| id.clone());
+    for (status_id, account_id) in &rows {
+        let key = format!("status:{status_id}");
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        sweep.remember_attempt(&key);
+        federated_media::federate_status_emoji_urls(state, account_id, status_id).await;
+        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+    }
+}
+
+async fn sweep_custom_emojis(
+    state: &AppState,
+    patterns: &LocalUrlPatterns,
+    sweep: &mut IncrementalSweepState,
+    fallback_owner: Option<&str>,
+) {
+    let pool = state.store().pool();
+    let after = sweep
+        .emoji_cursor
+        .as_ref()
+        .map(|(shortcode, host)| (shortcode.as_str(), host.as_str()));
+    let rows = match collections::list_custom_emojis_needing_federation(
+        pool,
+        after,
+        &patterns.media_prefix,
+        &patterns.origin_prefix,
+        &patterns.domain_https,
+        &patterns.domain_http,
+        INCREMENTAL_EMOJI_BATCH,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list custom emoji needing federation");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        sweep.emoji_cursor = None;
+        return;
+    }
+    if let Some(last) = rows.last() {
+        sweep.emoji_cursor = Some((last.shortcode.clone(), last.host.clone()));
+    }
+    for row in rows {
+        let key = format!("custom_emoji:{}@{}", row.host, row.shortcode);
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        let Some(owner_id) = row.owner_account_id.as_deref().or(fallback_owner) else {
+            continue;
+        };
+        sweep.remember_attempt(&key);
+        if let Some(media_id) =
+            federated_media::ingest_url(state, owner_id, &row.url, federated_media::ASSET_MAX_BYTES)
+                .await
+        {
+            let local_url = state.instance().url(&format!("/media/{media_id}"));
+            let _ = collections::set_custom_emoji_media(
+                pool,
+                &row.shortcode,
+                &row.host,
+                &local_url,
+                &media_id,
+            )
+            .await;
+            let holder = format!("{}:{}", row.host, row.shortcode);
+            let _ = media::add_media_reference(pool, &media_id, HOLDER_CUSTOM_EMOJI, &holder).await;
+        }
+        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+    }
+}
+
+async fn sweep_link_previews(
+    state: &AppState,
+    patterns: &LocalUrlPatterns,
+    sweep: &mut IncrementalSweepState,
+    fallback_owner: Option<&str>,
+) {
+    let Some(owner_id) = fallback_owner else {
+        return;
+    };
+    let pool = state.store().pool();
+    let sql = link_preview_urls_needing_federation_sql();
+    let rows: Vec<(String, Value)> = match sqlx::query_as(&sql)
+        .bind(sweep.link_url_cursor.as_deref())
+        .bind(INCREMENTAL_LINK_URL_BATCH)
+        .bind(&patterns.media_prefix)
+        .bind(&patterns.origin_prefix)
+        .bind(&patterns.domain_https)
+        .bind(&patterns.domain_http)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list link preview URLs needing federation");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        sweep.link_url_cursor = None;
+    } else {
+        sweep.link_url_cursor = rows.last().map(|(url, _)| url.clone());
+        for (url, mut card) in rows {
+            let key = format!("link_preview:{url}");
+            if !sweep.can_attempt(&key) {
+                continue;
+            }
+            sweep.remember_attempt(&key);
+            if federated_media::federate_preview_image_fields(state, owner_id, &url, &mut card)
+                .await
+            {
+                let _ = sqlx::query("UPDATE link_preview_url SET card = $2 WHERE url = $1")
+                    .bind(&url)
+                    .bind(&card)
+                    .execute(pool)
+                    .await;
+                let _ = sqlx::query("UPDATE status_link_preview SET card = $2 WHERE url = $1")
+                    .bind(&url)
+                    .bind(&card)
+                    .execute(pool)
+                    .await;
+            }
+            tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+        }
+    }
+
+    let sql = status_link_previews_needing_federation_sql();
+    let rows: Vec<(String, String, Value)> = match sqlx::query_as(&sql)
+        .bind(sweep.status_card_cursor.as_deref())
+        .bind(INCREMENTAL_STATUS_CARD_BATCH)
+        .bind(&patterns.media_prefix)
+        .bind(&patterns.origin_prefix)
+        .bind(&patterns.domain_https)
+        .bind(&patterns.domain_http)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list status preview cards needing federation");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        sweep.status_card_cursor = None;
+        return;
+    }
+    sweep.status_card_cursor = rows.last().map(|(status_id, _, _)| status_id.clone());
+    for (status_id, url, mut card) in rows {
+        let key = format!("status_link_preview:{status_id}");
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        sweep.remember_attempt(&key);
+        if federated_media::federate_preview_image_fields(state, owner_id, &url, &mut card).await {
+            let _ = sqlx::query("UPDATE status_link_preview SET card = $2 WHERE status_id = $1")
+                .bind(&status_id)
+                .bind(&card)
+                .execute(pool)
+                .await;
+            let _ = sqlx::query("UPDATE link_preview_url SET card = $2 WHERE url = $1")
+                .bind(&url)
+                .bind(&card)
+                .execute(pool)
+                .await;
+        }
+        tokio::time::sleep(INCREMENTAL_FETCH_SPACING).await;
+    }
 }
 
 /// Federates all remaining remote media and recomputes BlurHash placeholders and
@@ -586,6 +1027,7 @@ pub(crate) async fn run(state: AppState) {
     tokio::time::sleep(STARTUP_DELAY).await;
     let mut interval = tokio::time::interval(SWEEP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sweep = IncrementalSweepState::default();
     loop {
         interval.tick().await;
         let rows =
@@ -593,7 +1035,7 @@ pub(crate) async fn run(state: AppState) {
                 Ok(rows) => rows,
                 Err(error) => {
                     tracing::debug!(%error, "could not claim pending remote media previews");
-                    continue;
+                    Vec::new()
                 }
             };
         for (index, row) in rows.into_iter().enumerate() {
@@ -605,6 +1047,7 @@ pub(crate) async fn run(state: AppState) {
             };
             enrich_row(&state, &row).await;
         }
+        incremental_sweep(&state, &mut sweep).await;
     }
 }
 
@@ -701,5 +1144,43 @@ mod tests {
             .expect("compute_preview");
         assert!((4..=120).contains(&preview.blurhash.len()));
         assert_eq!((preview.width, preview.height), (16, 8));
+    }
+
+    #[test]
+    fn incremental_sweep_queries_narrow_to_missing_external_data_and_skip_pauses() {
+        let accounts = accounts_needing_asset_federation_sql();
+        assert!(accounts.contains("a.avatar_ref IS NULL"));
+        assert!(accounts.contains("a.header_ref IS NULL"));
+        assert!(accounts.contains("jsonb_array_elements"));
+        assert!(accounts.contains("domain_pause"));
+        assert!(accounts.contains("a.id < $1"));
+        assert!(accounts.contains("ORDER BY a.id DESC"));
+        assert!(accounts.contains("LIMIT $2"));
+
+        let statuses = statuses_needing_emoji_federation_sql();
+        assert!(statuses.contains("NOT s.local"));
+        assert!(statuses.contains("status_emoji"));
+        assert!(statuses.contains("remote_reaction_emojis"));
+        assert!(statuses.contains("domain_pause"));
+        assert!(statuses.contains("s.id < $1"));
+
+        let links = link_preview_urls_needing_federation_sql();
+        assert!(links.contains("card->>'image'"));
+        assert!(links.contains("card->>'favicon'"));
+        assert!(links.contains("url < $1"));
+        assert!(links.contains("NOT LIKE $3"));
+
+        let cards = status_link_previews_needing_federation_sql();
+        assert!(cards.contains("status_id < $1"));
+        assert!(cards.contains("card->>'image'"));
+    }
+
+    #[test]
+    fn incremental_sweep_cooldown_skips_a_recently_failed_key() {
+        let mut sweep = IncrementalSweepState::default();
+        assert!(sweep.can_attempt("account:one"));
+        sweep.remember_attempt("account:one");
+        assert!(!sweep.can_attempt("account:one"));
+        assert!(sweep.can_attempt("account:two"));
     }
 }

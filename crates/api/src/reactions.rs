@@ -47,13 +47,7 @@ pub async fn set(
         reaction.as_str(),
     )
     .await?;
-    crate::federated_media::record_local_reaction_emoji_ref(
-        &state,
-        &auth.0.account.id,
-        &status.id,
-        reaction.as_str(),
-    )
-    .await;
+    crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status.id).await;
     crate::outbox::deliver_emoji_react(
         &state,
         &auth.0.account.id,
@@ -82,6 +76,7 @@ pub async fn remove(
     .ok()
     .and_then(|mut map| map.remove(&status.id));
     statuses::remove_reaction(state.store().pool(), &status.id, &auth.0.account.id).await?;
+    crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status.id).await;
     if let Some(prev) = previous {
         crate::outbox::deliver_emoji_react(&state, &auth.0.account.id, &status, &prev, false).await;
     }

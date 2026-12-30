@@ -268,6 +268,7 @@ pub(crate) async fn by_id(pool: &PgPool, id: &str) -> Result<Option<AccountRow>,
 pub async fn purge(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     crate::link_previews::purge_for_account(&mut tx, id).await?;
+    crate::media_refs::purge_account_media(&mut tx, id).await?;
     let removed = sqlx::query("DELETE FROM account WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -372,6 +373,7 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
     for id in ids {
         let mut tx = pool.begin().await?;
         crate::link_previews::purge_for_account(&mut tx, &id).await?;
+        crate::media_refs::purge_account_media(&mut tx, &id).await?;
         let row = sqlx::query(
             "UPDATE account SET display_name = '', note = '', avatar_ref = NULL, \
                  header_ref = NULL, avatar_url = NULL, header_url = NULL, \
@@ -401,10 +403,6 @@ pub async fn purge_due(pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM oauth_token WHERE account_id = $1")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM media_attachment WHERE account_id = $1")
             .bind(&id)
             .execute(&mut *tx)
             .await?;

@@ -896,6 +896,13 @@ async fn create_note(
         &mention_ids,
     )
     .await?;
+    crate::federated_media::record_local_status_emoji_refs(
+        &state,
+        &auth.0.account.id,
+        &row.id,
+        &[&row.content, &row.spoiler_text],
+    )
+    .await;
     if let Some(target) = &renote_target {
         social::notify(
             state.store().pool(),
@@ -949,6 +956,7 @@ async fn delete_note(
     if !statuses::delete_owned(state.store().pool(), &local, &auth.0.account.id).await? {
         return Err(ApiError::not_found("No such note"));
     }
+    crate::federated_media::clear_status_media_references(&state, &local).await;
     if let Some(author) = author {
         crate::home::hide(&state, &author, &local).await;
     }
@@ -1079,6 +1087,7 @@ async fn create_reaction(
         reaction.as_str(),
     )
     .await?;
+    crate::federated_media::refresh_status_reaction_emoji_refs(&state, &row.id).await;
     Ok(Json(json!({})))
 }
 
@@ -1099,5 +1108,6 @@ async fn delete_reaction(
     auth.require_scope("write")?;
     let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     statuses::remove_reaction(state.store().pool(), &row.id, &auth.0.account.id).await?;
+    crate::federated_media::refresh_status_reaction_emoji_refs(&state, &row.id).await;
     Ok(Json(json!({})))
 }

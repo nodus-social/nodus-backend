@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::PgPool;
 
@@ -58,6 +59,10 @@ pub async fn save(
     status_id: &str,
     counts: &RemoteStatusCounts,
 ) -> Result<Option<StatusRow>, sqlx::Error> {
+    let reaction_emojis = match counts.reaction_emojis.as_ref() {
+        Some(incoming) => Some(merged_reaction_emojis(pool, status_id, incoming).await?),
+        None => None,
+    };
     let sql = format!(
         "UPDATE status SET \
              remote_favourites_count = COALESCE($2, remote_favourites_count), \
@@ -75,7 +80,7 @@ pub async fn save(
         .bind(counts.reblogs_count)
         .bind(counts.replies_count)
         .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
-        .bind(counts.reaction_emojis.as_ref().map(|map| Json(map.clone())))
+        .bind(reaction_emojis.as_ref().map(Json))
         .fetch_optional(pool)
         .await
 }
@@ -92,6 +97,10 @@ pub async fn record_inline(
     status_id: &str,
     counts: &RemoteStatusCounts,
 ) -> Result<(), sqlx::Error> {
+    let reaction_emojis = match counts.reaction_emojis.as_ref() {
+        Some(incoming) => Some(merged_reaction_emojis(pool, status_id, incoming).await?),
+        None => None,
+    };
     sqlx::query(
         "UPDATE status SET \
              remote_favourites_count = COALESCE($2, remote_favourites_count), \
@@ -106,7 +115,7 @@ pub async fn record_inline(
     .bind(counts.reblogs_count)
     .bind(counts.replies_count)
     .bind(counts.reactions.as_ref().map(|map| Json(map.clone())))
-    .bind(counts.reaction_emojis.as_ref().map(|map| Json(map.clone())))
+    .bind(reaction_emojis.as_ref().map(Json))
     .execute(pool)
     .await?;
     Ok(())
@@ -126,4 +135,101 @@ pub async fn mark_failed(pool: &PgPool, status_id: &str) -> Result<(), sqlx::Err
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The stored reaction emoji map a refresh lands, preserving values already rewritten to
+/// this instance's local `/media/{id}` URLs.
+async fn merged_reaction_emojis(
+    pool: &PgPool,
+    status_id: &str,
+    incoming: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, sqlx::Error> {
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT remote_reaction_emojis FROM status \
+          WHERE id = $1 AND NOT local AND deleted_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(merge_reaction_emojis(existing.as_ref(), incoming))
+}
+
+/// Keeps a stored local `/media/{id}` value when a fresh read carries an external peer URL
+/// for the same key, so a count refresh cannot regress a chip back to the origin CDN.
+fn merge_reaction_emojis(
+    existing: Option<&Value>,
+    incoming: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let existing_map = existing.and_then(Value::as_object);
+    let mut merged = BTreeMap::new();
+    for (key, raw) in incoming {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if crate::collections::extract_local_media_id(raw).is_some() {
+            merged.insert(key.clone(), raw.to_owned());
+            continue;
+        }
+        if let Some(previous) = existing_map
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| crate::collections::extract_local_media_id(value).is_some())
+        {
+            merged.insert(key.clone(), previous.to_owned());
+            continue;
+        }
+        merged.insert(key.clone(), raw.to_owned());
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, url)| ((*key).to_owned(), (*url).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn merge_keeps_a_local_media_value_over_a_raw_peer_url() {
+        let local = format!("https://social.test/media/{}", nodus_server_core::Id::new());
+        let existing = json!({ "blob@remote.test": local });
+        let merged = merge_reaction_emojis(
+            Some(&existing),
+            &map(&[("blob@remote.test", "https://cdn.remote.test/blob.webp")]),
+        );
+        assert_eq!(merged.get("blob@remote.test"), Some(&local));
+    }
+
+    #[test]
+    fn merge_accepts_a_new_local_value_and_clears_when_empty() {
+        let local = format!("/media/{}", nodus_server_core::Id::new());
+        let existing = json!({ "blob@remote.test": "https://cdn.remote.test/old.webp" });
+        let merged = merge_reaction_emojis(
+            Some(&existing),
+            &map(&[("blob@remote.test", local.as_str())]),
+        );
+        assert_eq!(merged.get("blob@remote.test"), Some(&local));
+        assert!(merge_reaction_emojis(Some(&existing), &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn merge_replaces_an_external_value_with_a_fresh_external_one() {
+        let existing = json!({ "blob@remote.test": "https://cdn.remote.test/old.webp" });
+        let merged = merge_reaction_emojis(
+            Some(&existing),
+            &map(&[("blob@remote.test", "https://cdn.remote.test/new.webp")]),
+        );
+        assert_eq!(
+            merged.get("blob@remote.test").map(String::as_str),
+            Some("https://cdn.remote.test/new.webp")
+        );
+    }
 }

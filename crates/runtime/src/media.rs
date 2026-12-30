@@ -70,6 +70,14 @@ pub async fn prune_media_in(store: &Store, media_root: &Path, variants_root: &Pa
         Ok(count) => tracing::info!(references = count, "pruned dangling media references"),
         Err(error) => tracing::warn!(%error, "could not prune dangling media references"),
     }
+    match media::delete_expired_remote_orphans(pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(
+            attachments = count,
+            "pruned unreferenced remote media metadata"
+        ),
+        Err(error) => tracing::warn!(%error, "could not prune remote media metadata"),
+    }
     match media::delete_expired_orphans(pool).await {
         Ok(pruned) => {
             if !pruned.original_digests.is_empty() || !pruned.variant_digests.is_empty() {

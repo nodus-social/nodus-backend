@@ -11,6 +11,9 @@ use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
 
 use crate::hydrate::RowMap;
+use crate::media_refs::{
+    card_references_media, HOLDER_LINK_PREVIEW_IMAGE, HOLDER_STATUS_LINK_PREVIEW,
+};
 
 /// How long a successfully fetched preview card is trusted.
 pub const TTL: Duration = Duration::hours(24);
@@ -88,6 +91,27 @@ pub async fn by_urls(pool: &PgPool, urls: &[String]) -> Result<RowMap<LinkPrevie
         .collect())
 }
 
+/// Local `media_attachment.id`s named by a preview card's `image` or `favicon` URL.
+fn local_media_ids(card: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for key in ["image", "favicon"] {
+        let Some(url) = card.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let mut remaining = url;
+        while let Some(index) = remaining.find("/media/") {
+            let after = &remaining[index + "/media/".len()..];
+            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            let candidate = &after[..end];
+            if !candidate.is_empty() && !ids.iter().any(|id| id == candidate) {
+                ids.push(candidate.to_owned());
+            }
+            remaining = &after[end..];
+        }
+    }
+    ids
+}
+
 /// Writes (or replaces) the preview card for one status.
 pub async fn save(
     pool: &PgPool,
@@ -96,6 +120,8 @@ pub async fn save(
     card: &Value,
     failed: bool,
 ) -> Result<(), sqlx::Error> {
+    let media_ids = local_media_ids(card);
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO status_link_preview (status_id, url, card, fetched_at, failed) \
          VALUES ($1, $2, $3, now(), $4) \
@@ -106,8 +132,37 @@ pub async fn save(
     .bind(url)
     .bind(card)
     .bind(failed)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    replace_status_preview_references(&mut tx, status_id, &media_ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Rewrites the status-card media references, keeping only media rows that still exist so
+/// an external URL that merely contains `/media/<id>` cannot fail the preview save.
+async fn replace_status_preview_references(
+    conn: &mut PgConnection,
+    status_id: &str,
+    media_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM media_reference WHERE holder_kind = $1 AND holder_id = $2")
+        .bind(HOLDER_STATUS_LINK_PREVIEW)
+        .bind(status_id)
+        .execute(&mut *conn)
+        .await?;
+    if !media_ids.is_empty() {
+        sqlx::query(
+            "INSERT INTO media_reference (media_id, holder_kind, holder_id) \
+             SELECT m.id, $2, $3 FROM media_attachment m WHERE m.id = ANY($1) \
+             ON CONFLICT (media_id, holder_kind, holder_id) DO NOTHING",
+        )
+        .bind(media_ids)
+        .bind(HOLDER_STATUS_LINK_PREVIEW)
+        .bind(status_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 
@@ -134,10 +189,17 @@ pub async fn save_url(
 
 /// Drops a status's stored preview, for content that no longer carries a link.
 pub async fn clear_for_status(pool: &PgPool, status_id: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM status_link_preview WHERE status_id = $1")
         .bind(status_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM media_reference WHERE holder_kind = $1 AND holder_id = $2")
+        .bind(HOLDER_STATUS_LINK_PREVIEW)
+        .bind(status_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -195,20 +257,46 @@ pub async fn purge_for_account(
 
 /// Prunes stale URL-cache entries and status preview rows whose status is gone or
 /// soft-deleted. Returns the counts removed as `(status_rows, url_rows)`.
+///
+/// A live status card keeps its media reference even after the shared URL cache entry
+/// expires; only references whose URL cache and live status card are both gone are
+/// released here so the next media prune can reclaim the media.
 pub async fn prune(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let status_rows = sqlx::query(
         "DELETE FROM status_link_preview p \
           WHERE NOT EXISTS (SELECT 1 FROM status s \
                              WHERE s.id = p.status_id AND s.deleted_at IS NULL)",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     let url_rows =
         sqlx::query("DELETE FROM link_preview_url WHERE fetched_at < now() - interval '7 days'")
-            .execute(pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
+    let lpu_card = card_references_media("lpu", "mr.media_id");
+    let slp_card = card_references_media("slp", "mr.media_id");
+    let sql = format!(
+        "DELETE FROM media_reference mr \
+         WHERE (mr.holder_kind = $1 \
+                AND NOT EXISTS (SELECT 1 FROM status_link_preview slp \
+                                  JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                 WHERE slp.status_id = mr.holder_id AND {slp_card})) \
+            OR (mr.holder_kind = $2 \
+                AND NOT (EXISTS (SELECT 1 FROM link_preview_url lpu \
+                                  WHERE lpu.url = mr.holder_id AND {lpu_card}) \
+                         OR EXISTS (SELECT 1 FROM status_link_preview slp \
+                                     JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+                                    WHERE slp.url = mr.holder_id AND {slp_card})))"
+    );
+    sqlx::query(&sql)
+        .bind(HOLDER_STATUS_LINK_PREVIEW)
+        .bind(HOLDER_LINK_PREVIEW_IMAGE)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok((status_rows, url_rows))
 }
 
