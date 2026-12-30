@@ -543,24 +543,25 @@ fn parse_retry_after(raw: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> O
         return None;
     }
     if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+        return (seconds > 0).then(|| Duration::from_secs(seconds));
     }
     let target = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
     let delta = target.with_timezone(&chrono::Utc) - now;
     if delta <= chrono::Duration::zero() {
-        Some(Duration::ZERO)
+        None
     } else {
-        delta.to_std().ok()
+        delta.to_std().ok().filter(|delay| !delay.is_zero())
     }
 }
 
 fn media_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
-    if let Some(delay) = retry_after {
-        delay.min(MEDIA_RETRY_AFTER_MAX)
-    } else {
-        let multiplier = 1u32 << attempt.min(2);
-        MEDIA_RETRY_BASE_DELAY.saturating_mul(multiplier)
-    }
+    retry_after.filter(|delay| !delay.is_zero()).map_or_else(
+        || {
+            let multiplier = 1u32 << attempt.min(2);
+            MEDIA_RETRY_BASE_DELAY.saturating_mul(multiplier)
+        },
+        |delay| delay.min(MEDIA_RETRY_AFTER_MAX),
+    )
 }
 
 async fn fetch_media_with_retry(
@@ -1344,10 +1345,8 @@ mod tests {
             Some(Duration::from_secs(2))
         );
         let past = now - chrono::Duration::seconds(5);
-        assert_eq!(
-            parse_retry_after(Some(&past.to_rfc2822()), now),
-            Some(Duration::ZERO)
-        );
+        assert_eq!(parse_retry_after(Some("0"), now), None);
+        assert_eq!(parse_retry_after(Some(&past.to_rfc2822()), now), None);
         let future = now + chrono::Duration::seconds(3);
         let parsed = parse_retry_after(Some(&future.to_rfc2822()), now).expect("future date");
         assert!(parsed >= Duration::from_secs(2) && parsed <= Duration::from_secs(4));
@@ -1364,6 +1363,10 @@ mod tests {
         assert_eq!(
             media_retry_delay(0, Some(Duration::from_secs(3))),
             Duration::from_secs(3)
+        );
+        assert_eq!(
+            media_retry_delay(0, Some(Duration::ZERO)),
+            Duration::from_millis(500)
         );
     }
 }
