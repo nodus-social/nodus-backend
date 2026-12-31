@@ -361,7 +361,8 @@ pub async fn status(
 ) -> ApiResult<Json<StatusPageDto>> {
     let params = query.params()?;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
-    let mut focused = crate::statuses::visible_status(&state, auth.as_ref(), &id).await?;
+    let mut focused =
+        crate::statuses::visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
     // A remote thread crawl is scheduled in the background when due; the page answers
     // from stored rows now and a later read serves what the crawl stored.
     let backfill_pending = match crate::backfill::prepare_thread(&state, &focused).await {

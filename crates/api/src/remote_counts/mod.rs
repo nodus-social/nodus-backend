@@ -15,6 +15,8 @@
 
 mod activitypub;
 mod misskey;
+
+pub(crate) use misskey::{note_target as misskey_note_target, NoteTarget as MisskeyNoteTarget};
 #[cfg(test)]
 mod tests;
 

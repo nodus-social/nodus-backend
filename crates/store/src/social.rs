@@ -660,7 +660,8 @@ pub async fn favourite(
     if inserted == 1 {
         sqlx::query(
             "UPDATE status SET favourites_count = \
-                 (SELECT count(*) FROM favourite WHERE status_id = $1) WHERE id = $1",
+                 (SELECT count(*) FROM favourite WHERE status_id = $1), \
+                 last_touched_at = now() WHERE id = $1",
         )
         .bind(status_id)
         .execute(pool)
@@ -692,7 +693,8 @@ pub async fn unfavourite(
     {
         sqlx::query(
             "UPDATE status SET favourites_count = \
-                 (SELECT count(*) FROM favourite WHERE status_id = $1) WHERE id = $1",
+                 (SELECT count(*) FROM favourite WHERE status_id = $1), \
+                 last_touched_at = now() WHERE id = $1",
         )
         .bind(status_id)
         .execute(pool)
@@ -709,6 +711,7 @@ pub async fn bookmark(pool: &PgPool, account_id: &str, status_id: &str) -> Resul
     .bind(status_id)
     .execute(pool)
     .await?;
+    crate::statuses::touch(pool, status_id).await?;
     Ok(())
 }
 
@@ -722,6 +725,7 @@ pub async fn unbookmark(
         .bind(status_id)
         .execute(pool)
         .await?;
+    crate::statuses::touch(pool, status_id).await?;
     Ok(())
 }
 

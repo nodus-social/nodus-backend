@@ -27,14 +27,14 @@ const MAX_REACTION_COUNT: i64 = 1_000_000_000;
 
 /// The three parts of a Misskey note URI this module needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NoteTarget {
+pub(crate) struct NoteTarget {
     pub origin: String,
     pub host: String,
     pub note_id: String,
 }
 
 /// A Misskey note URI, when the stored URI has the `/notes/{id}` shape.
-pub(super) fn note_target(uri: &str) -> Option<NoteTarget> {
+pub(crate) fn note_target(uri: &str) -> Option<NoteTarget> {
     let parsed = url::Url::parse(uri).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let segments: Vec<&str> = parsed

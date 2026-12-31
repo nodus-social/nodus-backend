@@ -70,7 +70,8 @@ pub async fn save(
              remote_replies_count = COALESCE($4, remote_replies_count), \
              remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END, \
              remote_reaction_emojis = CASE WHEN $6::jsonb IS NULL THEN remote_reaction_emojis ELSE $6::jsonb END, \
-             remote_counts_at = now(), remote_counts_failed = false \
+             remote_counts_at = now(), remote_counts_failed = false, \
+             last_touched_at = now() \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -107,7 +108,8 @@ pub async fn record_inline(
              remote_reblogs_count = COALESCE($3, remote_reblogs_count), \
              remote_replies_count = COALESCE($4, remote_replies_count), \
              remote_reactions = CASE WHEN $5::jsonb IS NULL THEN remote_reactions ELSE $5::jsonb END, \
-             remote_reaction_emojis = CASE WHEN $6::jsonb IS NULL THEN remote_reaction_emojis ELSE $6::jsonb END \
+             remote_reaction_emojis = CASE WHEN $6::jsonb IS NULL THEN remote_reaction_emojis ELSE $6::jsonb END, \
+             last_touched_at = now() \
           WHERE id = $1 AND NOT local AND deleted_at IS NULL",
     )
     .bind(status_id)

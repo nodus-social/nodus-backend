@@ -18,7 +18,7 @@ use tonic::{Request, Response, Status};
 
 /// An hour: media has a 24-hour grace, so anything faster is a scan for nothing.
 const TICK: Duration = Duration::from_secs(3600);
-/// Default retention for unreferenced cached remote statuses (`0` disables).
+/// Default retention for unreferenced cached remote statuses untouched locally (`0` disables).
 const DEFAULT_REMOTE_STATUS_RETENTION_DAYS: i64 = 14;
 /// Maximum unreferenced remote statuses pruned per hourly sweep.
 const REMOTE_STATUS_PRUNE_BATCH: i64 = 500;
@@ -149,7 +149,8 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
             Err(error) => tracing::warn!(%error, "could not prune stale link previews"),
         }
         // Unreferenced cached remote statuses (e.g. unfollowed profiles and remote live
-        // timeline posts) expire after `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default 14).
+        // timeline posts) expire after `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default 14)
+        // days without a local touch, not after the post's original publication age.
         let retention_days = remote_status_retention_days();
         if retention_days > 0 {
             match nodus_server_store::statuses::prune_unreferenced_remote(
@@ -162,7 +163,7 @@ async fn sweep(store: Store, wake: Arc<tokio::sync::Notify>) {
                 Ok(0) => {}
                 Ok(count) => tracing::info!(
                     statuses = count,
-                    retention_days,
+                    untouched_days = retention_days,
                     "pruned unreferenced cached remote statuses"
                 ),
                 Err(error) => {

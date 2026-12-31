@@ -40,6 +40,7 @@ pub async fn set_reaction(
     .bind(reaction)
     .execute(pool)
     .await?;
+    crate::statuses::touch(pool, status_id).await?;
     Ok(())
 }
 
@@ -54,6 +55,7 @@ pub async fn remove_reaction(
         .bind(account_id)
         .execute(pool)
         .await?;
+    crate::statuses::touch(pool, status_id).await?;
     Ok(())
 }
 

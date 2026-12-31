@@ -691,7 +691,7 @@ pub async fn show(
     MaybeAuth(auth): MaybeAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StatusDto>> {
-    let mut row = visible_status(&state, auth.as_ref(), &id).await?;
+    let mut row = visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
     crate::remote_counts::refresh_show(&state, &mut row).await;
     crate::media_preview::enqueue_statuses_on_demand(&state, std::slice::from_ref(&row));
     Ok(Json(dto(&state, &row, auth.as_ref()).await?))
@@ -1121,7 +1121,7 @@ pub async fn context(
 ) -> ApiResult<Response> {
     let params = query.params()?;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
-    let row = visible_status(&state, auth.as_ref(), &id).await?;
+    let row = visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
     // A remote post's replies and ancestors crawl in the background when due; the stored
     // conversation answers now and a later read serves the rows the crawl stored.
     let pending = match crate::backfill::prepare_thread(&state, &row).await {
@@ -1910,6 +1910,16 @@ pub(crate) async fn visible_status(
     id: &str,
 ) -> ApiResult<StatusRow> {
     visible_status_for_viewer(state, auth.map(|a| a.0.account.id.as_str()), id).await
+}
+
+/// Like [`visible_status`], but a direct link to a pruned remote status may resurrect the
+/// row from its origin before the ordinary visibility gates run.
+pub(crate) async fn visible_status_resurrecting(
+    state: &AppState,
+    auth: Option<&Auth>,
+    id: &str,
+) -> ApiResult<StatusRow> {
+    crate::refetch::visible_status(state, auth.map(|a| a.0.account.id.as_str()), id).await
 }
 
 pub(crate) async fn visible_status_for_viewer(

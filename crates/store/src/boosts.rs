@@ -58,7 +58,8 @@ pub async fn record_edge(
     if inserted {
         sqlx::query(
             "UPDATE status SET reblogs_count = \
-                 (SELECT count(*) FROM status_boost WHERE status_id = $1) \
+                 (SELECT count(*) FROM status_boost WHERE status_id = $1), \
+                 last_touched_at = now() \
              WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(status_id)
@@ -88,7 +89,8 @@ pub async fn remove_edge(
     if removed {
         sqlx::query(
             "UPDATE status SET reblogs_count = \
-                 (SELECT count(*) FROM status_boost WHERE status_id = $1) \
+                 (SELECT count(*) FROM status_boost WHERE status_id = $1), \
+                 last_touched_at = now() \
              WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(status_id)

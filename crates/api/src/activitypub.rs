@@ -2531,6 +2531,7 @@ pub(crate) async fn refresh_note_in_mode(
     .await?;
     screen_note(state, remote, &row, mode).await;
     crate::quote::apply(state, &row, quote.as_deref(), quote_fetch).await?;
+    statuses::touch(pool, &row.id).await?;
     Ok(())
 }
 

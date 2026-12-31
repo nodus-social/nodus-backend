@@ -392,6 +392,70 @@ pub async fn federated_media_by_url(
     .await
 }
 
+/// Whether `url` is referenced by a live row in the database.
+///
+/// This is the allowlist behind the web shell's `/public-api/image` proxy: only a remote
+/// URL the instance already stores for an account picture, emoji, attachment, banner, or
+/// link preview may be fetched on a reader's behalf. The comparison is exact against each
+/// stored source; nothing is fetched or rewritten here.
+///
+/// Soft-deleted statuses and accounts do not keep their profile/emoji/preview references
+/// live, while `media_attachment` (`meta.url`) and `federated_media_source` rows stay
+/// authoritative for the media lifecycle until the prune workers sweep them.
+///
+/// # Errors
+///
+/// When the lookup fails.
+pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM federated_media_source f WHERE f.remote_url = $1 \
+             UNION ALL \
+             SELECT 1 FROM media_attachment m WHERE m.meta->>'url' = $1 \
+             UNION ALL \
+             SELECT 1 FROM custom_emoji ce WHERE ce.url = $1 \
+             UNION ALL \
+             SELECT 1 FROM status_emoji se \
+               JOIN status s ON s.id = se.status_id AND s.deleted_at IS NULL \
+              WHERE se.url = $1 \
+             UNION ALL \
+             SELECT 1 FROM account a \
+              WHERE a.deleted_at IS NULL \
+                AND (a.avatar_url = $1 OR a.header_url = $1 \
+                     OR a.emojis @> jsonb_build_array(jsonb_build_object('url', $1::text)) \
+                     OR a.emojis @> jsonb_build_array(jsonb_build_object('static_url', $1::text)) \
+                     OR a.roles @> jsonb_build_array(jsonb_build_object('icon_url', $1::text)) \
+                     OR a.avatar_decorations @> jsonb_build_array(jsonb_build_object('url', $1::text))) \
+             UNION ALL \
+             SELECT 1 FROM status s \
+              WHERE s.deleted_at IS NULL \
+                AND s.remote_reaction_emojis <> '{}'::jsonb \
+                AND EXISTS ( \
+                    SELECT 1 FROM jsonb_each_text( \
+                        CASE WHEN jsonb_typeof(s.remote_reaction_emojis) = 'object' \
+                             THEN s.remote_reaction_emojis ELSE '{}'::jsonb END \
+                    ) e WHERE e.value = $1 \
+                ) \
+             UNION ALL \
+             SELECT 1 FROM status_link_preview slp \
+               JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
+              WHERE slp.card->>'image' = $1 OR slp.card->>'favicon' = $1 \
+             UNION ALL \
+             SELECT 1 FROM link_preview_url lpu \
+              WHERE lpu.card->>'image' = $1 OR lpu.card->>'favicon' = $1 \
+             UNION ALL \
+             SELECT 1 FROM account_style_public sp \
+               JOIN account a ON a.id = sp.account_id AND a.deleted_at IS NULL \
+              WHERE sp.regions @> jsonb_build_object('top', jsonb_build_object('slots', jsonb_build_array(jsonb_build_object('url', $1::text)))) \
+                 OR sp.regions @> jsonb_build_object('left', jsonb_build_object('slots', jsonb_build_array(jsonb_build_object('url', $1::text)))) \
+                 OR sp.regions @> jsonb_build_object('right', jsonb_build_object('slots', jsonb_build_array(jsonb_build_object('url', $1::text)))) \
+         )",
+    )
+    .bind(url)
+    .fetch_one(pool)
+    .await
+}
+
 /// Deletes `media_reference` rows whose holder is no longer live so a single pruning pass
 /// can immediately release the underlying `media_attachment`, `federated_media_source`
 /// (`ON DELETE CASCADE`), and unreferenced disk blobs.

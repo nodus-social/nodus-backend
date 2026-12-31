@@ -3,7 +3,9 @@
 //! Everything here is additive. A Mastodon client never calls it; a client that
 //! negotiated `nodus-1` uses it to replace a timeline refresh with a diff.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,7 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/nodus/capabilities", get(capabilities))
+        .route("/api/v1/nodus/media/referenced", get(media_referenced))
         .route("/api/v1/nodus/batch", post(batch))
         .route("/api/v1/nodus/events", get(events_gone))
         .route("/api/v1/nodus/sync/root", get(root))
@@ -394,6 +397,55 @@ async fn capabilities() -> Json<CapabilitiesDto> {
         contract: CONTRACT.to_owned(),
         features: crate::meta::features(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct ReferencedMediaQuery {
+    url: Option<String>,
+}
+
+/// The longest remote image URL the proxy and this checker accept.
+const MAX_REFERENCED_MEDIA_URL_BYTES: usize = 2048;
+
+/// The stored spelling of a valid remote image target, when `raw` is an absolute `https`
+/// URL within the proxy's bound.
+fn valid_referenced_media_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_REFERENCED_MEDIA_URL_BYTES {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then_some(trimmed)
+}
+
+/// `GET /api/v1/nodus/media/referenced?url=…` — whether the database references a remote
+/// image URL.
+///
+/// The web shell's `/public-api/image` proxy asks this before fetching a third-party
+/// picture, so an arbitrary internet URL cannot be relayed on this origin's name. The
+/// route requires no token because the proxy is public; it answers only a boolean and
+/// never fetches anything. `204` means referenced, `404` means not referenced, and a
+/// missing, non-`https`, or over-long URL is `400`.
+async fn media_referenced(
+    State(state): State<AppState>,
+    Query(query): Query<ReferencedMediaQuery>,
+) -> Result<Response, ApiError> {
+    let Some(raw) = query.url.as_deref() else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "url is required"));
+    };
+    let Some(url) = valid_referenced_media_url(raw) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "url must be an absolute https URL of at most 2048 bytes",
+        ));
+    };
+    let referenced =
+        nodus_server_store::media_refs::url_referenced(state.store().pool(), url).await?;
+    if referenced {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found("media URL is not referenced"))
+    }
 }
 
 async fn batch(

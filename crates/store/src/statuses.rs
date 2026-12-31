@@ -133,6 +133,18 @@ pub struct StatusRow {
     pub event_end_time: Option<DateTime<Utc>>,
 }
 
+/// Minimal identity of a status row including a soft-deleted tombstone, used by on-demand
+/// resurrection to decide whether a direct link that missed can be fetched from its origin.
+#[derive(Debug, Clone, FromRow)]
+pub struct StatusTombstone {
+    pub id: String,
+    pub account_id: String,
+    pub uri: Option<String>,
+    pub reblog_of_id: Option<String>,
+    pub local: bool,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
 pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s.content_html, \
      s.content_source, s.content_format, s.spoiler_text, s.visibility, s.sensitive, s.in_reply_to_id, s.in_reply_to_account_id, \
      s.reblog_of_id, s.group_id, s.language, s.local, s.edited_at, s.quarantined_at, s.pinned_at, s.pin_rank, s.created_at, \
@@ -200,6 +212,23 @@ pub async fn by_id(pool: &PgPool, id: &str) -> Result<Option<StatusRow>, sqlx::E
         .bind(id)
         .fetch_optional(pool)
         .await
+}
+
+/// One status by id, including a soft-deleted tombstone.
+///
+/// [`by_id`] answers whether the row is live; this answers what a tombstone still carries
+/// so a pruned remote link can be re-fetched and restored.
+pub async fn by_id_including_deleted(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<StatusTombstone>, sqlx::Error> {
+    sqlx::query_as::<_, StatusTombstone>(
+        "SELECT id, account_id, uri, reblog_of_id, local, deleted_at \
+           FROM status WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Many statuses by id, for a page that points at several; deleted rows are absent.
@@ -380,6 +409,146 @@ pub async fn by_uri(pool: &PgPool, uri: &str) -> Result<Option<StatusRow>, sqlx:
         .await
 }
 
+/// One status by canonical URI, including a soft-deleted tombstone.
+pub async fn by_uri_including_deleted(
+    pool: &PgPool,
+    uri: &str,
+) -> Result<Option<StatusTombstone>, sqlx::Error> {
+    sqlx::query_as::<_, StatusTombstone>(
+        "SELECT id, account_id, uri, reblog_of_id, local, deleted_at \
+           FROM status WHERE uri = $1",
+    )
+    .bind(uri)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Attaches a stored remote status to the original it renotes when the row was stored as
+/// a bare note before its boost relation was known (for example a pure Misskey renote).
+///
+/// The wrapper keeps its tombstone so [`restore_deleted`] remains the only place that
+/// clears `deleted_at`; returns whether the wrapper row was updated.
+pub async fn attach_boost_original(
+    pool: &PgPool,
+    wrapper_id: &str,
+    original_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE status SET reblog_of_id = $2, last_touched_at = now() \
+          WHERE id = $1 AND NOT local AND reblog_of_id IS NULL \
+            AND EXISTS (SELECT 1 FROM status o WHERE o.id = $2 AND o.deleted_at IS NULL)",
+    )
+    .bind(wrapper_id)
+    .bind(original_id)
+    .execute(pool)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+/// Clears the soft-delete tombstone on a remote status and restarts its retention clock.
+///
+/// A boost wrapper whose original is also deleted restores both in the same transaction,
+/// original first, then re-establishes the boost edge and boosted count. Reply counts of
+/// the restored row and its live parent are recomputed so the row is consistent with the
+/// rows around it. Local statuses are never restored by this seam, and the remote
+/// account's `statuses_count` is left alone because prune never decremented it.
+pub async fn restore_deleted(pool: &PgPool, id: &str) -> Result<Option<StatusRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let focal: Option<(String, Option<String>, bool)> =
+        sqlx::query_as("SELECT id, reblog_of_id, local FROM status WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((focal_id, reblog_of_id, local)) = focal else {
+        return Ok(None);
+    };
+    if local {
+        return Ok(None);
+    }
+    if let Some(original_id) = reblog_of_id.as_deref() {
+        let original: Option<(bool, Option<DateTime<Utc>>)> =
+            sqlx::query_as("SELECT local, deleted_at FROM status WHERE id = $1 FOR UPDATE")
+                .bind(original_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((original_local, original_deleted)) = original else {
+            return Ok(None);
+        };
+        if original_local && original_deleted.is_some() {
+            return Ok(None);
+        }
+        if original_deleted.is_some() {
+            sqlx::query(
+                "UPDATE status SET deleted_at = NULL, last_touched_at = now() WHERE id = $1",
+            )
+            .bind(original_id)
+            .execute(&mut *tx)
+            .await?;
+        } else if !original_local {
+            sqlx::query("UPDATE status SET last_touched_at = now() WHERE id = $1")
+                .bind(original_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        refresh_replies_count(&mut tx, original_id).await?;
+        sqlx::query("UPDATE status SET deleted_at = NULL, last_touched_at = now() WHERE id = $1")
+            .bind(&focal_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO status_boost \
+                 (status_id, account_id, boost_status_id, activity_uri, local, created_at) \
+             SELECT reblog_of_id, account_id, id, uri, local, created_at FROM status \
+              WHERE id = $1 AND reblog_of_id IS NOT NULL \
+             ON CONFLICT (status_id, account_id) DO UPDATE SET \
+                 boost_status_id = COALESCE(status_boost.boost_status_id, EXCLUDED.boost_status_id), \
+                 activity_uri = COALESCE(status_boost.activity_uri, EXCLUDED.activity_uri)",
+        )
+        .bind(&focal_id)
+        .execute(&mut *tx)
+        .await?;
+        refresh_reblogs_count(&mut tx, original_id).await?;
+    } else {
+        sqlx::query("UPDATE status SET deleted_at = NULL, last_touched_at = now() WHERE id = $1")
+            .bind(&focal_id)
+            .execute(&mut *tx)
+            .await?;
+        refresh_replies_count(&mut tx, &focal_id).await?;
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT in_reply_to_id FROM status WHERE id = $1")
+                .bind(&focal_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if let Some(parent_id) = parent {
+            sqlx::query(
+                "UPDATE status SET replies_count = \
+                     (SELECT count(*) FROM status WHERE in_reply_to_id = $1 AND deleted_at IS NULL), \
+                     last_touched_at = now() \
+                  WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(&parent_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let sql = format!("SELECT {STATUS_COLUMNS_SIMPLE} FROM status WHERE id = $1");
+    let row = sqlx::query_as::<_, StatusRow>(&sql)
+        .bind(&focal_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
+/// Marks a live status as touched now, refreshing its local retention clock.
+pub async fn touch(pool: &PgPool, status_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE status SET last_touched_at = now() WHERE id = $1 AND deleted_at IS NULL")
+        .bind(status_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Trims and validates a peer-published language tag.
 ///
 /// The accepted shape is a short BCP 47 tag: a two- or three-letter primary language
@@ -461,7 +630,8 @@ pub async fn upsert_remote_with_details(
              sensitive = EXCLUDED.sensitive, visibility = EXCLUDED.visibility, \
              language = COALESCE(EXCLUDED.language, status.language), \
              place = EXCLUDED.place, event_start_time = EXCLUDED.event_start_time, \
-             event_end_time = EXCLUDED.event_end_time, edited_at = now() \
+             event_end_time = EXCLUDED.event_end_time, edited_at = now(), \
+             last_touched_at = now() \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
     let row = sqlx::query_as::<_, StatusRow>(&sql)
@@ -563,12 +733,15 @@ pub async fn link_remote_reply(
         tx.commit().await?;
         return Ok(false);
     }
-    sqlx::query("UPDATE status SET in_reply_to_id = $2, in_reply_to_account_id = $3 WHERE id = $1")
-        .bind(&child_id)
-        .bind(&parent_id)
-        .bind(&parent_account_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE status SET in_reply_to_id = $2, in_reply_to_account_id = $3, \
+             last_touched_at = now() WHERE id = $1",
+    )
+    .bind(&child_id)
+    .bind(&parent_id)
+    .bind(&parent_account_id)
+    .execute(&mut *tx)
+    .await?;
     refresh_replies_count(&mut tx, &parent_id).await?;
     tx.commit().await?;
     Ok(true)
@@ -637,7 +810,8 @@ pub async fn update_remote_content_with_details(
         "UPDATE status SET content = $3, content_html = $4, spoiler_text = $5, \
              sensitive = $6, visibility = COALESCE($7, visibility), \
              language = COALESCE($8, language), \
-             place = $9, event_start_time = $10, event_end_time = $11, edited_at = now() \
+             place = $9, event_start_time = $10, event_end_time = $11, edited_at = now(), \
+             last_touched_at = now() \
           WHERE uri = $1 AND account_id = $2 AND NOT local AND deleted_at IS NULL \
           RETURNING {STATUS_COLUMNS_SIMPLE}"
     );
@@ -847,10 +1021,12 @@ pub async fn reconcile_remote_outbox_window(
     Ok(deleted_ids)
 }
 
-/// Soft-deletes up to `batch_limit` cached remote statuses older than `retention_days`
+/// Soft-deletes up to `batch_limit` cached remote statuses untouched for `retention_days`
 /// that have no local follower, interaction, reply, boost, quote, library, attendance,
 /// mention, or notification tie.
 ///
+/// Age is measured from `last_touched_at` (insert, refresh, edit or interaction) rather
+/// than the post's original `created_at`: a backfilled old post is a fresh cache entry.
 /// Remote `account.statuses_count` is deliberately untouched because it reflects the peer's
 /// published total rather than local cache retention.
 pub async fn prune_unreferenced_remote(
@@ -868,7 +1044,7 @@ pub async fn prune_unreferenced_remote(
               WHERE NOT s.local \
                 AND s.deleted_at IS NULL \
                 AND s.pinned_at IS NULL \
-                AND s.created_at < now() - make_interval(days => $1::int) \
+                AND s.last_touched_at < now() - make_interval(days => $1::int) \
                 AND NOT EXISTS ( \
                     SELECT 1 FROM follow f \
                       JOIN account follower ON follower.id = f.account_id \
@@ -924,7 +1100,7 @@ pub async fn prune_unreferenced_remote(
                 AND NOT EXISTS ( \
                     SELECT 1 FROM notification n WHERE n.status_id = s.id \
                 ) \
-              ORDER BY s.created_at ASC, s.id ASC \
+              ORDER BY s.last_touched_at ASC, s.id ASC \
               LIMIT $2 \
          ) \
          UPDATE status s SET deleted_at = now() \
@@ -2403,7 +2579,8 @@ async fn refresh_replies_count(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE status SET replies_count = \
-             (SELECT count(*) FROM status WHERE in_reply_to_id = $1 AND deleted_at IS NULL) \
+             (SELECT count(*) FROM status WHERE in_reply_to_id = $1 AND deleted_at IS NULL), \
+             last_touched_at = now() \
          WHERE id = $1",
     )
     .bind(parent_id)
@@ -2418,7 +2595,8 @@ async fn refresh_reblogs_count(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE status SET reblogs_count = \
-             (SELECT count(*) FROM status_boost WHERE status_id = $1) \
+             (SELECT count(*) FROM status_boost WHERE status_id = $1), \
+             last_touched_at = now() \
          WHERE id = $1",
     )
     .bind(original_id)
@@ -2917,7 +3095,8 @@ pub async fn unreblog(
         .await?;
     let sql = format!(
         "UPDATE status SET reblogs_count = \
-             (SELECT count(*) FROM status_boost WHERE status_id = $1) \
+             (SELECT count(*) FROM status_boost WHERE status_id = $1), \
+             last_touched_at = now() \
          WHERE id = $1 AND deleted_at IS NULL \
          RETURNING {STATUS_COLUMNS_SIMPLE}"
     );

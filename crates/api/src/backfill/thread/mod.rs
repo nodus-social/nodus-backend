@@ -17,6 +17,8 @@ mod ancestors;
 mod crawl;
 mod misskey;
 mod parse;
+#[cfg(test)]
+mod regression_tests;
 mod replies;
 #[cfg(test)]
 mod tests;
@@ -110,6 +112,15 @@ pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResu
 
 /// One bounded crawl, recorded against the focal status.
 async fn prepare_thread_inline(state: &AppState, row: &StatusRow) -> ApiResult<()> {
+    prepare_thread_inline_with(state, row, None).await
+}
+
+/// The same crawl with an optional fixed focal outcome for deterministic tests.
+async fn prepare_thread_inline_with(
+    state: &AppState,
+    row: &StatusRow,
+    outcome: Option<crate::remote::FetchDocument>,
+) -> ApiResult<()> {
     let focal = focal_status(state, row).await?;
     if focal.local {
         return Ok(());
@@ -121,7 +132,11 @@ async fn prepare_thread_inline(state: &AppState, row: &StatusRow) -> ApiResult<(
     let signer = signer(state).await;
     let budget = Budget::start(THREAD_REQUEST_BUDGET);
     let mut crawl = Crawl::new(state, signer.as_ref(), &budget);
-    run(&mut crawl, focal_uri).await;
+    if let Some(outcome) = outcome {
+        apply_focal_outcome(&mut crawl, focal_uri, outcome).await;
+    } else {
+        run(&mut crawl, focal_uri).await;
+    }
     if crawl.failed {
         let reason = crawl.failure.unwrap_or("remote thread backfill failed");
         tracing::warn!(
@@ -152,6 +167,18 @@ async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
         Some(url) => crawl.fetch_document(&url).await,
         None => crate::remote::FetchDocument::Unavailable,
     };
+    apply_focal_outcome(crawl, focal_uri, outcome).await;
+}
+
+/// Records or stores the result of fetching the focal note.
+///
+/// A missing canonical document is a failed backfill, never a deletion: a remote post is
+/// only removed by an authoritative `Delete` or a complete outbox reconciliation.
+async fn apply_focal_outcome(
+    crawl: &mut Crawl<'_>,
+    focal_uri: &str,
+    outcome: crate::remote::FetchDocument,
+) {
     match outcome {
         crate::remote::FetchDocument::Found(document) => {
             if let Ok(Some(row)) = statuses::by_uri(crawl.state.store().pool(), focal_uri).await {
@@ -184,30 +211,7 @@ async fn run(crawl: &mut Crawl<'_>, focal_uri: &str) {
             walk_replies(crawl, Some(document), focal_uri).await;
         }
         crate::remote::FetchDocument::Gone => {
-            let pool = crawl.state.store().pool();
-            if let Ok(Some(row)) = statuses::by_uri(pool, focal_uri).await {
-                if !row.local {
-                    match statuses::delete_remote(pool, focal_uri, &row.account_id).await {
-                        Ok(true) => {
-                            nodus_server_store::live::status_deleted(&row.account_id, &row.id, &[]);
-                            tracing::info!(
-                                status = %row.id,
-                                uri = %focal_uri,
-                                "removed remote status after origin reported gone/tombstone"
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(
-                                status = %row.id,
-                                uri = %focal_uri,
-                                %error,
-                                "could not delete remote status reported gone"
-                            );
-                        }
-                    }
-                }
-            }
+            crawl.fetch_failed("the post origin reported it gone");
         }
         crate::remote::FetchDocument::Unavailable => {
             if misskey::parse::note_route(focal_uri).is_some() {
