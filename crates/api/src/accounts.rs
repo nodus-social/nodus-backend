@@ -873,7 +873,10 @@ pub async fn block(
     auth.require_scope("write:blocks")?;
     refuse_self(&auth, &id, "block")?;
     let target = target(&state, &id).await?;
-    nodus_server_store::social::block(state.store().pool(), &auth.0.account.id, &target.id).await?;
+    let purged =
+        nodus_server_store::social::block(state.store().pool(), &auth.0.account.id, &target.id)
+            .await?;
+    crate::home::purge_blocked(&state, &auth.0.account.id, &purged).await;
     let relationship =
         nodus_server_store::social::relationship(state.store().pool(), &auth.0.account.id, &id)
             .await?;

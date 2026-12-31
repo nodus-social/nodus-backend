@@ -980,6 +980,20 @@ pub async fn hide(state: &AppState, author_id: &str, status_id: &str) {
 /// exactly the copy the same write created; a purge that skipped the cache would leave
 /// a warm range serving the posts the rows no longer admit.
 pub async fn purge_unfollowed(state: &AppState, reader_id: &str, status_ids: &[String]) {
+    purge_reader_home(state, reader_id, status_ids).await;
+}
+
+/// Removes a blocked account's posts and boosts of them from the blocker's cached home
+/// timeline, on this replica and through the invalidation channel on the others.
+///
+/// Called after [`nodus_server_store::social::block`] has deleted the materialised
+/// entries and returned their ids. The read predicates hide future rows; this is what
+/// takes the already-cached copy out of the warm range before the next hydration.
+pub async fn purge_blocked(state: &AppState, reader_id: &str, status_ids: &[String]) {
+    purge_reader_home(state, reader_id, status_ids).await;
+}
+
+async fn purge_reader_home(state: &AppState, reader_id: &str, status_ids: &[String]) {
     if status_ids.is_empty() {
         return;
     }

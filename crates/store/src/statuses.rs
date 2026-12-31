@@ -960,6 +960,50 @@ fn page_bounds(params: PageParams) -> (Option<String>, Option<String>, &'static 
     (max_id, lower_id, order)
 }
 
+/// The SQL predicate hiding a boost wrapper when its original is filtered out.
+///
+/// The outer row of a boost is the booster, so the outer predicates admit a boost of a
+/// blocked, muted, domain-blocked, paused-domain, quarantined or suspended author. Every
+/// timeline that shows boost wrappers applies the same gate to the original status and
+/// its author here. `viewer_expr` is the bound reader parameter; `public_gate` adds the
+/// public timeline's wider moderation set (instance blocks and silenced remote actors)
+/// while follower timelines keep their own narrower outer predicate.
+fn hidden_boost_target_predicate(viewer_expr: &str, public_gate: bool) -> String {
+    let moderation = if public_gate {
+        "OR EXISTS (SELECT 1 FROM instance_block ib \
+           WHERE ib.domain = oa.domain AND ib.severity IN ('suspend', 'silence')) \
+         OR EXISTS (SELECT 1 FROM remote_moderation rm \
+           WHERE rm.actor_uri = oa.uri AND rm.action IN ('silence', 'suspend') \
+             AND (rm.expires_at IS NULL OR rm.expires_at > now()))"
+            .to_owned()
+    } else {
+        "OR EXISTS (SELECT 1 FROM remote_moderation rm \
+           WHERE rm.actor_uri = oa.uri AND rm.action = 'suspend' \
+             AND (rm.expires_at IS NULL OR rm.expires_at > now()))"
+            .to_owned()
+    };
+    format!(
+        "NOT EXISTS (SELECT 1 FROM status o \
+           JOIN account oa ON oa.id = o.account_id \
+          WHERE o.id = s.reblog_of_id \
+            AND (o.deleted_at IS NOT NULL \
+              OR o.quarantined_at IS NOT NULL \
+              OR oa.deleted_at IS NOT NULL \
+              OR oa.suspended_at IS NOT NULL \
+              OR oa.silenced_at IS NOT NULL \
+              OR EXISTS (SELECT 1 FROM account_domain_block od \
+                          WHERE od.account_id = {viewer_expr} AND od.host = oa.domain) \
+              OR EXISTS (SELECT 1 FROM account_relation rel \
+                          WHERE rel.account_id = {viewer_expr} \
+                            AND rel.target_account_id = oa.id \
+                            AND rel.kind IN ('block', 'mute')) \
+              OR EXISTS (SELECT 1 FROM domain_pause dp \
+                          WHERE dp.domain = oa.domain \
+                            AND (dp.expires_at IS NULL OR dp.expires_at > now())) \
+              {moderation}))"
+    )
+}
+
 /// `/api/v1/timelines/public`: public visibility only.
 ///
 /// `/api/v1/timelines/public`: public visibility only.
@@ -968,11 +1012,12 @@ fn page_bounds(params: PageParams) -> (Option<String>, Option<String>, &'static 
 /// see the post. Unlike `instance_block` (permanent, severity-bearing), a pause expires on
 /// its own and is not announced to the peer, so the predicate reads `expires_at` directly.
 ///
-/// `viewer` is the account reading the page, if any. A personal domain block is the
-/// reader's own policy, so the handler supplies the authenticated id and an anonymous
-/// caller passes `None` — the public read is unchanged for them. The predicate lives here
-/// rather than in the handler so every public reader gets it, and so a handler that
-/// forgets to pass a viewer is a compile error instead of a leak.
+/// `viewer` is the account reading the page, if any. A personal domain block, account
+/// block or mute is the reader's own policy, so the handler supplies the authenticated
+/// id and an anonymous caller passes `None` — the public read is unchanged for them,
+/// including for boost wrappers whose original author the reader blocked. The predicate
+/// lives here rather than in the handler so every public reader gets it, and so a handler
+/// that forgets to pass a viewer is a compile error instead of a leak.
 pub async fn public_page(
     pool: &PgPool,
     params: PageParams,
@@ -982,6 +1027,7 @@ pub async fn public_page(
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
+    let boost_target_visible = hidden_boost_target_predicate("$5", true);
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -999,6 +1045,11 @@ pub async fn public_page(
            AND {group_visible} \
            AND ($5::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_block d \
                            WHERE d.account_id = $5 AND d.host = a.domain)) \
+           AND ($5::text IS NULL OR NOT EXISTS (SELECT 1 FROM account_relation rel \
+                           WHERE rel.account_id = $5 \
+                             AND rel.target_account_id = s.account_id \
+                             AND rel.kind IN ('block', 'mute'))) \
+           AND ($5::text IS NULL OR {boost_target_visible}) \
            AND ($1::text IS NULL OR s.id < $1) \
            AND ($2::text IS NULL OR s.id > $2) \
            AND (NOT $3 OR s.local) \
@@ -1741,6 +1792,7 @@ pub async fn home_page(
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$1");
+    let boost_target_visible = hidden_boost_target_predicate("$1", false);
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM timeline_entry e \
            JOIN status s ON s.id = e.status_id \
@@ -1756,6 +1808,7 @@ pub async fn home_page(
             AND NOT EXISTS (SELECT 1 FROM account_relation r WHERE r.account_id = $1 \
                             AND r.target_account_id = s.account_id \
                             AND r.kind IN ('block', 'mute')) \
+            AND {boost_target_visible} \
             AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                             AND (p.expires_at IS NULL OR p.expires_at > now())) \
             AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -1781,6 +1834,7 @@ pub async fn home_page(
             AND NOT EXISTS (SELECT 1 FROM account_relation r WHERE r.account_id = $1 \
                             AND r.target_account_id = s.account_id \
                             AND r.kind IN ('block', 'mute')) \
+            AND {boost_target_visible} \
             AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                             AND (p.expires_at IS NULL OR p.expires_at > now())) \
             AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -1824,6 +1878,7 @@ pub async fn list_page(
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$1");
+    let boost_target_visible = hidden_boost_target_predicate("$1", false);
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1838,9 +1893,12 @@ pub async fn list_page(
                             AND f.state = 'accepted')) \
            AND a.suspended_at IS NULL AND a.silenced_at IS NULL \
            AND a.deleted_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM account_domain_block d \
+                           WHERE d.account_id = $1 AND d.host = a.domain) \
            AND NOT EXISTS (SELECT 1 FROM account_relation r WHERE r.account_id = $1 \
                            AND r.target_account_id = s.account_id \
                            AND r.kind IN ('block', 'mute')) \
+           AND {boost_target_visible} \
            AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                            AND (p.expires_at IS NULL OR p.expires_at > now())) \
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -1971,6 +2029,7 @@ pub async fn home_rows(
     ids: &[String],
 ) -> Result<Vec<StatusRow>, sqlx::Error> {
     let group_visible = crate::groups::status_group_visible_clause("s", "$1");
+    let boost_target_visible = hidden_boost_target_predicate("$1", false);
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1985,6 +2044,7 @@ pub async fn home_rows(
             AND NOT EXISTS (SELECT 1 FROM account_relation r WHERE r.account_id = $1 \
                             AND r.target_account_id = s.account_id \
                             AND r.kind IN ('block', 'mute')) \
+            AND {boost_target_visible} \
             AND NOT EXISTS (SELECT 1 FROM domain_pause p WHERE p.domain = a.domain \
                             AND (p.expires_at IS NULL OR p.expires_at > now())) \
             AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
@@ -2999,8 +3059,9 @@ pub async fn context(
 /// This is the strict moderation gate shared by direct references (profiles, threads,
 /// DMs, libraries and shelves): a tombstoned or quarantined status, a suspended or
 /// deleted author, a suspended instance block, a paused domain, a suspended remote
-/// actor, or the reader's personal domain block. Silence is only a public-listing
-/// restriction and is applied by [`public_hidden_status_ids`] instead.
+/// actor, the reader's personal domain block, or a block of the status author or boost
+/// target author. Silence is only a public-listing restriction and is applied by
+/// [`public_hidden_status_ids`] instead.
 /// The page handlers call this once for the whole payload instead of asking
 /// `can_view_for_viewer` per row, which would pay its two reads for every post.
 pub async fn hidden_status_ids(
@@ -3075,6 +3136,14 @@ async fn hidden_status_ids_with(
                         AND (m.expires_at IS NULL OR m.expires_at > now())) \
              OR ($2::text IS NOT NULL AND EXISTS (SELECT 1 FROM account_domain_block d \
                         WHERE d.account_id = $2 AND d.host = a.domain)) \
+             OR ($2::text IS NOT NULL AND EXISTS ( \
+                  SELECT 1 FROM account_relation r \
+                   WHERE r.account_id = $2 AND r.kind = 'block' \
+                     AND (r.target_account_id = s.account_id \
+                          OR r.target_account_id IN ( \
+                              SELECT orig.account_id FROM status orig \
+                               WHERE orig.id = s.reblog_of_id))) \
+             ) \
              OR ($3::bool AND ( \
                   a.silenced_at IS NOT NULL \
                OR EXISTS (SELECT 1 FROM instance_block b WHERE b.domain = a.domain \

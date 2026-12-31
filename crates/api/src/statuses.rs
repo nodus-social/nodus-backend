@@ -1966,8 +1966,22 @@ pub(crate) async fn can_view_for_viewer(
     }
     // A remote post in a suspended/blocked domain is hidden by the same moderation gates
     // as a timeline row; a local row's author is checked by the store predicate above.
+    // The reader's own block hides the author's direct status and any boost of it.
     if crate::visibility::status_domain_blocked(state, row, viewer_id).await? {
         return Ok(false);
+    }
+    // A block is the reader's own policy and applies to a direct status link as well as
+    // timelines. A boost wrapper's author is the booster, so check the boosted author too.
+    if let Some(viewer_id) = viewer_id {
+        if nodus_server_store::social::blocked_status_for_viewer(
+            state.store().pool(),
+            viewer_id,
+            &row.id,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
     }
     if let Some(group_id) = row.group_id.as_deref() {
         if !nodus_server_store::groups::group_visible_to(state.store().pool(), group_id, viewer_id)

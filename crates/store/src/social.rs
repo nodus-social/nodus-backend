@@ -786,9 +786,17 @@ pub async fn viewer_flags(
 }
 
 /// Blocks a target, removing follows in both directions and all notifications.
-pub async fn block(pool: &PgPool, account_id: &str, target_id: &str) -> Result<(), sqlx::Error> {
+///
+/// Also removes the blocker's materialised home entries for the target's own posts and
+/// for any boost wrapper whose original was written by the target, returning those ids
+/// so the caller can evict the same entries from a cached home timeline.
+pub async fn block(
+    pool: &PgPool,
+    account_id: &str,
+    target_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
     if account_id == target_id {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
     lock_account_pair(&mut tx, account_id, target_id).await?;
@@ -824,9 +832,55 @@ pub async fn block(pool: &PgPool, account_id: &str, target_id: &str) -> Result<(
     .bind(target_id)
     .execute(&mut *tx)
     .await?;
+    let purged: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM timeline_entry \
+          WHERE account_id = $1 AND kind = 'home' \
+            AND status_id IN ( \
+                SELECT s.id FROM status s \
+                 WHERE s.account_id = $2 \
+                    OR EXISTS (SELECT 1 FROM status orig \
+                                WHERE orig.id = s.reblog_of_id \
+                                  AND orig.account_id = $2)) \
+         RETURNING status_id",
+    )
+    .bind(account_id)
+    .bind(target_id)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     crate::live::filters_changed(account_id);
-    Ok(())
+    Ok(purged)
+}
+
+/// Whether `viewer_id` blocks the author of `status_id` or the author of the status it
+/// boosts.
+///
+/// Used by single-status visibility gates: the wrapper's author is the booster, so a
+/// block on the boosted author has to be checked through `reblog_of_id` as well.
+pub async fn blocked_status_for_viewer(
+    pool: &PgPool,
+    viewer_id: &str,
+    status_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM status s \
+              LEFT JOIN status orig ON orig.id = s.reblog_of_id \
+             WHERE s.id = $1 AND ( \
+                 EXISTS (SELECT 1 FROM account_relation r \
+                          WHERE r.account_id = $2 \
+                            AND r.target_account_id = s.account_id \
+                            AND r.kind = 'block') \
+                 OR EXISTS (SELECT 1 FROM account_relation r \
+                             WHERE r.account_id = $2 \
+                               AND r.target_account_id = orig.account_id \
+                               AND r.kind = 'block') \
+             ))",
+    )
+    .bind(status_id)
+    .bind(viewer_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn unblock(pool: &PgPool, account_id: &str, target_id: &str) -> Result<(), sqlx::Error> {
