@@ -16,10 +16,10 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use nodus_server_sdk::sync::{
     build_bucket_digests, decode_ws_frame, diff_buckets, diff_inventory, BatchDecision,
     CompressionCodec, CreateLeaseRequest, CreditGrant, DeltaBatch, DeltaEvent, DeltaRequest,
-    FetchItemRef, FetchRequest, FilterMode, GapAction, GapNotice, GapTracker, HeartbeatFrame,
-    Lease, PatchLeaseRequest, ReconcileBucketsRequest, ReconcileInventoryRequest, RelayGuard,
-    SnapshotRequest, StartFrom, SyncScope, TransportCaps, WsClientMessage, WsServerMessage,
-    DEFAULT_BUCKET_COUNT, DEFAULT_MIN_COMPRESS_BYTES,
+    EntityKind, FetchItemRef, FetchRequest, FilterMode, GapAction, GapNotice, GapTracker,
+    HeartbeatFrame, InventoryEntry, Lease, PatchLeaseRequest, ReconcileBucketsRequest,
+    ReconcileInventoryRequest, RelayGuard, SnapshotRequest, StartFrom, SyncScope, TransportCaps,
+    WsClientMessage, WsServerMessage, DEFAULT_BUCKET_COUNT, DEFAULT_MIN_COMPRESS_BYTES,
 };
 use nodus_server_store::sync::{self, SubscriptionRow};
 use nodus_server_store::Store;
@@ -448,6 +448,14 @@ async fn catch_up_delta(
     Ok(cursor)
 }
 
+/// Maps each locally tracked entity to the last provider version seen for it.
+fn local_inventory_versions(entries: &[InventoryEntry]) -> BTreeMap<(EntityKind, String), u64> {
+    entries
+        .iter()
+        .map(|entry| ((entry.entity_kind, entry.entity_uri.clone()), entry.version))
+        .collect()
+}
+
 /// Runs Level 1 eventless dedup reconciliation (`buckets` -> `inventory` -> `fetch`).
 pub async fn reconcile_peer_dedup(
     store: &Store,
@@ -495,14 +503,20 @@ pub async fn reconcile_peer_dedup(
             .await?;
         reconcile_seq = reconcile_seq.max(remote_inv_resp.reconcile_seq);
 
+        let local_versions = local_inventory_versions(&local_inv);
         let diff = diff_inventory(&local_inv, &remote_inv_resp.entries);
         for deleted in diff.to_delete {
-            let _ = sync::apply_remote_tombstone(
+            let Some(&known_version) =
+                local_versions.get(&(deleted.entity_kind, deleted.entity_uri.clone()))
+            else {
+                continue;
+            };
+            let _ = sync::mark_remote_entity_inferred_deleted(
                 store.pool(),
                 &sub.peer_domain,
                 deleted.entity_kind,
                 &deleted.entity_uri,
-                u64::MAX / 2,
+                known_version,
             )
             .await;
         }
@@ -1502,6 +1516,41 @@ mod tests {
         assert_eq!(backoff_secs(1), 4);
         assert_eq!(backoff_secs(3), 16);
         assert_eq!(backoff_secs(10), 60);
+    }
+
+    #[test]
+    fn inferred_delete_uses_each_local_entry_provider_version() {
+        let entries = vec![
+            InventoryEntry {
+                entity_kind: EntityKind::Status,
+                entity_uri: "https://a.example/statuses/1".to_owned(),
+                version: 5,
+            },
+            InventoryEntry {
+                entity_kind: EntityKind::Account,
+                entity_uri: "https://a.example/users/alice".to_owned(),
+                version: 9,
+            },
+        ];
+        let versions = local_inventory_versions(&entries);
+        assert_eq!(
+            versions
+                .get(&(
+                    EntityKind::Status,
+                    "https://a.example/statuses/1".to_owned()
+                ))
+                .copied(),
+            Some(5)
+        );
+        assert_eq!(
+            versions
+                .get(&(
+                    EntityKind::Account,
+                    "https://a.example/users/alice".to_owned()
+                ))
+                .copied(),
+            Some(9)
+        );
     }
 
     #[test]

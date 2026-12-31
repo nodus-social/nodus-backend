@@ -104,11 +104,7 @@ pub async fn handle_session(
                             }
                             HubMsg::Gap { missed_from_seq, missed_to_seq } => {
                                 let (floor, head) = sync::log_bounds(store.pool()).await.unwrap_or((0, 0));
-                                let action = if missed_from_seq < floor {
-                                    GapAction::Reconcile
-                                } else {
-                                    GapAction::PullDelta
-                                };
+                                let action = gap_action_for_missed(missed_from_seq, floor);
                                 let frame = WsServerMessage::Gap {
                                     notice: GapNotice {
                                         missed_from_seq,
@@ -474,7 +470,7 @@ pub async fn process_ack_window<S: std::hash::BuildHasher>(
         if range.from_seq > range.to_seq {
             continue;
         }
-        if range.from_seq < floor {
+        if range.from_seq <= floor {
             gap = Some(GapNotice {
                 missed_from_seq: range.from_seq,
                 missed_to_seq: range.to_seq,
@@ -533,6 +529,19 @@ fn accept_relay_if_present(guard: &mut RelayGuard, event: &DeltaEvent) -> bool {
     }
 }
 
+/// Returns the gap recovery action for a missed range starting at `missed_from_seq`.
+///
+/// Compaction deletes `seq <= log_floor_seq`, so the exact floor is already gone and
+/// must trigger Level 1 reconciliation rather than a delta pull.
+#[must_use]
+pub(crate) fn gap_action_for_missed(missed_from_seq: u64, log_floor_seq: u64) -> GapAction {
+    if missed_from_seq <= log_floor_seq {
+        GapAction::Reconcile
+    } else {
+        GapAction::PullDelta
+    }
+}
+
 async fn load_owned_lease_row(
     store: &Store,
     lease_id: &str,
@@ -587,4 +596,142 @@ pub async fn send_ws_frame(
         .await
         .map_err(|_| "send failed")?;
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodus_server_sdk::sync::{EntityKind, FullSyncPolicy, SeqRange, SyncOp};
+    use sqlx::PgPool;
+
+    fn test_config() -> ProviderConfig {
+        ProviderConfig {
+            bind: "127.0.0.1:0".parse().expect("addr"),
+            domain: "nodus.example".to_owned(),
+            base_url: "https://nodus.example".to_owned(),
+            full_sync_policy: FullSyncPolicy::Allowlist,
+            full_sync_allowlist: HashSet::new(),
+            interactions_coalesce_ms: 3000,
+            event_retention_secs: 604_800,
+            alt_svc: None,
+            policy: nodus_server_sdk::sync::SyncPolicy::default(),
+        }
+    }
+
+    async fn seed_events_and_compact_floor_one(pool: &PgPool) -> u64 {
+        for i in 1..=3 {
+            sync::record_event(
+                pool,
+                SyncScope::Statuses,
+                SyncOp::Upsert,
+                EntityKind::Status,
+                &format!("https://nodus.example/statuses/{i}"),
+                Some("https://nodus.example/users/local"),
+                "nodus.example",
+                serde_json::json!({"content": format!("status {i}")}),
+            )
+            .await
+            .expect("record event");
+        }
+        sqlx::query("UPDATE sync_event SET occurred_at = now() - interval '1 hour' WHERE seq = 1")
+            .execute(pool)
+            .await
+            .expect("age first event");
+        let (deleted, _, floor) = sync::compact_expired(pool, 60).await.expect("compact");
+        assert_eq!(deleted, 1);
+        assert_eq!(floor, 1);
+        floor
+    }
+
+    async fn create_test_lease(pool: &PgPool, lease_id: &str, filter: &SyncFilter) {
+        sync::create_lease(
+            pool,
+            lease_id,
+            "peer.example",
+            &[SyncScope::Statuses],
+            filter,
+            0,
+            false,
+            PayloadTier::default(),
+            16_384,
+            None,
+            None,
+            0,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create lease");
+    }
+
+    #[test]
+    fn gap_action_treats_exact_floor_as_reconcile() {
+        assert_eq!(gap_action_for_missed(10, 10), GapAction::Reconcile);
+        assert_eq!(gap_action_for_missed(11, 10), GapAction::PullDelta);
+    }
+
+    #[sqlx::test(migrations = "../../crates/store/migrations")]
+    async fn nack_at_exact_floor_returns_reconcile_and_next_seq_retransmits(pool: PgPool) {
+        let floor = seed_events_and_compact_floor_one(&pool).await;
+        let store = Store::from_pool(pool.clone());
+        let config = test_config();
+        let filter = SyncFilter::instance_public_origin_only();
+        create_test_lease(&pool, "nsp_ack_floor", &filter).await;
+        let mut scopes = HashSet::new();
+        scopes.insert(SyncScope::Statuses);
+
+        let at_floor = AckWindowRequest {
+            lease_id: "nsp_ack_floor".to_owned(),
+            ack_through_seq: floor,
+            nack_ranges: vec![SeqRange {
+                from_seq: floor,
+                to_seq: 3,
+            }],
+        };
+        let resp = process_ack_window(
+            &store,
+            &config,
+            &at_floor,
+            &scopes,
+            &filter,
+            PayloadTier::default(),
+            16_384,
+        )
+        .await;
+        let gap = resp.gap.expect("exact-floor NACK must yield a gap");
+        assert_eq!(gap.action, GapAction::Reconcile);
+        assert_eq!(gap.missed_from_seq, floor);
+        assert_eq!(gap.missed_to_seq, 3);
+        assert_eq!(gap.log_floor_seq, floor);
+        assert_eq!(gap.head_seq, 3);
+        assert!(resp.nack_batches.is_empty());
+
+        let after_floor = AckWindowRequest {
+            lease_id: "nsp_ack_floor".to_owned(),
+            ack_through_seq: floor,
+            nack_ranges: vec![SeqRange {
+                from_seq: floor + 1,
+                to_seq: 3,
+            }],
+        };
+        let resp = process_ack_window(
+            &store,
+            &config,
+            &after_floor,
+            &scopes,
+            &filter,
+            PayloadTier::default(),
+            16_384,
+        )
+        .await;
+        assert!(resp.gap.is_none());
+        assert_eq!(resp.nack_batches.len(), 1);
+        let seqs: Vec<u64> = resp.nack_batches[0]
+            .events
+            .iter()
+            .map(|ev| ev.seq)
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
+        assert_eq!(resp.nack_batches[0].from_seq, 2);
+        assert_eq!(resp.nack_batches[0].to_seq, 3);
+    }
 }

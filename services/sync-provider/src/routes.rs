@@ -19,7 +19,7 @@ use nodus_server_sdk::sync::{
     apply_payload_tier, build_bucket_digests, coalesce_events, compress_bytes, decode_ws_frame,
     decompress_bytes, negotiate_accept_encoding, negotiate_codec, AckWindowRequest,
     CompressionCodec, CreateLeaseRequest, DeltaBatch, DeltaEvent, DeltaRequest, DeltaResponse,
-    FetchRequest, FilterMode, GapAction, GapNotice, HeartbeatFrame, LiveBatcher, PatchLeaseRequest,
+    FetchRequest, FilterMode, GapNotice, HeartbeatFrame, LiveBatcher, PatchLeaseRequest,
     PayloadTier, ReconcileBucketsRequest, ReconcileBucketsResponse, ReconcileCheckRequest,
     ReconcileInventoryRequest, ReconcileInventoryResponse, SnapshotRequest, SnapshotResponse,
     StartFrom, SyncErrorBody, SyncErrorCode, SyncFilter, SyncManifest, SyncScope, WsClientMessage,
@@ -885,11 +885,7 @@ fn build_sse_stream(
                             }
                             let (floor, head) =
                                 sync::log_bounds(store.pool()).await.unwrap_or((0, last_seq));
-                            let action = if missed_from_seq < floor {
-                                GapAction::Reconcile
-                            } else {
-                                GapAction::PullDelta
-                            };
+                            let action = session::gap_action_for_missed(missed_from_seq, floor);
                             let notice = GapNotice {
                                 missed_from_seq,
                                 missed_to_seq,
@@ -1016,11 +1012,7 @@ async fn handle_ws(
                     }
                     HubMsg::Gap { missed_from_seq, missed_to_seq } => {
                         let (floor, head) = sync::log_bounds(store.pool()).await.unwrap_or((0, 0));
-                        let action = if missed_from_seq < floor {
-                            GapAction::Reconcile
-                        } else {
-                            GapAction::PullDelta
-                        };
+                        let action = session::gap_action_for_missed(missed_from_seq, floor);
                         let frame = WsServerMessage::Gap {
                             notice: GapNotice {
                                 missed_from_seq,
@@ -1501,7 +1493,68 @@ async fn load_owned_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodus_server_sdk::sync::FullSyncPolicy;
+    use nodus_server_federation::SignedHeaders;
+    use nodus_server_sdk::sync::{EntityKind, FullSyncPolicy, SyncOp};
+    use nodus_server_store::accounts;
+    use rsa::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
+    use rsa::rand_core::OsRng;
+    use rsa::RsaPrivateKey;
+    use sqlx::PgPool;
+
+    fn test_provider_config() -> ProviderConfig {
+        ProviderConfig {
+            bind: "127.0.0.1:0".parse().expect("addr"),
+            domain: "nodus.example".to_owned(),
+            base_url: "https://nodus.example".to_owned(),
+            full_sync_policy: FullSyncPolicy::Allowlist,
+            full_sync_allowlist: HashSet::new(),
+            interactions_coalesce_ms: 3000,
+            event_retention_secs: 604_800,
+            alt_svc: None,
+            policy: nodus_server_sdk::sync::SyncPolicy::default(),
+        }
+    }
+
+    fn peer_signing_key() -> (String, String) {
+        let private = RsaPrivateKey::new(&mut OsRng, 1024).expect("rsa key");
+        let private_pem = private
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("private pem")
+            .to_string();
+        let public_pem = rsa::RsaPublicKey::from(&private)
+            .to_public_key_pem(LineEnding::LF)
+            .expect("public pem");
+        (private_pem, public_pem)
+    }
+
+    fn signed_post(
+        path: &str,
+        host: &str,
+        body: &[u8],
+        key_id: &str,
+        private_pem: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        let signed: SignedHeaders = nodus_server_federation::sign(
+            "POST",
+            path,
+            host,
+            Utc::now(),
+            body,
+            key_id,
+            private_pem,
+        )
+        .expect("sign request");
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("host", host)
+            .header("date", signed.date)
+            .header("digest", signed.digest)
+            .header("signature", signed.signature)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_vec()))
+            .expect("request")
+    }
 
     #[test]
     fn allowlist_policy_denies_unlisted_peers_for_instance_public() {
@@ -1650,5 +1703,137 @@ mod tests {
             }
         }
         assert_ne!(checked, 0, "expected at least one protocol.json route");
+    }
+
+    #[sqlx::test(migrations = "../../crates/store/migrations")]
+    async fn delta_accepts_exact_floor_cursor_and_rejects_floor_minus_one(pool: PgPool) {
+        use tower::ServiceExt as _;
+
+        let store = Store::from_pool(pool.clone());
+        let (private_pem, public_pem) = peer_signing_key();
+        let actor_uri = "https://peer.example/users/alice";
+        let key_id = format!("{actor_uri}#main-key");
+        accounts::upsert_remote(
+            &pool,
+            &accounts::RemoteAccount {
+                uri: actor_uri,
+                username: "alice",
+                domain: "peer.example",
+                display_name: "Alice",
+                note: "",
+                avatar_url: None,
+                header_url: None,
+                inbox_url: None,
+                shared_inbox_url: None,
+                public_key_pem: Some(&public_pem),
+                locked: false,
+                bot: false,
+            },
+        )
+        .await
+        .expect("seed peer actor");
+
+        let filter = SyncFilter::instance_public_origin_only();
+        sync::create_lease(
+            &pool,
+            "nsp_floor",
+            "peer.example",
+            &[SyncScope::Statuses],
+            &filter,
+            0,
+            false,
+            PayloadTier::default(),
+            16_384,
+            None,
+            None,
+            0,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create lease");
+        for i in 1..=3 {
+            sync::record_event(
+                &pool,
+                SyncScope::Statuses,
+                SyncOp::Upsert,
+                EntityKind::Status,
+                &format!("https://nodus.example/statuses/{i}"),
+                Some("https://nodus.example/users/local"),
+                "nodus.example",
+                serde_json::json!({"content": format!("status {i}")}),
+            )
+            .await
+            .expect("record event");
+        }
+        sqlx::query("UPDATE sync_event SET occurred_at = now() - interval '1 hour' WHERE seq = 1")
+            .execute(&pool)
+            .await
+            .expect("age first event");
+        let (deleted, _, floor) = sync::compact_expired(&pool, 60).await.expect("compact");
+        assert_eq!(deleted, 1);
+        assert_eq!(floor, 1);
+
+        let cfg = Arc::new(test_provider_config());
+        let app = router(ProviderState {
+            auth: PeerAuth::new(store.clone()),
+            store,
+            config: Arc::clone(&cfg),
+            hub: SyncHub::new(&cfg.domain),
+        });
+        let path = format!("{API_PREFIX}/delta");
+
+        let exact_body = serde_json::to_vec(&DeltaRequest {
+            lease_id: "nsp_floor".to_owned(),
+            after_seq: floor,
+            up_to_seq: None,
+            limit: Some(10),
+            coalesce: false,
+        })
+        .expect("delta request json");
+        let resp = app
+            .clone()
+            .oneshot(signed_post(
+                &path,
+                &cfg.domain,
+                &exact_body,
+                &key_id,
+                &private_pem,
+            ))
+            .await
+            .expect("delta response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let decoded: DeltaResponse = serde_json::from_slice(&bytes).expect("delta json");
+        assert_eq!(decoded.after_seq, floor);
+        let seqs: Vec<u64> = decoded.events.iter().map(|ev| ev.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        let stale_body = serde_json::to_vec(&DeltaRequest {
+            lease_id: "nsp_floor".to_owned(),
+            after_seq: floor - 1,
+            up_to_seq: None,
+            limit: Some(10),
+            coalesce: false,
+        })
+        .expect("stale delta request json");
+        let resp = app
+            .oneshot(signed_post(
+                &path,
+                &cfg.domain,
+                &stale_body,
+                &key_id,
+                &private_pem,
+            ))
+            .await
+            .expect("stale delta response");
+        assert_eq!(resp.status(), StatusCode::GONE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let err: SyncErrorBody = serde_json::from_slice(&bytes).expect("error json");
+        assert_eq!(err.code, SyncErrorCode::CursorExpired);
+        assert_eq!(err.log_floor_seq, Some(floor));
     }
 }

@@ -36,6 +36,7 @@ ulid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+rsa = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

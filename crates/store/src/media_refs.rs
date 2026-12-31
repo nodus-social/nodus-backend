@@ -407,6 +407,8 @@ pub async fn federated_media_by_url(
 ///
 /// When the lookup fails.
 pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Error> {
+    let (reaction_host, reaction_name) = misskey_reaction_emoji_url(url)
+        .map_or((None, None), |(host, name)| (Some(host), Some(name)));
     sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM federated_media_source f WHERE f.remote_url = $1 \
@@ -437,6 +439,16 @@ pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Erro
                     ) e WHERE e.value = $1 \
                 ) \
              UNION ALL \
+             SELECT 1 FROM status s \
+              WHERE $2::text IS NOT NULL AND $3::text IS NOT NULL \
+                AND s.deleted_at IS NULL \
+                AND ( \
+                    s.remote_reactions ? (':' || $3 || '@' || $2 || ':') \
+                    OR (s.remote_reactions ? (':' || $3 || '@.:') \
+                        AND EXISTS (SELECT 1 FROM account a \
+                                     WHERE a.id = s.account_id AND a.domain = $2)) \
+                ) \
+             UNION ALL \
              SELECT 1 FROM status_link_preview slp \
                JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
               WHERE slp.card->>'image' = $1 OR slp.card->>'favicon' = $1 \
@@ -452,8 +464,38 @@ pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Erro
          )",
     )
     .bind(url)
+    .bind(reaction_host)
+    .bind(reaction_name)
     .fetch_one(pool)
     .await
+}
+
+/// The host and emoji name of a Misskey default reaction emoji URL
+/// (`https://{host}/emoji/{name}.webp`).
+///
+/// Misskey reactions declared only by shortcode render through this origin's image proxy
+/// even when the peer publishes no explicit emoji URL; the key itself is stored on the
+/// status, so the lookup below can prove the derived URL is referenced.
+fn misskey_reaction_emoji_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty()
+        || host.contains(['@', ':'])
+        || !host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    let name = path.strip_prefix("emoji/")?.strip_suffix(".webp")?;
+    let safe = !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+'));
+    safe.then(|| (host.to_ascii_lowercase(), name.to_owned()))
 }
 
 /// Deletes `media_reference` rows whose holder is no longer live so a single pruning pass

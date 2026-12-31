@@ -1289,39 +1289,102 @@ pub async fn is_remote_version_stale(
 }
 
 /// Marks a remote entity as tombstoned and soft-deletes it locally if it is a status.
+///
+/// Returns `Ok(true)` when the tombstone was accepted, `Ok(false)` when ignored because
+/// a newer-or-equal live version is already held. A tombstone is only accepted when its
+/// version is strictly newer than held live state (or re-confirms an existing tombstone),
+/// and the version check and status soft-delete commit atomically.
 pub async fn apply_remote_tombstone(
     pool: &PgPool,
     peer_domain: &str,
     entity_kind: EntityKind,
     entity_uri: &str,
     version: u64,
-) -> Result<(), sqlx::Error> {
-    if entity_kind == EntityKind::Status {
-        sqlx::query(
-            "UPDATE status SET deleted_at = COALESCE(deleted_at, now()) \
-              WHERE uri = $1 AND NOT local",
-        )
-        .bind(entity_uri)
-        .execute(pool)
-        .await?;
-    }
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let version_i64 = i64::try_from(version).unwrap_or(i64::MAX);
-    sqlx::query(
+    let accepted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO sync_remote_version \
              (peer_domain, entity_kind, entity_uri, version, tombstoned, updated_at) \
          VALUES (lower($1), $2, $3, $4, true, now()) \
          ON CONFLICT (peer_domain, entity_kind, entity_uri) DO UPDATE SET \
              version = GREATEST(sync_remote_version.version, EXCLUDED.version), \
              tombstoned = true, \
-             updated_at = now()",
+             updated_at = now() \
+         WHERE sync_remote_version.version < EXCLUDED.version \
+            OR (sync_remote_version.version = EXCLUDED.version AND sync_remote_version.tombstoned) \
+         RETURNING version",
     )
     .bind(peer_domain)
     .bind(entity_kind.as_str())
     .bind(entity_uri)
     .bind(version_i64)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(())
+    if accepted.is_none() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if entity_kind == EntityKind::Status {
+        sqlx::query(
+            "UPDATE status SET deleted_at = COALESCE(deleted_at, now()) \
+              WHERE uri = $1 AND NOT local",
+        )
+        .bind(entity_uri)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Marks a remote entity as deleted based on local Level 1 inventory reconciliation.
+///
+/// Unlike a remote tombstone this records the last known provider version instead of a
+/// synthetic sentinel, so a later provider live event or fetch with a higher version can
+/// resurrect the entity. Returns `Ok(false)` when the held version has already advanced
+/// past `known_version`.
+pub async fn mark_remote_entity_inferred_deleted(
+    pool: &PgPool,
+    peer_domain: &str,
+    entity_kind: EntityKind,
+    entity_uri: &str,
+    known_version: u64,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let version_i64 = i64::try_from(known_version).unwrap_or(i64::MAX);
+    let accepted: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO sync_remote_version \
+             (peer_domain, entity_kind, entity_uri, version, tombstoned, updated_at) \
+         VALUES (lower($1), $2, $3, $4, true, now()) \
+         ON CONFLICT (peer_domain, entity_kind, entity_uri) DO UPDATE SET \
+             version = GREATEST(sync_remote_version.version, EXCLUDED.version), \
+             tombstoned = true, \
+             updated_at = now() \
+         WHERE sync_remote_version.version <= EXCLUDED.version \
+         RETURNING version",
+    )
+    .bind(peer_domain)
+    .bind(entity_kind.as_str())
+    .bind(entity_uri)
+    .bind(version_i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if accepted.is_none() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if entity_kind == EntityKind::Status {
+        sqlx::query(
+            "UPDATE status SET deleted_at = COALESCE(deleted_at, now()) \
+              WHERE uri = $1 AND NOT local",
+        )
+        .bind(entity_uri)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Idempotently applies a live or delta [`DeltaEvent`] into local Postgres storage.
@@ -1333,15 +1396,14 @@ pub async fn apply_remote_event(
     event: &DeltaEvent,
 ) -> Result<bool, sqlx::Error> {
     if event.op.is_removal() {
-        apply_remote_tombstone(
+        return apply_remote_tombstone(
             pool,
             peer_domain,
             event.entity_kind,
             &event.entity_uri,
             event.version,
         )
-        .await?;
-        return Ok(true);
+        .await;
     }
 
     let existing_ver: Option<i64> = sqlx::query_scalar(
@@ -1380,7 +1442,7 @@ pub async fn apply_remote_event(
         &event.entity_uri,
         event.actor_uri.as_deref(),
         event.version,
-        false,
+        event.op != SyncOp::Counters,
     )
     .await?;
     Ok(true)
@@ -1393,15 +1455,14 @@ pub async fn apply_remote_entity(
     entity: &FetchEntity,
 ) -> Result<bool, sqlx::Error> {
     if entity.tombstoned {
-        apply_remote_tombstone(
+        return apply_remote_tombstone(
             pool,
             peer_domain,
             entity.entity_kind,
             &entity.entity_uri,
             entity.version,
         )
-        .await?;
-        return Ok(true);
+        .await;
     }
     let existing_ver: Option<i64> = sqlx::query_scalar(
         "SELECT version FROM sync_remote_version \
@@ -1435,12 +1496,16 @@ pub async fn apply_remote_entity(
         &entity.entity_uri,
         entity.actor_uri.as_deref(),
         entity.version,
-        false,
+        true,
     )
     .await?;
     Ok(true)
 }
 
+/// Records the latest remote version for a live payload or counter event.
+///
+/// `clear_tombstone` is true only for authoritative live payload/fetch applies; counter
+/// events advance the version without un-tombstoning a deleted entity.
 async fn record_remote_version(
     pool: &PgPool,
     peer_domain: &str,
@@ -1448,17 +1513,17 @@ async fn record_remote_version(
     entity_uri: &str,
     actor_uri: Option<&str>,
     version: u64,
-    tombstoned: bool,
+    clear_tombstone: bool,
 ) -> Result<(), sqlx::Error> {
     let version_i64 = i64::try_from(version).unwrap_or(i64::MAX);
     sqlx::query(
         "INSERT INTO sync_remote_version \
              (peer_domain, entity_kind, entity_uri, actor_uri, version, tombstoned, updated_at) \
-         VALUES (lower($1), $2, $3, $4, $5, $6, now()) \
+         VALUES (lower($1), $2, $3, $4, $5, false, now()) \
          ON CONFLICT (peer_domain, entity_kind, entity_uri) DO UPDATE SET \
              actor_uri = COALESCE(EXCLUDED.actor_uri, sync_remote_version.actor_uri), \
              version = GREATEST(sync_remote_version.version, EXCLUDED.version), \
-             tombstoned = EXCLUDED.tombstoned, \
+             tombstoned = sync_remote_version.tombstoned AND NOT $6, \
              updated_at = now()",
     )
     .bind(peer_domain)
@@ -1466,7 +1531,7 @@ async fn record_remote_version(
     .bind(entity_uri)
     .bind(actor_uri)
     .bind(version_i64)
-    .bind(tombstoned)
+    .bind(clear_tombstone)
     .execute(pool)
     .await?;
     Ok(())

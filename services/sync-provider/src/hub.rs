@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use nodus_server_sdk::sync::{DeltaEvent, FilterMode, SyncFilter, SyncScope};
@@ -42,7 +42,68 @@ struct SubscriberEntry {
     scopes: HashSet<SyncScope>,
     filter: SyncFilter,
     tx: mpsc::Sender<HubMsg>,
-    dropped_range: Option<(u64, u64)>,
+    gap_state: Arc<StdMutex<GapState>>,
+}
+
+#[derive(Debug, Default)]
+struct GapState {
+    pending: Option<(u64, u64)>,
+    flusher_running: bool,
+}
+
+fn mark_dropped_locked(state: &mut GapState, seq: u64) -> bool {
+    state.pending = Some(match state.pending {
+        Some((from, to)) => (from.min(seq), to.max(seq)),
+        None => (seq, seq),
+    });
+    if state.flusher_running {
+        false
+    } else {
+        state.flusher_running = true;
+        true
+    }
+}
+
+fn spawn_gap_flusher(tx: &mpsc::Sender<HubMsg>, state: &Arc<StdMutex<GapState>>) {
+    let tx = tx.clone();
+    let state = Arc::clone(state);
+    tokio::spawn(async move { flush_pending_gap(tx, state).await });
+}
+
+/// Waits for receiver capacity and delivers the pending overflow gap notice without
+/// requiring another event publication to trigger it.
+async fn flush_pending_gap(tx: mpsc::Sender<HubMsg>, state: Arc<StdMutex<GapState>>) {
+    loop {
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.pending.is_none() {
+                guard.flusher_running = false;
+                return;
+            }
+        }
+        let Ok(permit) = tx.reserve().await else {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending = None;
+            guard.flusher_running = false;
+            return;
+        };
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((missed_from_seq, missed_to_seq)) = guard.pending.take() else {
+            drop(guard);
+            drop(permit);
+            continue;
+        };
+        permit.send(HubMsg::Gap {
+            missed_from_seq,
+            missed_to_seq,
+        });
+    }
 }
 
 struct HubInner {
@@ -145,7 +206,7 @@ impl SyncHub {
                 scopes,
                 filter,
                 tx,
-                dropped_range: None,
+                gap_state: Arc::new(StdMutex::new(GapState::default())),
             },
         );
         *inner.by_peer_count.entry(peer_key).or_insert(0) += 1;
@@ -233,32 +294,31 @@ impl SyncHub {
                 continue;
             }
 
-            // Flush any pending gap notice before sending new events if channel has room.
-            if let Some((from, to)) = entry.dropped_range {
-                if entry
-                    .tx
-                    .try_send(HubMsg::Gap {
-                        missed_from_seq: from,
-                        missed_to_seq: to,
-                    })
-                    .is_ok()
-                {
-                    entry.dropped_range = None;
+            // Keep ordering: while a gap notice is pending, drop later events into that
+            // range; the flusher delivers the notice as soon as the receiver drains.
+            let mut start_flusher = false;
+            {
+                let mut gap = entry
+                    .gap_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if gap.pending.is_some() {
+                    start_flusher = mark_dropped_locked(&mut gap, event.seq);
                 } else {
-                    entry.dropped_range = Some((from, to.max(event.seq)));
-                    continue;
+                    let msg = HubMsg::Event {
+                        seq: event.seq,
+                        raw_json: Arc::clone(&raw_json),
+                    };
+                    if matches!(
+                        entry.tx.try_send(msg),
+                        Err(mpsc::error::TrySendError::Full(_))
+                    ) {
+                        start_flusher = mark_dropped_locked(&mut gap, event.seq);
+                    }
                 }
             }
-
-            let msg = HubMsg::Event {
-                seq: event.seq,
-                raw_json: Arc::clone(&raw_json),
-            };
-            if let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(msg) {
-                entry.dropped_range = Some(match entry.dropped_range {
-                    Some((from, to)) => (from, to.max(event.seq)),
-                    None => (event.seq, event.seq),
-                });
+            if start_flusher {
+                spawn_gap_flusher(&entry.tx, &entry.gap_state);
             }
         }
     }
@@ -477,6 +537,58 @@ mod tests {
             HubMsg::Gap { .. } => panic!("unexpected gap"),
         }
         assert!(rx.try_recv().is_err(), "only latest coalesced update sent");
+        hub.unregister(id).await;
+    }
+
+    #[tokio::test]
+    async fn overflow_gap_is_delivered_after_drain_without_new_publish() {
+        let hub = SyncHub::new("a.example");
+        let mut scopes = HashSet::new();
+        scopes.insert(SyncScope::Statuses);
+        let (id, mut rx) = hub
+            .register(
+                "peer.test".to_owned(),
+                scopes,
+                SyncFilter::instance_public_origin_only(),
+                2,
+            )
+            .await
+            .expect("sub");
+
+        let overflow_seq = u64::try_from(SUBSCRIBER_CHANNEL_CAPACITY).unwrap_or(256) + 1;
+        for seq in 1..=overflow_seq {
+            hub.publish_event(sample_event(
+                seq,
+                SyncScope::Statuses,
+                "https://a.example/users/alice",
+                "https://a.example/statuses/overflow",
+            ))
+            .await;
+        }
+
+        let mut drained = 0usize;
+        while drained < SUBSCRIBER_CHANNEL_CAPACITY {
+            match rx.try_recv().expect("queued event") {
+                HubMsg::Event { .. } => drained += 1,
+                HubMsg::Gap { .. } => panic!("gap arrived before the receiver drained"),
+            }
+        }
+        assert_eq!(drained, SUBSCRIBER_CHANNEL_CAPACITY);
+
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("gap delivered without another publish")
+            .expect("channel alive");
+        match msg {
+            HubMsg::Gap {
+                missed_from_seq,
+                missed_to_seq,
+            } => {
+                assert_eq!(missed_from_seq, overflow_seq);
+                assert_eq!(missed_to_seq, overflow_seq);
+            }
+            HubMsg::Event { seq, .. } => panic!("expected gap, got event {seq}"),
+        }
         hub.unregister(id).await;
     }
 }

@@ -269,3 +269,49 @@ async fn deleted_statuses_and_accounts_drop_their_profile_references(pool: PgPoo
 
     assert_referenced(&pool, attachment_url).await;
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn misskey_default_reaction_emoji_urls_follow_stored_reaction_keys(pool: PgPool) {
+    let account = create_account(&pool, "reaction").await;
+    sqlx::query("UPDATE account SET domain = 'misskey.io', local = false WHERE id = $1")
+        .bind(&account)
+        .execute(&pool)
+        .await
+        .expect("make account remote");
+    let status = insert_status(&pool, &account).await;
+    sqlx::query("UPDATE status SET remote_reactions = $2 WHERE id = $1")
+        .bind(&status)
+        .bind(json!({
+            ":kaaiine_unchikun@.:": 1,
+            ":blobcat@other.example:": 2
+        }))
+        .execute(&pool)
+        .await
+        .expect("set stored reaction keys");
+
+    assert_referenced(&pool, "https://misskey.io/emoji/kaaiine_unchikun.webp").await;
+    assert_referenced(&pool, "https://other.example/emoji/blobcat.webp").await;
+    assert!(
+        !url_referenced(&pool, "https://misskey.io/emoji/not-a-stored-key.webp")
+            .await
+            .expect("lookup"),
+        "an unrecorded default emoji URL stays refused"
+    );
+    assert!(
+        !url_referenced(&pool, "https://third.example/emoji/kaaiine_unchikun.webp")
+            .await
+            .expect("lookup"),
+        "the host must match the stored reaction key"
+    );
+    sqlx::query("UPDATE status SET deleted_at = now() WHERE id = $1")
+        .bind(&status)
+        .execute(&pool)
+        .await
+        .expect("delete status");
+    assert!(
+        !url_referenced(&pool, "https://misskey.io/emoji/kaaiine_unchikun.webp")
+            .await
+            .expect("lookup"),
+        "a deleted status drops its derived reaction emoji URL"
+    );
+}
