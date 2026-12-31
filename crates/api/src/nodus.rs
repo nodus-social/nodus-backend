@@ -90,37 +90,13 @@ fn valid_collection_visibility(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// In-memory 60s throttle for `POST /api/v1/nodus/presence` so heartbeats stay lightweight.
-fn should_touch_presence(account_id: &str) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    use std::time::{Duration, Instant};
-
-    static LAST_TOUCH: LazyLock<Mutex<HashMap<String, Instant>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    let Ok(mut map) = LAST_TOUCH.lock() else {
-        return true;
-    };
-    if map.len() > 4096 {
-        map.retain(|_, at| at.elapsed() < Duration::from_secs(300));
-    }
-    if let Some(last) = map.get(account_id) {
-        if last.elapsed() < Duration::from_secs(60) {
-            return false;
-        }
-    }
-    map.insert(account_id.to_owned(), Instant::now());
-    true
-}
-
 /// `POST /api/v1/nodus/presence` — refreshes the signed-in user's online presence.
-async fn presence(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<serde_json::Value>> {
-    if auth.0.account.local && should_touch_presence(&auth.0.account.id) {
-        let _ =
-            nodus_server_store::accounts::touch_active(state.store().pool(), &auth.0.account.id)
-                .await?;
-    }
+/// The `Auth` extractor already records activity for every authenticated request (throttled
+/// to once per minute), so the explicit heartbeat only needs to answer success.
+async fn presence(
+    State(_state): State<AppState>,
+    _auth: Auth,
+) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

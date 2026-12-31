@@ -88,6 +88,7 @@ impl FromRequestParts<AppState> for Auth {
         // block was written for, and a token issued before the block must stop working the
         // same moment a fresh login would be refused.
         require_network_access(state, socket_peer(parts)).await?;
+        record_presence(state, &account).await;
         Ok(Self(account))
     }
 }
@@ -172,7 +173,48 @@ pub(crate) async fn authenticate(
         .await?
         .ok_or_else(|| ApiError::unauthorized("The access token is invalid"))?;
     require_network_access(state, peer.0).await?;
+    record_presence(state, &account).await;
     Ok(account)
+}
+
+/// Refreshes a local account's last-active timestamp on any authenticated API request.
+///
+/// Throttled in-memory to one write per account per minute so normal browsing keeps a
+/// user online without adding a database write to every request. This complements the
+/// explicit presence heartbeat and makes presence resilient to a sleeping browser tab or
+/// a heartbeat that has not ticked yet.
+pub(crate) async fn record_presence(state: &AppState, account: &Authenticated) {
+    if !account.account.local || !should_touch_presence(&account.account.id) {
+        return;
+    }
+    if let Err(error) =
+        nodus_server_store::accounts::touch_active(state.store().pool(), &account.account.id).await
+    {
+        tracing::debug!(%error, account = %account.account.id, "could not touch active presence");
+    }
+}
+
+fn should_touch_presence(account_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    static LAST_TOUCH: LazyLock<Mutex<HashMap<String, Instant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let Ok(mut map) = LAST_TOUCH.lock() else {
+        return true;
+    };
+    if map.len() > 4096 {
+        map.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+    }
+    if let Some(last) = map.get(account_id) {
+        if last.elapsed() < Duration::from_secs(60) {
+            return false;
+        }
+    }
+    map.insert(account_id.to_owned(), Instant::now());
+    true
 }
 
 /// Refuses posting and following until the account's address is confirmed.
