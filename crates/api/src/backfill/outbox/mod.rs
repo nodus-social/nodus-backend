@@ -19,6 +19,7 @@ mod tests;
 
 use std::time::Duration as StdDuration;
 
+use chrono::{DateTime, Utc};
 use nodus_server_store::accounts::{self, AccountRow};
 
 use super::{try_background_permit, Budget};
@@ -111,7 +112,10 @@ pub(super) struct WalkOutcome {
 }
 
 /// The origin, host and Misskey user id of an account whose actor URI has `/users/<id>`.
-fn misskey_user_target(account: &AccountRow, actor_uri: &str) -> Option<(String, String, String)> {
+pub(crate) fn misskey_user_target(
+    account: &AccountRow,
+    actor_uri: &str,
+) -> Option<(String, String, String)> {
     let url = url::Url::parse(actor_uri).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     if Some(host.as_str()) != account.domain.as_deref() {
@@ -498,6 +502,89 @@ async fn walk_misskey_history(
         }
     }
     (walked, stored, cursor, failed, truncated)
+}
+
+/// Stores recent Misskey API notes for freshness polling, skipping stored rows and notes
+/// older than `newer_than`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ingest_recent_misskey_notes(
+    state: &AppState,
+    account: &AccountRow,
+    notes: &[serde_json::Value],
+    origin: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
+    let mut fetches = Fetches::default();
+    ingest::ingest_misskey_recent_notes(
+        state,
+        account,
+        notes,
+        origin,
+        signer,
+        budget,
+        &mut fetches,
+        newer_than,
+    )
+    .await
+}
+
+/// Stores only the new, newer-than-watermark items of one `ActivityPub` outbox page.
+pub(crate) async fn ingest_recent_outbox_page(
+    state: &AppState,
+    account: &AccountRow,
+    document: &serde_json::Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
+    let mut fetches = Fetches::default();
+    ingest::ingest_fresh_page(
+        state,
+        account,
+        document,
+        signer,
+        budget,
+        &mut fetches,
+        newer_than,
+    )
+    .await
+}
+
+/// Reads the newest page of `account`'s ActivityPub outbox without moving the historical
+/// outbox cursor, storing only notes/announces that are new and newer than `newer_than`.
+pub(crate) async fn refresh_recent_outbox(
+    state: &AppState,
+    account: &AccountRow,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
+    let Some(actor_uri) = account.uri.as_deref() else {
+        return Ok(0);
+    };
+    let Some(actor) = super::same_origin_url(actor_uri, actor_uri) else {
+        return Ok(0);
+    };
+    let Some(host) = actor.host_str().map(str::to_ascii_lowercase) else {
+        return Ok(0);
+    };
+    if account.domain.as_deref() != Some(host.as_str()) {
+        return Ok(0);
+    }
+    let derived = format!("{}/outbox", actor_uri.trim_end_matches('/'));
+    let mut document = read_page(state, &derived, actor_uri, &host, signer, budget).await;
+    if document.is_none() && budget.left().is_some() {
+        if let Ok(Some(link)) = actor_outbox(state, &actor, actor_uri, &host, signer, budget).await
+        {
+            document = read_page(state, &link, actor_uri, &host, signer, budget).await;
+        }
+    }
+    let Some(document) = document else {
+        return Ok(0);
+    };
+    ingest_recent_outbox_page(state, account, &document, signer, budget, newer_than).await
 }
 
 /// Runs one bounded outbox walk in the background for a due profile read.

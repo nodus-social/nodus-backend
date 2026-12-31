@@ -22,7 +22,11 @@ mod thread;
 
 pub(crate) use boosts::{is_backfill_in_flight as is_boost_graph_backfilling, refresh_boost_graph};
 pub(crate) use graph::{is_backfill_in_flight as is_follow_list_backfilling, refresh_follow_list};
+pub(crate) use misskey::UserNotesOutcome;
 pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
+#[cfg(test)]
+pub(crate) use outbox::ingest_recent_outbox_page;
+pub(crate) use outbox::{ingest_recent_misskey_notes, misskey_user_target, refresh_recent_outbox};
 pub(crate) use thread::{
     misskey_note_document, misskey_note_uri, misskey_note_uri_for_id, misskey_reply_parent_uri,
     prepare_thread, resolve_local_emoji_url, resolve_missing_local_emojis,
@@ -600,6 +604,19 @@ pub(crate) async fn signer(state: &AppState) -> Option<Signer> {
         .ok()
         .flatten()
         .map(|(username, uri, key)| Signer::new(state.instance(), &username, uri.as_deref(), &key))
+}
+
+/// Reads the newest `users/notes` page for a user without a cursor.
+pub(crate) async fn fetch_recent_user_notes(
+    state: &AppState,
+    origin: &str,
+    host: &str,
+    user_id: &str,
+    limit: u32,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> UserNotesOutcome {
+    misskey::fetch_user_notes(state, origin, host, user_id, None, limit, signer, budget).await
 }
 
 /// Reads the roles/tags and avatar decorations a Misskey account publishes in `users/show`.

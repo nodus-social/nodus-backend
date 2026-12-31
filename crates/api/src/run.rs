@@ -149,6 +149,10 @@ where
     // outbound fetch, and the outbound guard, the client and the import path all live in
     // this process. One more loop on a clock, not a third service.
     tokio::spawn(crate::admin::blocklist::run(state.clone()));
+    // Peers that stop delivering Create/Announce in real time (misskey.io suspends
+    // delivery to hosts it marks manuallySuspended) still answer their own API/outbox.
+    // This worker polls followed remote accounts so home timelines keep converging.
+    tokio::spawn(crate::follow_freshness::run(state.clone()));
     tokio::spawn(crate::outbox::run(state));
 
     tracing::info!(

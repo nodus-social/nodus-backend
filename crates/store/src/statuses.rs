@@ -141,6 +141,20 @@ pub(crate) const STATUS_COLUMNS: &str = "s.id, s.account_id, s.uri, s.content, s
      s.remote_counts_at, s.remote_counts_failed, s.remote_reactions, \
      s.place, s.event_start_time, s.event_end_time";
 
+/// The newest creation time among stored statuses of `account_id`, or `None` when none.
+pub async fn latest_status_at(
+    pool: &PgPool,
+    account_id: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT max(created_at) FROM status \
+          WHERE account_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// The oldest stored status URI of `account_id` beginning with `prefix`.
 pub async fn oldest_status_uri_with_prefix(
     pool: &PgPool,

@@ -180,6 +180,107 @@ pub(super) async fn ingest_page(
     Ok(new_statuses)
 }
 
+/// Stores only the items of one outbox page that are new and newer than `newer_than`.
+///
+/// Used by the followed-account freshness worker reading the newest page without moving
+/// the historical cursor; no window reconciliation runs because one top page is not a
+/// complete history window.
+pub(super) async fn ingest_fresh_page(
+    state: &AppState,
+    account: &AccountRow,
+    document: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
+    let enrichment = budget.optional(ENRICHMENT_BUDGET, ENRICHMENT_RESERVE);
+    let mut new_statuses = 0usize;
+    for item in page_items(document) {
+        if budget.left().is_none() {
+            break;
+        }
+        match &item {
+            OutboxItem::Note(note) => {
+                if older_than(note, "published", newer_than) {
+                    continue;
+                }
+                if store_fresh_note(state, account, note, signer, &enrichment, fetches)
+                    .await?
+                    .is_some()
+                {
+                    new_statuses += 1;
+                }
+            }
+            OutboxItem::Boost {
+                activity_id,
+                target,
+                published,
+                embedded,
+            } => {
+                if timestamp_older_than(published.as_deref(), newer_than) {
+                    continue;
+                }
+                if let Some(id) = activity_id.as_deref() {
+                    if statuses::by_uri(state.store().pool(), id).await?.is_some() {
+                        continue;
+                    }
+                }
+                let boost = BoostParts {
+                    activity_id: activity_id.as_deref(),
+                    target,
+                    embedded: embedded.as_ref(),
+                    published: published.as_deref(),
+                };
+                if store_boost(state, account, boost, signer, &enrichment, fetches)
+                    .await?
+                    .is_some()
+                {
+                    new_statuses += 1;
+                }
+            }
+        }
+    }
+    Ok(new_statuses)
+}
+
+/// Whether a note field's RFC 3339 timestamp is strictly older than `newer_than`.
+fn older_than(note: &Value, field: &str, newer_than: Option<DateTime<Utc>>) -> bool {
+    timestamp_older_than(note.get(field).and_then(Value::as_str), newer_than)
+}
+
+/// Whether an optional RFC 3339 timestamp is strictly older than `newer_than`.
+fn timestamp_older_than(raw: Option<&str>, newer_than: Option<DateTime<Utc>>) -> bool {
+    let (Some(raw), Some(newer_than)) = (raw, newer_than) else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(raw.trim()).is_ok_and(|at| at.with_timezone(&Utc) < newer_than)
+}
+
+/// Stores one note only when it is not stored yet; an already stored note is left as it is.
+pub(super) async fn store_fresh_note(
+    state: &AppState,
+    account: &AccountRow,
+    note: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<Option<StatusRow>> {
+    let Some(uri) = note.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let pool = state.store().pool();
+    if statuses::by_uri(pool, uri).await?.is_some() {
+        return Ok(None);
+    }
+    ensure_replies(state, note, signer, budget, fetches).await;
+    if let Err(error) = ingest_published(state, account, note, signer, budget).await {
+        tracing::debug!(note = %uri, message = error.message(), "skipped a fresh note");
+        return Ok(None);
+    }
+    Ok(statuses::by_uri(pool, uri).await?)
+}
+
 /// Stores one note from the outbox, after making sure the chain it replies into is here.
 ///
 /// `None` when the note is already stored, or when the peer's object is not one this
@@ -499,6 +600,43 @@ pub(super) async fn ingest_misskey_notes_page(
     budget: &Budget,
     fetches: &mut Fetches,
 ) -> ApiResult<usize> {
+    ingest_misskey_notes(
+        state, account, notes, origin, signer, budget, fetches, false, None,
+    )
+    .await
+}
+
+/// Stores the newest Misskey API notes for freshness polling: stored rows are skipped,
+/// notes older than `newer_than` are ignored, and pure renotes still become boosts.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ingest_misskey_recent_notes(
+    state: &AppState,
+    account: &AccountRow,
+    notes: &[Value],
+    origin: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
+    ingest_misskey_notes(
+        state, account, notes, origin, signer, budget, fetches, true, newer_than,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_misskey_notes(
+    state: &AppState,
+    account: &AccountRow,
+    notes: &[Value],
+    origin: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+    skip_existing: bool,
+    newer_than: Option<DateTime<Utc>>,
+) -> ApiResult<usize> {
     let mut new_statuses = 0usize;
     for note in notes {
         if budget.left().is_none() {
@@ -507,6 +645,16 @@ pub(super) async fn ingest_misskey_notes_page(
         let Some(uri) = crate::backfill::misskey_note_uri(note, origin) else {
             continue;
         };
+        if older_than(note, "createdAt", newer_than) {
+            continue;
+        }
+        if skip_existing
+            && statuses::by_uri(state.store().pool(), &uri)
+                .await?
+                .is_some()
+        {
+            continue;
+        }
         let text_empty = note
             .get("text")
             .and_then(Value::as_str)
@@ -529,41 +677,12 @@ pub(super) async fn ingest_misskey_notes_page(
             .filter(|id| !id.is_empty());
         let is_pure_renote = renote_id.is_some() && text_empty && cw_empty && files_empty;
         if is_pure_renote {
-            let expanded = note.get("renote").filter(|renote| renote.is_object());
-            let target = expanded
-                .and_then(|renote| crate::backfill::misskey_note_uri(renote, origin))
-                .or_else(|| {
-                    renote_id.and_then(|id| {
-                        if id.starts_with("http://") || id.starts_with("https://") {
-                            Some(id.to_owned())
-                        } else {
-                            crate::backfill::misskey_note_uri_for_id(id, origin)
-                        }
-                    })
-                });
-            let Some(target) = target else {
-                continue;
-            };
-            let embedded = expanded.and_then(|renote| {
-                let parent = crate::backfill::misskey_reply_parent_uri(renote, origin);
-                crate::backfill::misskey_note_document(renote, origin, parent.as_deref())
-            });
-            let published = note.get("createdAt").and_then(Value::as_str);
-            let boost = BoostParts {
-                activity_id: Some(&uri),
-                target: &target,
-                embedded: embedded.as_ref(),
-                published,
-            };
-            if let Some(row) = store_boost(state, account, boost, signer, budget, fetches).await? {
-                if let Some(expanded) = expanded {
-                    record_misskey_counts(state, &row.id, expanded).await;
-                }
+            if store_misskey_renote(
+                state, account, note, renote_id, origin, &uri, signer, budget, fetches,
+            )
+            .await?
+            {
                 new_statuses += 1;
-            } else if let Some(expanded) = expanded {
-                if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &target).await {
-                    record_misskey_counts(state, &row.id, expanded).await;
-                }
             }
             continue;
         }
@@ -573,14 +692,76 @@ pub(super) async fn ingest_misskey_notes_page(
         else {
             continue;
         };
-        if let Some(row) = store_note(state, account, &document, signer, budget, fetches).await? {
+        let stored = if skip_existing {
+            store_fresh_note(state, account, &document, signer, budget, fetches).await?
+        } else {
+            store_note(state, account, &document, signer, budget, fetches).await?
+        };
+        if let Some(row) = stored {
             record_misskey_counts(state, &row.id, note).await;
             new_statuses += 1;
-        } else if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &uri).await {
-            record_misskey_counts(state, &row.id, note).await;
+        } else if !skip_existing {
+            if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &uri).await {
+                record_misskey_counts(state, &row.id, note).await;
+            }
         }
     }
     Ok(new_statuses)
+}
+
+/// Stores one pure Misskey renote as a boost wrapper, returning whether a new row was
+/// created. The boosted note is stored from the embedded `renote` object when present so
+/// polling one page does not turn into an object crawl.
+#[allow(clippy::too_many_arguments)]
+async fn store_misskey_renote(
+    state: &AppState,
+    account: &AccountRow,
+    note: &Value,
+    renote_id: Option<&str>,
+    origin: &str,
+    uri: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+    fetches: &mut Fetches,
+) -> ApiResult<bool> {
+    let expanded = note.get("renote").filter(|renote| renote.is_object());
+    let target = expanded
+        .and_then(|renote| crate::backfill::misskey_note_uri(renote, origin))
+        .or_else(|| {
+            renote_id.and_then(|id| {
+                if id.starts_with("http://") || id.starts_with("https://") {
+                    Some(id.to_owned())
+                } else {
+                    crate::backfill::misskey_note_uri_for_id(id, origin)
+                }
+            })
+        });
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    let embedded = expanded.and_then(|renote| {
+        let parent = crate::backfill::misskey_reply_parent_uri(renote, origin);
+        crate::backfill::misskey_note_document(renote, origin, parent.as_deref())
+    });
+    let published = note.get("createdAt").and_then(Value::as_str);
+    let boost = BoostParts {
+        activity_id: Some(uri),
+        target: &target,
+        embedded: embedded.as_ref(),
+        published,
+    };
+    if let Some(row) = store_boost(state, account, boost, signer, budget, fetches).await? {
+        if let Some(expanded) = expanded {
+            record_misskey_counts(state, &row.id, expanded).await;
+        }
+        return Ok(true);
+    }
+    if let Some(expanded) = expanded {
+        if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &target).await {
+            record_misskey_counts(state, &row.id, expanded).await;
+        }
+    }
+    Ok(false)
 }
 
 async fn record_misskey_counts(state: &AppState, status_id: &str, note: &Value) {

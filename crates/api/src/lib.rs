@@ -29,6 +29,7 @@ mod emoji;
 pub mod error;
 pub mod federated_media;
 pub mod filters;
+mod follow_freshness;
 pub mod follow_requests;
 pub mod groups;
 pub mod guard;

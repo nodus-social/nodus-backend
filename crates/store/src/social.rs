@@ -9,6 +9,8 @@ use sqlx::{FromRow, PgPool};
 
 use nodus_server_core::Id;
 
+use crate::accounts::{self, AccountRow};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Relationship {
@@ -322,6 +324,63 @@ pub async fn follow_requests(
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+/// Remote accounts followed by a live local account, least-recently-checked first.
+///
+/// One row per remote account regardless of how many local accounts follow it. Paused
+/// domains are excluded here so a pause cannot occupy a slot in the freshness worker's
+/// batch, and the ordering reads the follow-freshness rotation table so replicas and
+/// restarts share one round-robin order.
+pub async fn followed_remote_accounts(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {ACCOUNT_COLUMNS_ALIASED} \
+           FROM account a \
+           LEFT JOIN follow_freshness ff ON ff.account_id = a.id \
+          WHERE a.local = false \
+            AND a.domain IS NOT NULL \
+            AND a.deleted_at IS NULL \
+            AND a.suspended_at IS NULL \
+            AND EXISTS ( \
+                SELECT 1 FROM follow f \
+                  JOIN account follower ON follower.id = f.account_id \
+                 WHERE f.target_account_id = a.id \
+                   AND f.state = 'accepted' \
+                   AND follower.local = true \
+                   AND follower.deleted_at IS NULL \
+                   AND follower.suspended_at IS NULL \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM domain_pause p \
+                 WHERE p.domain = a.domain \
+                   AND (p.expires_at IS NULL OR p.expires_at > now()) \
+            ) \
+          ORDER BY ff.checked_at ASC NULLS FIRST, a.id ASC \
+          LIMIT $1",
+        ACCOUNT_COLUMNS_ALIASED = accounts::ACCOUNT_COLUMNS_ALIASED,
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// Marks one remote account as checked for newer posts now.
+pub async fn mark_followed_account_checked(
+    pool: &PgPool,
+    account_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO follow_freshness (account_id, checked_at) VALUES ($1, now()) \
+         ON CONFLICT (account_id) DO UPDATE SET checked_at = now()",
+    )
+    .bind(account_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Followers or following, newest relationship first.

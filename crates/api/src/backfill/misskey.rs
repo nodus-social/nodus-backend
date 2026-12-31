@@ -27,7 +27,7 @@ const USER_NOTES_PATH: &str = "/api/users/notes";
 const GET_SKEB_STATUS_PATH: &str = "/api/users/get-skeb-status";
 
 /// What one Misskey `users/notes` page answered.
-pub(super) enum UserNotesOutcome {
+pub(crate) enum UserNotesOutcome {
     /// A page of note objects, newest first; an empty vector is a confirmed end.
     Notes(Vec<Value>),
     /// The host does not answer the Misskey API (a non-Misskey peer).
