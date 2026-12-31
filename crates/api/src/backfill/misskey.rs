@@ -7,6 +7,7 @@
 //! `POST` to the account's own instance rather than a guess about every peer.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -16,6 +17,7 @@ use super::Budget;
 use crate::emoji::{self, CustomEmoji};
 use crate::profile_fields::PROFILE_FIELDS_MAX;
 use crate::remote::{self, Signer};
+use crate::remote_budget::BudgetPermit;
 use crate::roles::{AccountRole, AvatarDecoration};
 use crate::state::AppState;
 
@@ -25,6 +27,18 @@ const SHOW_USER_PATH: &str = "/api/users/show";
 const USER_NOTES_PATH: &str = "/api/users/notes";
 /// The path Misskey answers a user's Skeb link status on.
 const GET_SKEB_STATUS_PATH: &str = "/api/users/get-skeb-status";
+
+/// Waits for an outbound token while the caller still has budget left.
+///
+/// Background walks pace themselves across accounts, so a momentarily empty host
+/// bucket must wait for the next token instead of dropping the poll.
+async fn acquire_within(state: &AppState, host: &str, budget: &Budget) -> Option<BudgetPermit> {
+    let left = budget.left()?;
+    state
+        .remote_budget()
+        .acquire_wait(host, left.min(Duration::from_secs(10)))
+        .await
+}
 
 /// What one Misskey `users/notes` page answered.
 pub(crate) enum UserNotesOutcome {
@@ -128,7 +142,7 @@ pub(super) async fn show_user(
 ) -> Option<ShownUser> {
     let url = url::Url::parse(&format!("{origin}{SHOW_USER_PATH}")).ok()?;
     let answer: Value = {
-        let Some(_permit) = state.remote_budget().acquire(host).await else {
+        let Some(_permit) = acquire_within(state, host, budget).await else {
             budget.refuse();
             return None;
         };
@@ -202,7 +216,7 @@ pub(super) async fn fetch_user_notes(
     let Some(url) = url::Url::parse(&format!("{origin}{USER_NOTES_PATH}")).ok() else {
         return UserNotesOutcome::Unsupported;
     };
-    let Some(_permit) = state.remote_budget().acquire(host).await else {
+    let Some(_permit) = acquire_within(state, host, budget).await else {
         budget.refuse();
         return UserNotesOutcome::Failed;
     };
@@ -283,7 +297,7 @@ async fn fetch_skeb_link(
     budget: &Budget,
 ) -> Option<String> {
     let url = url::Url::parse(&format!("{origin}{GET_SKEB_STATUS_PATH}")).ok()?;
-    let Some(_permit) = state.remote_budget().acquire(host).await else {
+    let Some(_permit) = acquire_within(state, host, budget).await else {
         budget.refuse();
         return None;
     };
