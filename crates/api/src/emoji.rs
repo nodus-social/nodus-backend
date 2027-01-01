@@ -166,11 +166,20 @@ pub(crate) fn qualified(shortcode: &str, host: Option<&str>) -> String {
 }
 
 /// One emoji in the Mastodon wire shape shared by statuses and accounts.
-/// Returns `None` when `url` has not been federated onto `instance` yet so clients never
-/// contact remote origin servers.
+///
+/// A not-yet-federated remote emoji keeps its public `https` URL so the post renders as
+/// emoji immediately; the web client rewrites external picture URLs through this origin's
+/// allowlisted image proxy and background media federation replaces the URL with the local
+/// `/media/{id}` copy. Unsafe schemes, credentials and plain HTTP are still dropped.
 pub(crate) fn dto_entry(shortcode: &str, url: &str, instance: &InstanceConfig) -> Option<Value> {
     if !crate::federated_media::is_local_url(url, instance) {
-        return None;
+        let parsed = url::Url::parse(url).ok()?;
+        if parsed.scheme() != "https"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return None;
+        }
     }
     Some(dto_entry_raw(shortcode, url))
 }
