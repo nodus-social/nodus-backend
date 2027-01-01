@@ -363,8 +363,10 @@ pub async fn status(
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
     let mut focused =
         crate::statuses::visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
+    crate::remote_counts::refresh_show(&state, &mut focused).await;
     // A remote thread crawl is scheduled in the background when due; the page answers
-    // from stored rows now and a later read serves what the crawl stored.
+    // from stored rows now and a later read serves what the crawl stored. Refreshing the
+    // focal counters first lets a reply that arrived after the last crawl trigger it.
     let backfill_pending = match crate::backfill::prepare_thread(&state, &focused).await {
         Ok(pending) => pending,
         Err(error) => {
@@ -372,7 +374,6 @@ pub async fn status(
             false
         }
     };
-    crate::remote_counts::refresh_show(&state, &mut focused).await;
     let ancestors =
         nodus_server_store::statuses::ancestor_chain(state.store().pool(), &id, ANCESTOR_LIMIT)
             .await?;

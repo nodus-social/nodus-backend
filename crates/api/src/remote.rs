@@ -801,11 +801,40 @@ pub(crate) async fn get(
     signer: Option<&Signer>,
 ) -> ApiResult<Value> {
     let Some(_permit) = state.remote_budget().acquire(host).await else {
-        return Err(ApiError::local_refusal(
-            StatusCode::BAD_GATEWAY,
-            "That instance did not answer.",
-        ));
+        return Err(local_refusal());
     };
+    fetch_get(url, host, accept, signer).await
+}
+
+/// One signed `GET` that waits up to `wait` for a host budget token.
+///
+/// Detached backfill crawls use this while the request-triggered paths keep the immediate
+/// refusal of [`get`]: a deployment with a small per-host burst would otherwise truncate a
+/// crawl after its first request even though the next token arrives moments later.
+pub(crate) async fn get_wait(
+    state: &AppState,
+    url: &url::Url,
+    host: &str,
+    accept: &str,
+    signer: Option<&Signer>,
+    wait: Duration,
+) -> ApiResult<Value> {
+    let Some(_permit) = state.remote_budget().acquire_wait(host, wait).await else {
+        return Err(local_refusal());
+    };
+    fetch_get(url, host, accept, signer).await
+}
+
+fn local_refusal() -> ApiError {
+    ApiError::local_refusal(StatusCode::BAD_GATEWAY, "That instance did not answer.")
+}
+
+async fn fetch_get(
+    url: &url::Url,
+    host: &str,
+    accept: &str,
+    signer: Option<&Signer>,
+) -> ApiResult<Value> {
     let client = client_for(url).await?;
     let mut request = client
         .get(url.as_str())

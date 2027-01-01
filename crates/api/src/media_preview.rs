@@ -36,8 +36,8 @@ const INCREMENTAL_RETRY_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const INCREMENTAL_RECENT_CAP: usize = 50_000;
 const INCREMENTAL_ACCOUNT_BATCH: i64 = 12;
 const INCREMENTAL_STATUS_BATCH: i64 = 24;
-const INCREMENTAL_CONTENT_EMOJI_BATCH: i64 = 8;
-const CONTENT_EMOJI_REPAIR_BUDGET: Duration = Duration::from_secs(2);
+const INCREMENTAL_CONTENT_EMOJI_BATCH: i64 = 12;
+const CONTENT_EMOJI_REPAIR_BUDGET: Duration = Duration::from_secs(5);
 const INCREMENTAL_EMOJI_BATCH: i64 = 12;
 const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
 const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
@@ -836,10 +836,11 @@ async fn repair_status_content_emojis(
     if crate::backfill::missing_emoji_shortcodes(&document).is_empty() {
         return true;
     }
-    crate::backfill::resolve_missing_local_emojis(
+    crate::backfill::fill_missing_local_emojis(
         state,
         &target.origin,
         &target.host,
+        Some(uri),
         &mut document,
         signer,
         budget,

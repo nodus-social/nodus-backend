@@ -7,6 +7,7 @@
 //! partial rows and waits for the regular TTL.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -14,9 +15,12 @@ use nodus_server_store::accounts::{self, AccountRow};
 
 use super::parse;
 use super::{MAX_COLLECTION_PAGES, MAX_REQUESTS};
-use crate::backfill::{within, Budget, DOCUMENT_ACCEPT};
+use crate::backfill::{Budget, DOCUMENT_ACCEPT};
 use crate::remote::{self, Signer};
 use crate::state::AppState;
+
+/// Longest a detached crawl request will wait for a per-host outbound token.
+const TOKEN_WAIT_CAP: Duration = Duration::from_secs(10);
 
 /// Everything one backfill attempt shares across the ActivityPub and Misskey walks.
 pub(super) struct Crawl<'a> {
@@ -29,6 +33,9 @@ pub(super) struct Crawl<'a> {
     pub(super) pages: usize,
     pub(super) replies: usize,
     pub(super) truncated: bool,
+    /// Whether the crawl stopped at a local capacity boundary and should be retried soon
+    /// rather than trusted as a complete snapshot until the regular TTL.
+    pub(super) retry_later: bool,
     pub(super) failed: bool,
     pub(super) failure: Option<&'static str>,
 }
@@ -45,6 +52,7 @@ impl<'a> Crawl<'a> {
             pages: 0,
             replies: 0,
             truncated: false,
+            retry_later: false,
             failed: false,
             failure: None,
         }
@@ -75,6 +83,7 @@ impl<'a> Crawl<'a> {
     pub(super) fn left(&mut self) -> Option<std::time::Duration> {
         let left = self.budget.left();
         if left.is_none() {
+            self.retry_later = true;
             self.truncate();
         }
         left
@@ -130,21 +139,26 @@ impl<'a> Crawl<'a> {
         let Some(left) = self.left() else {
             return remote::FetchDocument::Unavailable;
         };
+        let state = self.state;
+        let signer = self.signer;
+        let wait = left.min(TOKEN_WAIT_CAP);
         if let Ok(result) = tokio::time::timeout(
             left,
-            remote::get(self.state, url, &host, DOCUMENT_ACCEPT, self.signer),
+            remote::get_wait(state, url, &host, DOCUMENT_ACCEPT, signer, wait),
         )
         .await
         {
             if let Err(ref error) = result {
                 if error.is_local_refusal() {
                     self.budget.refuse();
+                    self.retry_later = true;
                     self.truncate();
                 }
             }
             remote::classify_document(result)
         } else {
             self.budget.refuse();
+            self.retry_later = true;
             self.truncate();
             remote::FetchDocument::Unavailable
         }
@@ -157,12 +171,34 @@ impl<'a> Crawl<'a> {
             return None;
         }
         let before = self.budget.refusals();
-        let fetched = within(
-            self.budget,
-            remote::get(self.state, url, &host, DOCUMENT_ACCEPT, self.signer),
+        let left = self.left()?;
+        let state = self.state;
+        let signer = self.signer;
+        let wait = left.min(TOKEN_WAIT_CAP);
+        let fetched = match tokio::time::timeout(
+            left,
+            remote::get_wait(state, url, &host, DOCUMENT_ACCEPT, signer, wait),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(value)) => Some(value),
+            Ok(Err(error)) => {
+                if error.is_local_refusal() {
+                    self.budget.refuse();
+                    self.retry_later = true;
+                    self.truncate();
+                }
+                None
+            }
+            Err(_) => {
+                self.budget.refuse();
+                self.retry_later = true;
+                self.truncate();
+                None
+            }
+        };
         if fetched.is_none() && self.budget.refused_since(before) {
+            self.retry_later = true;
             self.truncate();
         }
         fetched
@@ -183,12 +219,33 @@ impl<'a> Crawl<'a> {
             return None;
         }
         let before = self.budget.refusals();
-        let actor = within(
-            self.budget,
-            crate::activitypub::ensure_remote_actor_guarded(self.state, actor_uri),
+        let left = self.left()?;
+        let state = self.state;
+        let wait = left.min(TOKEN_WAIT_CAP);
+        let actor = match tokio::time::timeout(
+            left,
+            crate::activitypub::ensure_remote_actor_waiting(state, actor_uri, wait),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(actor)) => Some(actor),
+            Ok(Err(error)) => {
+                if error.is_local_refusal() {
+                    self.budget.refuse();
+                    self.retry_later = true;
+                    self.truncate();
+                }
+                None
+            }
+            Err(_) => {
+                self.budget.refuse();
+                self.retry_later = true;
+                self.truncate();
+                None
+            }
+        };
         if actor.is_none() && self.budget.refused_since(before) {
+            self.retry_later = true;
             self.truncate();
         }
         actor

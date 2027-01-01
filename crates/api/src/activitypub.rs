@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, Query, State};
@@ -1554,7 +1555,7 @@ pub(crate) async fn ensure_remote_actor(
     state: &AppState,
     actor_url: &str,
 ) -> ApiResult<AccountRow> {
-    ensure_remote_actor_inner(state, actor_url, false).await
+    ensure_remote_actor_inner(state, actor_url, ActorFetchBudget::Unguarded).await
 }
 
 /// Request-triggered actor resolution: charged to the outbound fetch budget.
@@ -1566,13 +1567,29 @@ pub(crate) async fn ensure_remote_actor_guarded(
     state: &AppState,
     actor_url: &str,
 ) -> ApiResult<AccountRow> {
-    ensure_remote_actor_inner(state, actor_url, true).await
+    ensure_remote_actor_inner(state, actor_url, ActorFetchBudget::Immediate).await
+}
+
+/// Detached backfill actor resolution: waits up to `wait` for an outbound host token.
+pub(crate) async fn ensure_remote_actor_waiting(
+    state: &AppState,
+    actor_url: &str,
+    wait: Duration,
+) -> ApiResult<AccountRow> {
+    ensure_remote_actor_inner(state, actor_url, ActorFetchBudget::Wait(wait)).await
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActorFetchBudget {
+    Unguarded,
+    Immediate,
+    Wait(Duration),
 }
 
 async fn ensure_remote_actor_inner(
     state: &AppState,
     actor_url: &str,
-    budgeted: bool,
+    budget: ActorFetchBudget,
 ) -> ApiResult<AccountRow> {
     let parsed = validate_remote_url(actor_url)
         .map_err(|_| ApiError::unprocessable("actor URL must be a public HTTPS URL"))?;
@@ -1583,19 +1600,26 @@ async fn ensure_remote_actor_inner(
     if let Some(row) = accounts::by_uri(state.store().pool(), actor_url).await? {
         return Ok(row);
     }
-    let row = if budgeted {
-        let host = domain.to_ascii_lowercase();
-        let Some(_permit) = state.remote_budget().acquire(&host).await else {
-            return Err(ApiError::local_refusal(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "That account's instance could not be reached right now.",
-            ));
-        };
-        // The permit covers the actor document fetch only; the profile refresh below
-        // takes its own slot and must not nest inside this one.
-        fetch_remote_actor(state, actor_url, domain).await?
-    } else {
-        fetch_remote_actor(state, actor_url, domain).await?
+    let row = match budget {
+        ActorFetchBudget::Unguarded => fetch_remote_actor(state, actor_url, domain).await?,
+        ActorFetchBudget::Immediate | ActorFetchBudget::Wait(_) => {
+            let host = domain.to_ascii_lowercase();
+            let permit = match budget {
+                ActorFetchBudget::Wait(wait) => {
+                    state.remote_budget().acquire_wait(&host, wait).await
+                }
+                _ => state.remote_budget().acquire(&host).await,
+            };
+            let Some(_permit) = permit else {
+                return Err(ApiError::local_refusal(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "That account's instance could not be reached right now.",
+                ));
+            };
+            // The permit covers the actor document fetch only; the profile refresh below
+            // takes its own slot and must not nest inside this one.
+            fetch_remote_actor(state, actor_url, domain).await?
+        }
     };
     // A new reply/boost author arrives with its actor document only, which has no
     // follower or post totals. Reading its profile backfill here means the thread it

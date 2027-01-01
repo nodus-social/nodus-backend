@@ -48,7 +48,7 @@ use crate::error::ApiResult;
 use crate::state::AppState;
 
 /// The whole backfill must finish inside this window, not spend it on every request.
-const THREAD_REQUEST_BUDGET: StdDuration = StdDuration::from_secs(6);
+const THREAD_REQUEST_BUDGET: StdDuration = StdDuration::from_secs(20);
 /// How many parent notes above the focal post one attempt may fetch.
 const MAX_ANCESTOR_DEPTH: usize = 20;
 /// How many reply levels below the focal post one attempt may fetch.
@@ -83,13 +83,13 @@ pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResu
     if focal.uri.is_none() {
         return Ok(false);
     }
-    let pool = state.store().pool();
-    if !remote_thread_backfill::due(pool, &focal.id).await? {
+    if !thread_backfill_due(state, &focal).await? {
         return Ok(false);
     }
     let state = state.clone();
     let row = row.clone();
     let focal_id = focal.id.clone();
+    let focal_for_check = focal.clone();
     tokio::spawn(async move {
         let gate = state
             .remote_budget()
@@ -101,7 +101,7 @@ pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResu
             tracing::debug!(status = %focal_id, "thread backfill deferred: background pool full");
             return;
         };
-        match remote_thread_backfill::due(state.store().pool(), &focal_id).await {
+        match thread_backfill_due(&state, &focal_for_check).await {
             Ok(true) => {}
             _ => return,
         }
@@ -110,6 +110,23 @@ pub(crate) async fn prepare_thread(state: &AppState, row: &StatusRow) -> ApiResu
         }
     });
     Ok(true)
+}
+
+/// Whether one focal status is due for a thread crawl, including a recent reply shortfall.
+async fn thread_backfill_due(state: &AppState, focal: &StatusRow) -> ApiResult<bool> {
+    let pool = state.store().pool();
+    let last = remote_thread_backfill::state(pool, &focal.id).await?;
+    let now = chrono::Utc::now();
+    if remote_thread_backfill::is_due(last.as_ref(), now) {
+        return Ok(true);
+    }
+    let remote = focal.remote_replies_count.unwrap_or(0);
+    if remote <= 0 || remote <= statuses::direct_replies_count(pool, &focal.id).await? {
+        return Ok(false);
+    }
+    Ok(last
+        .as_ref()
+        .is_none_or(|entry| now - entry.fetched_at >= chrono::Duration::seconds(30)))
 }
 
 /// One bounded crawl, recorded against the focal status.
@@ -148,6 +165,18 @@ async fn prepare_thread_inline_with(
             "remote thread backfill failed"
         );
         remote_thread_backfill::mark_failed(pool, &focal.id, reason).await?;
+    } else if crawl.retry_later {
+        tracing::debug!(
+            status = %focal.id,
+            uri = %focal_uri,
+            "remote thread backfill paused at outbound budget; retrying later"
+        );
+        remote_thread_backfill::mark_failed(
+            pool,
+            &focal.id,
+            "remote thread backfill paused for outbound capacity",
+        )
+        .await?;
     } else {
         remote_thread_backfill::mark_complete(pool, &focal.id).await?;
         crate::client_sync::notify_backfill_done(&format!("thread:{}", focal.id));

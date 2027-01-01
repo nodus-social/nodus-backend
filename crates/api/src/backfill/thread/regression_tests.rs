@@ -219,3 +219,36 @@ async fn an_unavailable_focal_post_is_kept_and_records_failed_backoff(pool: PgPo
     assert!(!scheduled, "a repeated read does not start another crawl");
     assert_thread_survived(&pool, &thread).await;
 }
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn a_reply_count_shortfall_refreshes_a_recently_completed_thread(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let thread = seed_stored_thread(&pool, "https://remote.test/notes/shortfall").await;
+    sqlx::query("UPDATE status SET remote_replies_count = 2 WHERE id = $1")
+        .bind(&thread.focal.id)
+        .execute(&pool)
+        .await
+        .expect("set remote reply count");
+    remote_thread_backfill::mark_complete(&pool, &thread.focal.id)
+        .await
+        .expect("mark complete");
+    sqlx::query(
+        "UPDATE remote_thread_backfill SET fetched_at = now() - interval '31 seconds' \
+          WHERE status_id = $1",
+    )
+    .bind(&thread.focal.id)
+    .execute(&pool)
+    .await
+    .expect("age completion");
+    let focal = statuses::by_id(&pool, &thread.focal.id)
+        .await
+        .expect("read focal")
+        .expect("focal row");
+    let scheduled = super::prepare_thread(&state, &focal)
+        .await
+        .expect("shortfall check");
+    assert!(
+        scheduled,
+        "remote reply count above stored direct replies re-checks after 30s"
+    );
+}

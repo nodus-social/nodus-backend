@@ -806,6 +806,74 @@ pub(crate) async fn get_json(
     .await
 }
 
+/// Reads one note's canonical `ActivityPub` document with a bounded wait for a host token.
+pub(crate) async fn get_json_wait(
+    state: &AppState,
+    url: &url::Url,
+    host: &str,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(document) = test_hook::json(url.as_str()) {
+        return Some(document);
+    }
+    let left = budget.left()?;
+    let wait = left.min(StdDuration::from_secs(10));
+    within(
+        budget,
+        crate::remote::get_wait(state, url, host, DOCUMENT_ACCEPT, signer, wait),
+    )
+    .await
+}
+
+/// Fills missing local custom-emoji URLs in a note document.
+///
+/// Cache hits are applied first. Remaining shortcodes are read in one canonical
+/// `ActivityPub` note request when possible, which carries every emoji used by the post in
+/// its `tag` array, and only unresolved ones fall back to per-name `/api/emoji` lookups.
+pub(crate) async fn fill_missing_local_emojis(
+    state: &AppState,
+    origin: &str,
+    host: &str,
+    uri: Option<&str>,
+    document: &mut serde_json::Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) {
+    if missing_emoji_shortcodes(document).is_empty() {
+        return;
+    }
+    let cache_budget = Budget::start(StdDuration::ZERO);
+    resolve_missing_local_emojis(state, origin, host, document, signer, &cache_budget).await;
+    if missing_emoji_shortcodes(document).is_empty() {
+        return;
+    }
+    if let Some(url) = uri.and_then(|uri| url::Url::parse(uri).ok()) {
+        if let Some(note) = get_json_wait(state, &url, host, signer, budget).await {
+            let emojis = crate::activitypub::status_emojis_from_document(&note);
+            if !emojis.is_empty() {
+                if let Some(map) = document.as_object_mut() {
+                    let entry = map
+                        .entry("emojis".to_owned())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(emojis_map) = entry.as_object_mut() {
+                        for emoji in emojis {
+                            emojis_map
+                                .entry(emoji.shortcode)
+                                .or_insert(serde_json::Value::String(emoji.url));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if missing_emoji_shortcodes(document).is_empty() {
+        return;
+    }
+    resolve_missing_local_emojis(state, origin, host, document, signer, budget).await;
+}
+
 /// Runs one fetch inside what is left of the budget.
 ///
 /// `None` when the budget is spent, the fetch did not finish in time, or the fetch was

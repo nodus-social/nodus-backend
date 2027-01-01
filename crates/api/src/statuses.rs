@@ -1121,7 +1121,8 @@ pub async fn context(
 ) -> ApiResult<Response> {
     let params = query.params()?;
     let viewer = auth.as_ref().map(|auth| auth.0.account.id.as_str());
-    let row = visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
+    let mut row = visible_status_resurrecting(&state, auth.as_ref(), &id).await?;
+    crate::remote_counts::refresh_show(&state, &mut row).await;
     // A remote post's replies and ancestors crawl in the background when due; the stored
     // conversation answers now and a later read serves the rows the crawl stored.
     let pending = match crate::backfill::prepare_thread(&state, &row).await {

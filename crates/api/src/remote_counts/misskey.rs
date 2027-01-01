@@ -170,15 +170,18 @@ async fn repair_note_emojis(
             }
         }
     }
-    let emoji_budget =
-        budget.optional(StdDuration::from_millis(800), StdDuration::from_millis(200));
+    let emoji_budget = budget.optional(
+        StdDuration::from_millis(2_800),
+        StdDuration::from_millis(200),
+    );
     if emoji_budget.left().is_none() {
         return;
     }
-    crate::backfill::resolve_missing_local_emojis(
+    crate::backfill::fill_missing_local_emojis(
         state,
         &target.origin,
         &target.host,
+        row.uri.as_deref(),
         &mut document,
         signer,
         &emoji_budget,

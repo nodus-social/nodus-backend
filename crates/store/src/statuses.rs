@@ -425,6 +425,16 @@ pub async fn add_emojis(
     Ok(added)
 }
 
+/// Counts direct stored replies to one status, excluding deleted rows.
+pub async fn direct_replies_count(pool: &PgPool, status_id: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM status WHERE in_reply_to_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Replaces the hashtags a remote status carries.
 pub async fn replace_tags(
     pool: &PgPool,

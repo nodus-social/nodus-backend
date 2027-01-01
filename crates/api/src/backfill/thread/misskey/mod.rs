@@ -271,10 +271,15 @@ async fn fetch_local_emoji(
     if crate::backfill::fetchable_url(url.as_str()).is_none() {
         return EmojiLookup::Transient;
     }
-    let Some(_permit) = state.remote_budget().acquire(host).await else {
+    let Some(left) = budget.left() else {
         return EmojiLookup::Transient;
     };
-    let Some(left) = budget.left() else {
+    let Some(_permit) = state
+        .remote_budget()
+        .acquire_wait(host, left.min(Duration::from_secs(10)))
+        .await
+    else {
+        budget.refuse();
         return EmojiLookup::Transient;
     };
     let client = match tokio::time::timeout(left, crate::remote::client_for(&url)).await {
@@ -602,18 +607,25 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
     if !crawl.begin_request() {
         return None;
     }
-    let Some(permit) = crawl.state.remote_budget().acquire(&host).await else {
+    let left = crawl.left()?;
+    let Some(permit) = crawl
+        .state
+        .remote_budget()
+        .acquire_wait(&host, left.min(Duration::from_secs(10)))
+        .await
+    else {
         crawl.budget.refuse();
+        crawl.retry_later = true;
         crawl.truncate();
         return None;
     };
     let _permit = permit;
-    let left = crawl.left()?;
     let client = match tokio::time::timeout(left, crate::remote::client_for(&url)).await {
         Ok(Ok(client)) => client,
         Ok(Err(_)) => return None,
         Err(_) => {
             crawl.budget.refuse();
+            crawl.retry_later = true;
             crawl.truncate();
             return None;
         }
@@ -638,6 +650,7 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
         Ok(Err(_)) => return None,
         Err(_) => {
             crawl.budget.refuse();
+            crawl.retry_later = true;
             crawl.truncate();
             return None;
         }
@@ -651,6 +664,7 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
         Ok(Err(_)) => None,
         Err(_) => {
             crawl.budget.refuse();
+            crawl.retry_later = true;
             crawl.truncate();
             None
         }
