@@ -31,7 +31,8 @@ pub(crate) use misskey::parse::{
 #[cfg(test)]
 pub(crate) use misskey::test_hook as misskey_test_hook;
 pub(crate) use misskey::{
-    missing_emoji_shortcodes, resolve_local_emoji_url, resolve_missing_local_emojis,
+    missing_emoji_shortcodes, remember_local_emoji, resolve_local_emoji_url,
+    resolve_missing_local_emojis,
 };
 
 use std::collections::VecDeque;
@@ -232,6 +233,15 @@ async fn apply_focal_outcome(
                             message = error.message(),
                             "could not refresh focal note from canonical document"
                         );
+                    } else {
+                        let status_id = row.id.clone();
+                        let author_id = author.id.clone();
+                        crate::federated_media::federate_status_emoji_urls(
+                            crawl.state,
+                            &author_id,
+                            &status_id,
+                        )
+                        .await;
                     }
                 }
             }

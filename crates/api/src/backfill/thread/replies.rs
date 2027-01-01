@@ -162,8 +162,36 @@ pub(super) async fn ingest_reply(
     }
     let pool = crawl.state.store().pool();
     match statuses::by_uri(pool, uri).await {
-        Ok(Some(_)) => {
+        Ok(Some(existing)) => {
             crawl.replies += 1;
+            // Re-ingest an existing reply when the crawl sees it again: peers may have
+            // repaired its custom emoji, mentions or links since the first store, and the
+            // reply row must refresh without waiting for a manual reload.
+            if let Some(actor_uri) = parse::attributed_to(document) {
+                if let Some(author) = crawl.ensure_actor(actor_uri).await {
+                    let quote_fetch = crate::quote::QuoteFetch::Follow {
+                        signer: crawl.signer,
+                        budget: crawl.budget,
+                    };
+                    if crate::activitypub::refresh_note_in_mode(
+                        crawl.state,
+                        &author,
+                        document,
+                        quote_fetch,
+                        crate::activitypub::IngestMode::Backfill,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        crate::federated_media::federate_status_emoji_urls(
+                            crawl.state,
+                            &author.id,
+                            &existing.id,
+                        )
+                        .await;
+                    }
+                }
+            }
             if let Err(error) = statuses::link_remote_reply(pool, uri, parent_uri).await {
                 tracing::warn!(note = %uri, %error, "could not link an existing reply");
             }
@@ -205,5 +233,8 @@ pub(super) async fn ingest_reply(
         );
         return false;
     }
+    // The reply may be repainted as soon as the crawl completes; make its custom emoji
+    // URLs local before then so the first render does not omit them.
+    crate::federated_media::federate_status_emoji_urls(crawl.state, &author.id, &id).await;
     true
 }

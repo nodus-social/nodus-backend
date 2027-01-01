@@ -526,3 +526,32 @@ fn missing_emoji_shortcodes_ignores_existing_html_and_remote_mentions() {
         vec!["blob".to_owned(), "alert_1".to_owned()]
     );
 }
+
+#[test]
+fn misskey_plain_text_mentions_become_links_and_tags_for_ingest() {
+    let note = json!({
+        "id": "mentions1",
+        "text": "@alice hello @bob@other.test #rust",
+        "mentions": ["uid1", "uid2"],
+        "user": { "id": "u1", "host": null }
+    });
+    let doc = note_document(&note, "https://misskey.io", None).expect("note document");
+    let content = doc["content"].as_str().expect("content");
+    assert!(
+        content.contains(r#"<a class="mention" href="https://misskey.io/@alice">@alice</a>"#),
+        "{content}"
+    );
+    assert!(
+        content
+            .contains(r#"<a class="mention" href="https://other.test/@bob">@bob@other.test</a>"#),
+        "{content}"
+    );
+    assert!(
+        content.contains(r#"<a class="hashtag" href="https://misskey.io/tags/rust">#rust</a>"#),
+        "{content}"
+    );
+    let tags = doc["tag"].as_array().expect("mention tags");
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0]["href"], "https://misskey.io/users/uid1");
+    assert_eq!(tags[1]["href"], "https://misskey.io/users/uid2");
+}

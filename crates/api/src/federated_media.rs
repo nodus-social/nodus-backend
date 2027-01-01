@@ -1073,6 +1073,7 @@ pub(crate) async fn federate_status_emoji_urls(
     let pool = state.store().pool();
     let instance = state.instance();
     let mut failed = false;
+    let mut changed = false;
 
     // 1. status_emoji table
     if let Ok(rows) = nodus_server_store::statuses::emojis_of(pool, status_id).await {
@@ -1100,6 +1101,7 @@ pub(crate) async fn federate_status_emoji_urls(
                     .bind(&local_url)
                     .execute(pool)
                     .await;
+                    changed = true;
                 }
                 refs.push(media_id);
             } else {
@@ -1118,7 +1120,7 @@ pub(crate) async fn federate_status_emoji_urls(
             .ok()
             .flatten();
     if let Some(Value::Object(mut map)) = map_opt {
-        let mut changed = false;
+        let mut map_changed = false;
         for value in map.values_mut() {
             let Some(raw) = value.as_str().map(str::to_owned) else {
                 continue;
@@ -1132,22 +1134,43 @@ pub(crate) async fn federate_status_emoji_urls(
                 let local_url = instance.url(&format!("/media/{media_id}"));
                 if raw != local_url {
                     *value = Value::String(local_url);
-                    changed = true;
+                    map_changed = true;
                 }
             } else {
                 failed = true;
             }
         }
-        if changed {
+        if map_changed {
             let _ = sqlx::query("UPDATE status SET remote_reaction_emojis = $2 WHERE id = $1")
                 .bind(status_id)
                 .bind(Value::Object(map))
                 .execute(pool)
                 .await;
+            changed = true;
         }
     }
     refresh_status_reaction_emoji_refs(state, status_id).await;
+    if changed {
+        notify_status_changed(state, status_id).await;
+    }
     !failed
+}
+
+/// Tells live clients / home readers that a stored status's presentation changed (for
+/// example its emoji URLs were federated and are now renderable locally).
+async fn notify_status_changed(state: &AppState, status_id: &str) {
+    let pool = state.store().pool();
+    let Ok(Some(status)) = nodus_server_store::statuses::by_id(pool, status_id).await else {
+        return;
+    };
+    let home = nodus_server_store::statuses::home_recipients(pool, status_id).await;
+    nodus_server_store::live::status_created(
+        &status.account_id,
+        status_id,
+        &status.visibility,
+        &[],
+        &home,
+    );
 }
 
 /// Federates a link preview card's `image` and `favicon` URLs and replaces

@@ -171,6 +171,12 @@ fn emoji_cache_set(host: &str, shortcode: &str, url: Option<String>) {
     }
 }
 
+/// Records a resolved local emoji URL in the shared cache so later notes on the same
+/// host do not each spend an outbound request for the same shortcode.
+pub(crate) fn remember_local_emoji(host: &str, shortcode: &str, url: &str) {
+    emoji_cache_set(host, shortcode, Some(url.to_owned()));
+}
+
 /// Resolves missing local custom `:shortcode:` emojis via `POST {origin}/api/emoji`,
 /// bounded and cached per `(host, shortcode)`, and merges them into `document["emojis"]`.
 pub(crate) async fn resolve_missing_local_emojis(

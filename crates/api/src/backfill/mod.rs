@@ -31,7 +31,7 @@ pub(crate) use outbox::{ingest_recent_misskey_notes, misskey_user_target, refres
 pub(crate) use thread::misskey_test_hook;
 pub(crate) use thread::{
     missing_emoji_shortcodes, misskey_note_document, misskey_note_uri, misskey_note_uri_for_id,
-    misskey_reply_parent_uri, prepare_thread, resolve_local_emoji_url,
+    misskey_reply_parent_uri, prepare_thread, remember_local_emoji, resolve_local_emoji_url,
     resolve_missing_local_emojis,
 };
 
@@ -859,6 +859,7 @@ pub(crate) async fn fill_missing_local_emojis(
                         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
                     if let Some(emojis_map) = entry.as_object_mut() {
                         for emoji in emojis {
+                            remember_local_emoji(host, &emoji.shortcode, &emoji.url);
                             emojis_map
                                 .entry(emoji.shortcode)
                                 .or_insert(serde_json::Value::String(emoji.url));

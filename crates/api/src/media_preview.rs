@@ -601,9 +601,11 @@ async fn incremental_sweep(state: &AppState, sweep: &mut IncrementalSweepState) 
     .ok()
     .flatten();
 
+    // Content-emoji repair is newest-first and directly visible in posts/threads, so it
+    // runs before the slow asset-federation sweeps can hold the loop for long stretches.
+    sweep_content_emojis(state, sweep).await;
     sweep_accounts(state, &patterns, sweep, &media_root).await;
     sweep_status_emojis(state, &patterns, sweep).await;
-    sweep_content_emojis(state, sweep).await;
     sweep_custom_emojis(state, &patterns, sweep, fallback_owner.as_deref()).await;
     sweep_link_previews(state, &patterns, sweep, fallback_owner.as_deref()).await;
 }
