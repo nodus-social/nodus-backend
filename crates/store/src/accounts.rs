@@ -101,6 +101,9 @@ pub struct AccountRow {
     /// The `next` page of the remote outbox, validated to the account's own origin before
     /// it is stored. `None` means the outbox ended, or was never walked.
     pub remote_outbox_next: Option<String>,
+    /// Whether the remote history walk reached the end of the source once. Reported totals
+    /// may include hidden/deleted notes, so a count shortfall alone is not missing history.
+    pub remote_history_complete: bool,
     pub last_status_at: Option<DateTime<Utc>>,
     pub suspended_at: Option<DateTime<Utc>>,
     pub silenced_at: Option<DateTime<Utc>>,
@@ -124,7 +127,7 @@ pub(crate) const ACCOUNT_COLUMNS_ALIASED: &str = "a.id, a.username::text AS user
      a.lossless_videos_allowed, a.followers_count, a.following_count, a.statuses_count, \
      a.remote_followers_count, a.remote_following_count, a.remote_statuses_count, \
      a.remote_backfill_at, a.remote_backfill_failed, a.remote_outbox_at, a.remote_outbox_failed, \
-     a.remote_outbox_next, \
+     a.remote_outbox_next, a.remote_history_complete, \
      a.last_status_at, a.suspended_at, a.silenced_at, a.sensitized_at, a.moved_to, a.also_known_as, \
      a.deleted_at, a.purge_at, a.created_at";
 
@@ -139,7 +142,7 @@ pub(crate) const ACCOUNT_COLUMNS: &str = "id, username::text AS username, domain
      lossless_videos_allowed, followers_count, following_count, statuses_count, \
      remote_followers_count, remote_following_count, remote_statuses_count, \
      remote_backfill_at, remote_backfill_failed, remote_outbox_at, remote_outbox_failed, \
-     remote_outbox_next, \
+     remote_outbox_next, remote_history_complete, \
      last_status_at, suspended_at, silenced_at, sensitized_at, moved_to, also_known_as, deleted_at, purge_at, created_at";
 
 impl crate::Store {
@@ -1024,6 +1027,21 @@ pub async fn save_remote_outbox(
 }
 
 /// A local account by username (`@alice`, without the domain).
+/// Marks the account's remote history walk complete and returns the updated row.
+pub async fn mark_remote_history_complete(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<AccountRow>, sqlx::Error> {
+    let sql = format!(
+        "UPDATE account SET remote_history_complete = true, updated_at = now() \
+          WHERE id = $1 AND NOT local AND NOT remote_history_complete RETURNING {ACCOUNT_COLUMNS}"
+    );
+    sqlx::query_as::<_, AccountRow>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn local_by_username<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     username: &str,

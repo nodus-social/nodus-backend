@@ -241,9 +241,17 @@ async fn walk_within_policy(
         } else {
             next.as_deref()
         };
-        let saved = accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
-            .await?
-            .unwrap_or_else(|| account.clone());
+        let mut saved =
+            accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
+                .await?
+                .unwrap_or_else(|| account.clone());
+        if !truncated && !failed && next.is_none() && !saved.remote_history_complete {
+            if let Ok(Some(updated)) =
+                accounts::mark_remote_history_complete(state.store().pool(), &saved.id).await
+            {
+                saved = updated;
+            }
+        }
         return Ok(WalkOutcome {
             account: saved,
             pages,
@@ -346,18 +354,10 @@ async fn walk_within_policy(
         if let Some((origin, host, user_id)) = misskey_user_target(account, actor_uri)
             .filter(|(_, _, user_id)| !user_id.eq_ignore_ascii_case(&account.username))
         {
-            let prefix = format!("{}/notes/", origin.trim_end_matches('/'));
-            let until = nodus_server_store::statuses::oldest_status_uri_with_prefix(
-                state.store().pool(),
-                &account.id,
-                &prefix,
-            )
-            .await?
-            .and_then(|uri| {
-                uri.strip_prefix(&prefix)
-                    .filter(|id| !id.is_empty() && !id.contains('/'))
-                    .map(str::to_owned)
-            });
+            // Start from the newest Misskey page rather than the oldest stored row: the
+            // ActivityPub outbox may have skipped newer notes/renotes, so the history gap
+            // is usually at the top of the timeline. Existing rows are deduplicated.
+            let until = None;
             let (start_walked, start_stored) = if policy.fill_page {
                 (walked, stored)
             } else {
@@ -413,9 +413,16 @@ async fn walk_within_policy(
     } else {
         cursor.as_deref()
     };
-    let saved = accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
+    let mut saved = accounts::save_remote_outbox(state.store().pool(), &account.id, next, failed)
         .await?
         .unwrap_or_else(|| account.clone());
+    if !truncated && !failed && next.is_none() && !saved.remote_history_complete {
+        if let Ok(Some(updated)) =
+            accounts::mark_remote_history_complete(state.store().pool(), &saved.id).await
+        {
+            saved = updated;
+        }
+    }
     Ok(WalkOutcome {
         account: saved,
         pages: walked,

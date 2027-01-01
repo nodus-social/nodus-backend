@@ -248,13 +248,7 @@ pub(crate) async fn prepare_profile(
     }
     let explicit_cursor =
         params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
-    let needs_recovery = account.domain.is_some()
-        && account.remote_outbox_next.is_none()
-        && !account.remote_outbox_failed
-        && account
-            .remote_statuses_count
-            .is_some_and(|reported| reported > account.statuses_count)
-        && recovery_allowed(&account.id);
+    let needs_recovery = history_recovery_needed(&account) && recovery_allowed(&account.id);
     // An explicit older-page read continues from `remote_outbox_next` synchronously in
     // the profile/statuses handlers; scheduling a background run for the same cursor would
     // race it for the single-flight gate and let the request return before the page it
@@ -286,7 +280,22 @@ pub(crate) async fn prepare_profile(
 /// to keep their cursor and resume instead of treating a partial page as the end.
 pub(crate) fn profile_backfill_pending(account: &AccountRow) -> bool {
     account.domain.is_some()
-        && (profile_due(account) || outbox_pending(account) || outbox_has_more(account))
+        && (profile_due(account)
+            || outbox_pending(account)
+            || outbox_has_more(account)
+            || history_recovery_needed(account))
+}
+
+/// Whether a remote profile reports more history than is stored and its complete history
+/// walk has not reached the end of the source yet.
+pub(crate) fn history_recovery_needed(account: &AccountRow) -> bool {
+    account.domain.is_some()
+        && !account.remote_history_complete
+        && account.remote_outbox_next.is_none()
+        && !account.remote_outbox_failed
+        && account
+            .remote_statuses_count
+            .is_some_and(|reported| reported > account.statuses_count)
 }
 
 /// Whether a profile read in `sort` order still has remote work queued.
@@ -378,7 +387,7 @@ pub(crate) fn outbox_has_more(account: &AccountRow) -> bool {
 
 /// Whether an explicit page request may continue or retry the outbox walk.
 pub(crate) fn outbox_can_continue(account: &AccountRow) -> bool {
-    outbox_has_more(account) || outbox_pending(account)
+    outbox_has_more(account) || outbox_pending(account) || history_recovery_needed(account)
 }
 
 /// Seconds until a failed outbox walk may be retried, while its cooldown is active.

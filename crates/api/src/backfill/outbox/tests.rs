@@ -477,7 +477,7 @@ async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_olde
     install_notes(
         origin,
         &user_id,
-        Some(&anchor_id),
+        None,
         ScriptedNotes::Page(vec![
             misskey_note(
                 origin,
@@ -548,8 +548,8 @@ async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_olde
     assert!(!outcome.truncated);
     assert_eq!(
         notes_requests(origin, &user_id),
-        vec![Some(anchor_id.clone())],
-        "the existing stored status anchors the first Misskey history page"
+        vec![None],
+        "the fallback starts from the newest Misskey history page"
     );
     assert_eq!(
         outcome.account.remote_outbox_next.as_deref(),
@@ -593,7 +593,7 @@ async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_olde
     .expect("second background walk");
     assert_eq!(
         notes_requests(origin, &user_id),
-        vec![Some(anchor_id.clone()), Some(older2.clone())],
+        vec![None, Some(older2.clone())],
         "the saved marker resumes the next Misskey page"
     );
     assert_eq!(
@@ -645,7 +645,7 @@ async fn ap_outbox_budget_refusal_still_runs_misskey_history_and_keeps_its_curso
     install_notes(
         origin,
         &user_id,
-        Some(&anchor_id),
+        None,
         ScriptedNotes::Page(vec![
             misskey_note(
                 origin,
@@ -697,7 +697,7 @@ async fn ap_outbox_budget_refusal_still_runs_misskey_history_and_keeps_its_curso
     assert!(!outcome.truncated);
     assert_eq!(
         notes_requests(origin, &user_id),
-        vec![Some(anchor_id.clone())],
+        vec![None],
         "Misskey history ran even though the AP outbox read was refused locally"
     );
     assert_eq!(outcome.account.statuses_count, 3);
@@ -752,7 +752,7 @@ async fn explicit_misskey_walk_reads_consecutive_pages_until_the_page_is_filled_
     install_notes(
         origin,
         &user_id,
-        Some(&anchor_id),
+        None,
         ScriptedNotes::Page(vec![
             misskey_note(origin, &user_id, &page1, "2024-10-02T00:00:00Z", "one"),
             misskey_note(origin, &user_id, &page2, "2024-10-01T00:00:00Z", "two"),
@@ -789,7 +789,7 @@ async fn explicit_misskey_walk_reads_consecutive_pages_until_the_page_is_filled_
     assert!(!outcome.truncated);
     assert_eq!(
         notes_requests(origin, &user_id),
-        vec![Some(anchor_id), Some(page2), Some(page4)],
+        vec![None, Some(page2), Some(page4)],
         "explicit paging keeps reading older pages while the request is short"
     );
     assert_eq!(
@@ -1076,7 +1076,7 @@ async fn misskey_history_retains_its_cursor_on_failure_and_local_truncation(pool
     .await;
     let outbox_url = format!("{actor_uri}/outbox");
     crate::backfill::test_hook::install_json(&outbox_url, outbox_page(&outbox_url, Vec::new()));
-    install_notes(origin, &user_id, Some(&anchor_id), ScriptedNotes::Failed);
+    install_notes(origin, &user_id, None, ScriptedNotes::Failed);
 
     let account = state
         .store()
@@ -1097,7 +1097,7 @@ async fn misskey_history_retains_its_cursor_on_failure_and_local_truncation(pool
     assert!(outcome.failed);
     assert_eq!(
         outcome.account.remote_outbox_next.as_deref(),
-        Some(misskey_cursor(&anchor_id).as_str()),
+        Some(misskey_cursor("").as_str()),
         "a failed Misskey page keeps its resume marker"
     );
     assert!(outcome.account.remote_outbox_failed);
@@ -1106,7 +1106,7 @@ async fn misskey_history_retains_its_cursor_on_failure_and_local_truncation(pool
     install_notes(
         origin,
         &user_id,
-        Some(&anchor_id),
+        None,
         ScriptedNotes::Page(vec![misskey_note(
             origin,
             &user_id,
@@ -1173,7 +1173,7 @@ async fn a_wrongly_completed_shortfall_profile_request_restarts_recovery(pool: P
     install_notes(
         origin,
         &user_id,
-        Some(&anchor_id),
+        None,
         ScriptedNotes::Page(vec![misskey_note(
             origin,
             &user_id,
