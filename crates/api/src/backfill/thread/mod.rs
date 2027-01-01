@@ -28,6 +28,8 @@ pub(crate) use misskey::parse::{
     note_uri as misskey_note_uri, note_uri_for_id as misskey_note_uri_for_id,
     reply_parent_uri as misskey_reply_parent_uri,
 };
+#[cfg(test)]
+pub(crate) use misskey::test_hook as misskey_test_hook;
 pub(crate) use misskey::{
     missing_emoji_shortcodes, resolve_local_emoji_url, resolve_missing_local_emojis,
 };

@@ -2,17 +2,23 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use nodus_server_store::accounts::{self, AccountRow, RemoteAccount};
+use nodus_server_store::accounts::{self, AccountRow, RemoteAccount, RemoteBackfill};
+use nodus_server_store::backfill_orders;
 use nodus_server_store::media;
 use nodus_server_store::quotes;
-use nodus_server_store::statuses;
+use nodus_server_store::statuses::{self, NewRemoteStatus, ProfileSort, StatusEmoji};
 use nodus_server_store::Store;
 
 use super::super::Budget;
 use super::ingest::{store_note, Fetches};
+use crate::backfill::misskey::test_hook::{
+    install as install_notes, requests as notes_requests, ScriptedNotes,
+};
+use crate::backfill::thread::misskey_test_hook::install as install_emoji;
 use crate::state::{AppState, InstanceConfig};
 
 pub(super) fn test_state(pool: PgPool) -> AppState {
@@ -324,4 +330,810 @@ async fn backfilled_attachments_defer_media_bytes_until_viewed(pool: PgPool) {
         after.is_empty(),
         "an already-claimed view does not loop media fetches"
     );
+}
+
+fn unique_tag() -> String {
+    nodus_server_core::Id::new().to_string().to_lowercase()
+}
+
+async fn seed_history_account(pool: &PgPool, tag: &str, reported: i64) -> (AccountRow, String) {
+    let user_id = format!("uid{tag}");
+    let uri = format!("https://misskey.test/users/{user_id}");
+    let row = accounts::upsert_remote(
+        pool,
+        &RemoteAccount {
+            uri: &uri,
+            username: &format!("user{tag}"),
+            domain: "misskey.test",
+            display_name: "Misskey History",
+            note: "",
+            avatar_url: None,
+            header_url: None,
+            inbox_url: Some(&format!("{uri}/inbox")),
+            shared_inbox_url: None,
+            public_key_pem: None,
+            locked: false,
+            bot: false,
+        },
+    )
+    .await
+    .expect("seed remote history account");
+    let account = accounts::save_remote_backfill(
+        pool,
+        &row.id,
+        &RemoteBackfill {
+            statuses_count: Some(reported),
+            ..RemoteBackfill::default()
+        },
+    )
+    .await
+    .expect("save remote backfill")
+    .expect("remote account");
+    (account, user_id)
+}
+
+fn rfc3339(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .expect("valid rfc3339")
+        .with_timezone(&Utc)
+}
+
+async fn seed_stored_status(
+    pool: &PgPool,
+    account_id: &str,
+    uri: &str,
+    published: &str,
+    content: &str,
+) -> statuses::StatusRow {
+    let id = crate::backfill::published_id(uri, Some(published));
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id,
+            uri,
+            content,
+            content_html: &format!("<p>{content}</p>"),
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: rfc3339(published),
+            language: None,
+        },
+    )
+    .await
+    .expect("seed stored status")
+}
+
+fn misskey_note(_origin: &str, user_id: &str, id: &str, published: &str, text: &str) -> Value {
+    json!({
+        "id": id,
+        "createdAt": published,
+        "content": format!("<p>{text}</p>"),
+        "visibility": "public",
+        "user": {
+            "id": user_id,
+            "username": "user",
+            "host": null
+        }
+    })
+}
+
+fn outbox_page(url: &str, items: Vec<Value>) -> Value {
+    json!({
+        "id": url,
+        "type": "OrderedCollectionPage",
+        "orderedItems": items
+    })
+}
+
+fn misskey_cursor(id: &str) -> String {
+    format!("{}{id}", super::MISSKEY_CURSOR_PREFIX)
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_older(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 40).await;
+    let actor_uri = account.uri.clone().expect("actor uri");
+
+    let anchor_id = format!("anchor{tag}");
+    let anchor_uri = format!("{origin}/notes/{anchor_id}");
+    seed_stored_status(
+        &pool,
+        &account.id,
+        &anchor_uri,
+        "2025-01-01T00:00:00Z",
+        "anchor",
+    )
+    .await;
+
+    let newer_id = format!("newer{tag}");
+    let newer_uri = format!("{origin}/notes/{newer_id}");
+    let outbox_url = format!("{actor_uri}/outbox");
+    crate::backfill::test_hook::install_json(
+        &outbox_url,
+        outbox_page(
+            &outbox_url,
+            vec![json!({
+                "type": "Note",
+                "id": newer_uri,
+                "attributedTo": actor_uri,
+                "published": "2026-01-02T00:00:00Z",
+                "content": "<p>newer via outbox</p>",
+                "to": ["https://www.w3.org/ns/activitystreams#Public"]
+            })],
+        ),
+    );
+
+    let older1 = format!("older1{tag}");
+    let older2 = format!("older2{tag}");
+    let older3 = format!("older3{tag}");
+    let older4 = format!("older4{tag}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&anchor_id),
+        ScriptedNotes::Page(vec![
+            misskey_note(
+                origin,
+                &user_id,
+                &older1,
+                "2024-12-02T00:00:00Z",
+                "older one",
+            ),
+            misskey_note(
+                origin,
+                &user_id,
+                &older2,
+                "2024-12-01T00:00:00Z",
+                "older two",
+            ),
+        ]),
+    );
+    install_notes(
+        origin,
+        &user_id,
+        Some(&older2),
+        ScriptedNotes::Page(vec![
+            misskey_note(
+                origin,
+                &user_id,
+                &older3,
+                "2024-11-02T00:00:00Z",
+                "older three",
+            ),
+            misskey_note(
+                origin,
+                &user_id,
+                &older4,
+                "2024-11-01T00:00:00Z",
+                "older four",
+            ),
+        ]),
+    );
+    install_notes(
+        origin,
+        &user_id,
+        Some(&older4),
+        ScriptedNotes::Page(Vec::new()),
+    );
+
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    assert_eq!(
+        account.statuses_count, 1,
+        "the anchor is the only stored row"
+    );
+
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("first background walk");
+    assert!(!outcome.failed);
+    assert!(!outcome.truncated);
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![Some(anchor_id.clone())],
+        "the existing stored status anchors the first Misskey history page"
+    );
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older2).as_str()),
+        "the first page leaves a resumable marker for older history"
+    );
+    assert_eq!(
+        outcome.account.statuses_count, 4,
+        "AP page + Misskey page stored"
+    );
+    assert!(crate::backfill::profile_backfill_pending(&outcome.account));
+    assert!(
+        crate::backfill::order_backfill_pending(&state, &outcome.account, ProfileSort::Newest)
+            .await
+    );
+
+    // A previously wrongly-completed order is overwritten to pending once a cursor exists.
+    backfill_orders::mark_complete(&pool, &account.id, backfill_orders::ORDER_NEWEST)
+        .await
+        .expect("mark order complete");
+    crate::backfill::record_order_state(&state, &outcome.account, ProfileSort::Newest, true).await;
+    let order = backfill_orders::get(&pool, &account.id, backfill_orders::ORDER_NEWEST)
+        .await
+        .expect("read order")
+        .expect("order row");
+    assert_eq!(order.state, "pending");
+    assert_eq!(
+        order.cursor.as_deref(),
+        Some(misskey_cursor(&older2).as_str())
+    );
+
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("second background walk");
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![Some(anchor_id.clone()), Some(older2.clone())],
+        "the saved marker resumes the next Misskey page"
+    );
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older4).as_str())
+    );
+    assert_eq!(outcome.account.statuses_count, 6);
+    assert!(statuses::by_uri(&pool, &format!("{origin}/notes/{older3}"))
+        .await
+        .expect("look up older three")
+        .is_some());
+
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("final background walk");
+    assert_eq!(outcome.account.statuses_count, 6);
+    assert_eq!(
+        outcome.account.remote_outbox_next, None,
+        "only an empty Misskey page marks the history exhausted"
+    );
+    assert!(!crate::backfill::profile_backfill_pending(&outcome.account));
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn explicit_misskey_walk_reads_consecutive_pages_until_the_page_is_filled_or_exhausted(
+    pool: PgPool,
+) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let actor_uri = account.uri.clone().expect("actor uri");
+    let anchor_id = format!("anchor{tag}");
+    seed_stored_status(
+        &pool,
+        &account.id,
+        &format!("{origin}/notes/{anchor_id}"),
+        "2025-01-01T00:00:00Z",
+        "anchor",
+    )
+    .await;
+    let outbox_url = format!("{actor_uri}/outbox");
+    crate::backfill::test_hook::install_json(&outbox_url, outbox_page(&outbox_url, Vec::new()));
+
+    let page1 = format!("p1{tag}");
+    let page2 = format!("p2{tag}");
+    let page3 = format!("p3{tag}");
+    let page4 = format!("p4{tag}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&anchor_id),
+        ScriptedNotes::Page(vec![
+            misskey_note(origin, &user_id, &page1, "2024-10-02T00:00:00Z", "one"),
+            misskey_note(origin, &user_id, &page2, "2024-10-01T00:00:00Z", "two"),
+        ]),
+    );
+    install_notes(
+        origin,
+        &user_id,
+        Some(&page2),
+        ScriptedNotes::Page(vec![
+            misskey_note(origin, &user_id, &page3, "2024-09-02T00:00:00Z", "three"),
+            misskey_note(origin, &user_id, &page4, "2024-09-01T00:00:00Z", "four"),
+        ]),
+    );
+    install_notes(
+        origin,
+        &user_id,
+        Some(&page4),
+        ScriptedNotes::Page(Vec::new()),
+    );
+
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome =
+        super::walk_within_policy(&state, &account, 5, &budget, super::WalkPolicy::explicit())
+            .await
+            .expect("explicit walk");
+    assert!(!outcome.failed);
+    assert!(!outcome.truncated);
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![Some(anchor_id), Some(page2), Some(page4)],
+        "explicit paging keeps reading older pages while the request is short"
+    );
+    assert_eq!(
+        outcome.account.remote_outbox_next, None,
+        "the exhausting empty page clears the cursor"
+    );
+    assert_eq!(outcome.account.statuses_count, 5);
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn misskey_renote_pages_resolve_embedded_emojis_and_continue_older(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let actor_uri = account.uri.clone().expect("actor uri");
+    let outbox_url = format!("{actor_uri}/outbox");
+    crate::backfill::test_hook::install_json(&outbox_url, outbox_page(&outbox_url, Vec::new()));
+
+    let target_id = format!("target{tag}");
+    let renote_id = format!("renote{tag}");
+    let renote_uri = format!("{origin}/notes/{renote_id}");
+    let target_uri = format!("{origin}/notes/{target_id}");
+    let embedded = misskey_note(
+        origin,
+        &user_id,
+        &target_id,
+        "2024-05-01T00:00:00Z",
+        "boosted :renote_emoji:",
+    );
+    let renote = json!({
+        "id": renote_id,
+        "createdAt": "2024-06-01T00:00:00Z",
+        "renoteId": target_id,
+        "renote": embedded,
+        "user": { "id": user_id, "username": "user", "host": null }
+    });
+    install_notes(origin, &user_id, None, ScriptedNotes::Page(vec![renote]));
+    let renote_url = format!("https://social.test/media/renote-emoji-{tag}");
+    install_emoji("misskey.test", "renote_emoji", Some(&renote_url));
+
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("renote page walk");
+    assert!(!outcome.failed);
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&renote_id).as_str()),
+        "a renotes-only page still stores rows and advances the cursor"
+    );
+
+    let wrapper = statuses::by_uri(&pool, &renote_uri)
+        .await
+        .expect("look up renote wrapper")
+        .expect("renote wrapper stored");
+    let target = statuses::by_uri(&pool, &target_uri)
+        .await
+        .expect("look up renote target")
+        .expect("embedded renote target stored");
+    assert_eq!(wrapper.reblog_of_id.as_deref(), Some(target.id.as_str()));
+    assert_eq!(
+        statuses::emojis_of(&pool, &target.id)
+            .await
+            .expect("read target emoji"),
+        vec![StatusEmoji {
+            shortcode: "renote_emoji".to_owned(),
+            url: renote_url,
+        }]
+    );
+
+    let body_id = format!("body{tag}");
+    let body_uri = format!("{origin}/notes/{body_id}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&renote_id),
+        ScriptedNotes::Page(vec![misskey_note(
+            origin,
+            &user_id,
+            &body_id,
+            "2024-04-01T00:00:00Z",
+            "plain :body_emoji: text",
+        )]),
+    );
+    let body_url = format!("https://social.test/media/body-emoji-{tag}");
+    install_emoji("misskey.test", "body_emoji", Some(&body_url));
+
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("next older page walk");
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![None, Some(renote_id)]
+    );
+    let body = statuses::by_uri(&pool, &body_uri)
+        .await
+        .expect("look up body note")
+        .expect("body note stored");
+    assert_eq!(
+        statuses::emojis_of(&pool, &body.id)
+            .await
+            .expect("read body emoji"),
+        vec![StatusEmoji {
+            shortcode: "body_emoji".to_owned(),
+            url: body_url,
+        }]
+    );
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&body_id).as_str())
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn misskey_ingest_resolves_local_emojis_and_repairs_existing_rows_without_overwriting(
+    pool: PgPool,
+) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let user_id = format!("uid{tag}");
+    let account = seed_remote_account(
+        &pool,
+        &format!("{origin}/users/{user_id}"),
+        &format!("user{tag}"),
+    )
+    .await;
+
+    let note_id = format!("emoji{tag}");
+    let uri = format!("{origin}/notes/{note_id}");
+    let existing = seed_stored_status(
+        &pool,
+        &account.id,
+        &uri,
+        "2024-01-01T00:00:00Z",
+        "old :kept:",
+    )
+    .await;
+    let kept_url = format!("https://social.test/media/kept-original-{tag}");
+    statuses::replace_emojis(
+        &pool,
+        &existing.id,
+        &[StatusEmoji {
+            shortcode: "kept".to_owned(),
+            url: kept_url.clone(),
+        }],
+    )
+    .await
+    .expect("seed existing emoji");
+    install_emoji(
+        "misskey.test",
+        "kept",
+        Some(&format!("https://social.test/media/kept-overwrite-{tag}")),
+    );
+    let new_url = format!("https://social.test/media/newlocal-{tag}");
+    install_emoji("misskey.test", "newlocal", Some(&new_url));
+
+    let notes = vec![misskey_note(
+        origin,
+        &user_id,
+        &note_id,
+        "2024-01-01T00:00:00Z",
+        "new :kept: :newlocal:",
+    )];
+    let budget = Budget::start(Duration::from_secs(5));
+    let mut fetches = Fetches::default();
+    let stored = super::ingest::ingest_misskey_notes_page(
+        &state,
+        &account,
+        &notes,
+        origin,
+        None,
+        &budget,
+        &mut fetches,
+    )
+    .await
+    .expect("ingest misskey page");
+    assert_eq!(
+        stored, 0,
+        "an existing status is refreshed, not counted as new"
+    );
+    let refreshed = statuses::by_uri(&pool, &uri)
+        .await
+        .expect("look up refreshed status")
+        .expect("status still stored");
+    assert_eq!(refreshed.id, existing.id);
+    assert_eq!(
+        statuses::emojis_of(&pool, &refreshed.id)
+            .await
+            .expect("read refreshed emoji"),
+        vec![
+            StatusEmoji {
+                shortcode: "kept".to_owned(),
+                url: kept_url.clone(),
+            },
+            StatusEmoji {
+                shortcode: "newlocal".to_owned(),
+                url: new_url,
+            },
+        ],
+        "existing local emoji keeps its URL and missing ones are added once"
+    );
+
+    let fresh_id = format!("fresh{tag}");
+    let fresh_uri = format!("{origin}/notes/{fresh_id}");
+    let fresh_existing = seed_stored_status(
+        &pool,
+        &account.id,
+        &fresh_uri,
+        "2024-02-01T00:00:00Z",
+        "existing :freshnew:",
+    )
+    .await;
+    let fresh_url = format!("https://social.test/media/freshnew-{tag}");
+    install_emoji("misskey.test", "freshnew", Some(&fresh_url));
+    let fresh_notes = vec![misskey_note(
+        origin,
+        &user_id,
+        &fresh_id,
+        "2024-02-01T00:00:00Z",
+        "existing :freshnew:",
+    )];
+    let fresh_budget = Budget::start(Duration::from_secs(5));
+    let stored = super::ingest::ingest_misskey_recent_notes(
+        &state,
+        &account,
+        &fresh_notes,
+        origin,
+        None,
+        &fresh_budget,
+        &mut fetches,
+        None,
+    )
+    .await
+    .expect("ingest fresh misskey page");
+    assert_eq!(stored, 0, "freshness polling skips stored notes");
+    assert_eq!(
+        statuses::emojis_of(&pool, &fresh_existing.id)
+            .await
+            .expect("read repaired fresh emoji"),
+        vec![StatusEmoji {
+            shortcode: "freshnew".to_owned(),
+            url: fresh_url,
+        }],
+        "the store_fresh_note existing-row path repairs missing emoji"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn misskey_history_retains_its_cursor_on_failure_and_local_truncation(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let actor_uri = account.uri.clone().expect("actor uri");
+    let anchor_id = format!("anchor{tag}");
+    seed_stored_status(
+        &pool,
+        &account.id,
+        &format!("{origin}/notes/{anchor_id}"),
+        "2025-01-01T00:00:00Z",
+        "anchor",
+    )
+    .await;
+    let outbox_url = format!("{actor_uri}/outbox");
+    crate::backfill::test_hook::install_json(&outbox_url, outbox_page(&outbox_url, Vec::new()));
+    install_notes(origin, &user_id, Some(&anchor_id), ScriptedNotes::Failed);
+
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("failed walk");
+    assert!(outcome.failed);
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&anchor_id).as_str()),
+        "a failed Misskey page keeps its resume marker"
+    );
+    assert!(outcome.account.remote_outbox_failed);
+
+    let older = format!("older{tag}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&anchor_id),
+        ScriptedNotes::Page(vec![misskey_note(
+            origin,
+            &user_id,
+            &older,
+            "2024-08-01T00:00:00Z",
+            "older",
+        )]),
+    );
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("retry walk");
+    assert!(!outcome.failed);
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older).as_str())
+    );
+
+    let budget = Budget::start(Duration::ZERO);
+    let truncated = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("truncated walk");
+    assert!(truncated.truncated);
+    assert!(!truncated.failed);
+    assert_eq!(
+        truncated.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older).as_str()),
+        "a locally truncated walk keeps the same cursor for retry"
+    );
+    assert!(!truncated.account.remote_outbox_failed);
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn a_wrongly_completed_shortfall_profile_request_restarts_recovery(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 40).await;
+    let actor_uri = account.uri.clone().expect("actor uri");
+    let anchor_id = format!("anchor{tag}");
+    seed_stored_status(
+        &pool,
+        &account.id,
+        &format!("{origin}/notes/{anchor_id}"),
+        "2025-01-01T00:00:00Z",
+        "anchor",
+    )
+    .await;
+    let outbox_url = format!("{actor_uri}/outbox");
+    crate::backfill::test_hook::install_json(&outbox_url, outbox_page(&outbox_url, Vec::new()));
+    let older = format!("recovered{tag}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&anchor_id),
+        ScriptedNotes::Page(vec![misskey_note(
+            origin,
+            &user_id,
+            &older,
+            "2024-07-01T00:00:00Z",
+            "recovered older",
+        )]),
+    );
+    // The production shape after the old bug: a recently "completed" walk with no cursor
+    // and a large reported shortfall.
+    accounts::save_remote_outbox(&pool, &account.id, None, false)
+        .await
+        .expect("stamp recent outbox walk");
+    backfill_orders::mark_complete(&pool, &account.id, backfill_orders::ORDER_NEWEST)
+        .await
+        .expect("mark order complete");
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    assert!(!crate::backfill::outbox_pending(&account));
+    assert_eq!(account.remote_outbox_next, None);
+    let account_id = account.id.clone();
+
+    crate::backfill::prepare_profile(
+        &state,
+        account,
+        nodus_server_core::PageParams::default(),
+        ProfileSort::Newest,
+    )
+    .await
+    .expect("prepare profile");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = state
+            .store()
+            .account(&account_id)
+            .await
+            .expect("read account")
+            .expect("account row");
+        if row.remote_outbox_next.is_some() {
+            assert_eq!(
+                row.remote_outbox_next.as_deref(),
+                Some(misskey_cursor(&older).as_str()),
+                "the recovery walk stores the Misskey continuation marker"
+            );
+            assert!(
+                crate::backfill::order_backfill_pending(&state, &row, ProfileSort::Newest).await,
+                "the previously complete order is pending again while the cursor remains"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for recovery walk; account is {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }

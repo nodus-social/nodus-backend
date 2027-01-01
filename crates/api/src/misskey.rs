@@ -127,6 +127,19 @@ fn misskey_reaction_key(reaction: &str, origin_domain: &str) -> String {
     }
 }
 
+/// Translates a canonical reaction-emoji shortcode (`name@host`) to Misskey's local
+/// `name@.` spelling when the host is the note's own origin, keeping bare/external tokens.
+fn misskey_emoji_key(shortcode: &str, origin_domain: &str) -> String {
+    let Some((name, host)) = shortcode.split_once('@') else {
+        return shortcode.to_owned();
+    };
+    if !name.is_empty() && host.eq_ignore_ascii_case(origin_domain) {
+        format!("{name}@.")
+    } else {
+        shortcode.to_owned()
+    }
+}
+
 /// A Misskey note's `reactionCount` follows the merged map; when a peer reported only a
 /// total without a map, that stored total is the fallback.
 fn merged_reaction_count(reaction_map: &BTreeMap<String, u64>, row: &StatusRow) -> u64 {
@@ -250,7 +263,12 @@ async fn note_for(
             .emojis
             .iter()
             .filter(|emoji| crate::federated_media::is_local_url(&emoji.url, state.instance()))
-            .map(|emoji| (emoji.shortcode.clone(), emoji.url.clone()))
+            .map(|emoji| {
+                (
+                    misskey_emoji_key(&emoji.shortcode, origin_domain),
+                    emoji.url.clone(),
+                )
+            })
             .collect(),
         channel_id: None,
         is_hidden: row.visibility != "public",

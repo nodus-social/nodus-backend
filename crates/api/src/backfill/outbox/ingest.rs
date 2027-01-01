@@ -31,6 +31,10 @@ const ENRICHMENT_BUDGET: StdDuration = StdDuration::from_secs(2);
 /// How much of the request budget must be left after the page read before optional side
 /// fetches are attempted at all: a slow page replies with the inline posts it has.
 const ENRICHMENT_RESERVE: StdDuration = StdDuration::from_secs(3);
+/// How much of a request budget Misskey local-emoji resolution may spend on one page.
+const EMOJI_RESOLVE_BUDGET: StdDuration = StdDuration::from_secs(2);
+/// How much budget must remain before local-emoji resolution is attempted at all.
+const EMOJI_RESOLVE_RESERVE: StdDuration = StdDuration::from_secs(1);
 /// How far ahead of this instance's clock a peer's publication time may be before the
 /// row is placed at the Unix epoch instead. Minutes of skew are normal; a date far in the
 /// future would pin a post to the top of the account's profile for good.
@@ -257,7 +261,9 @@ fn timestamp_older_than(raw: Option<&str>, newer_than: Option<DateTime<Utc>>) ->
     DateTime::parse_from_rfc3339(raw.trim()).is_ok_and(|at| at.with_timezone(&Utc) < newer_than)
 }
 
-/// Stores one note only when it is not stored yet; an already stored note is left as it is.
+/// Stores one note only when it is not stored yet; an already stored note gets any missing
+/// custom emoji from the fresh document merged into its stored rows without replacing what
+/// is already there.
 pub(super) async fn store_fresh_note(
     state: &AppState,
     account: &AccountRow,
@@ -270,7 +276,17 @@ pub(super) async fn store_fresh_note(
         return Ok(None);
     };
     let pool = state.store().pool();
-    if statuses::by_uri(pool, uri).await?.is_some() {
+    if let Some(existing) = statuses::by_uri(pool, uri).await? {
+        if existing.account_id == account.id {
+            let emojis = crate::activitypub::status_emojis_from_document(note);
+            crate::backfill::merge_status_emojis(
+                state,
+                &existing.id,
+                &existing.account_id,
+                &emojis,
+            )
+            .await;
+        }
         return Ok(None);
     }
     ensure_replies(state, note, signer, budget, fetches).await;
@@ -279,6 +295,34 @@ pub(super) async fn store_fresh_note(
         return Ok(None);
     }
     Ok(statuses::by_uri(pool, uri).await?)
+}
+
+fn document_mentions_shortcode(document: &Value, shortcode: &str) -> bool {
+    let token = format!(":{shortcode}:");
+    ["content", "summary"].iter().any(|field| {
+        document
+            .get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(&token))
+    })
+}
+
+/// Existing stored emoji keep their URLs; document emoji add any missing shortcodes.
+fn merge_emoji_rows(
+    preserved: Vec<statuses::StatusEmoji>,
+    document: Vec<statuses::StatusEmoji>,
+) -> Vec<statuses::StatusEmoji> {
+    let mut seen: std::collections::HashSet<String> = preserved
+        .iter()
+        .map(|emoji| emoji.shortcode.clone())
+        .collect();
+    let mut merged = preserved;
+    for emoji in document {
+        if seen.insert(emoji.shortcode.clone()) {
+            merged.push(emoji);
+        }
+    }
+    merged
 }
 
 /// Stores one note from the outbox, after making sure the chain it replies into is here.
@@ -302,6 +346,17 @@ pub(super) async fn store_note(
     let pool = state.store().pool();
     if let Some(existing) = statuses::by_uri(pool, uri).await? {
         if existing.account_id == account.id {
+            let preserved = if existing.content.contains(':') || existing.spoiler_text.contains(':')
+            {
+                statuses::emojis_of(pool, &existing.id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|emoji| document_mentions_shortcode(note, &emoji.shortcode))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let quote_fetch = crate::quote::QuoteFetch::Follow { signer, budget };
             if let Err(error) = crate::activitypub::refresh_note_in_mode(
                 state,
@@ -317,6 +372,41 @@ pub(super) async fn store_note(
                     message = error.message(),
                     "skipped an outbox note refresh"
                 );
+            }
+            let document_emojis = crate::activitypub::status_emojis_from_document(note);
+            if preserved.is_empty() {
+                crate::backfill::merge_status_emojis(
+                    state,
+                    &existing.id,
+                    &existing.account_id,
+                    &document_emojis,
+                )
+                .await;
+            } else {
+                // A refresh replaces the reference rows from the document; put the stored
+                // rows' original URLs back first (e.g. locally resolved Misskey emoji the
+                // API note omitted) and then add any new document emoji.
+                let merged = merge_emoji_rows(preserved, document_emojis);
+                match statuses::replace_emojis(pool, &existing.id, &merged).await {
+                    Ok(()) => {
+                        let state = state.clone();
+                        let owner = existing.account_id.clone();
+                        let status_id = existing.id.clone();
+                        tokio::spawn(async move {
+                            crate::federated_media::federate_status_emoji_urls(
+                                &state, &owner, &status_id,
+                            )
+                            .await;
+                        });
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            note = %uri,
+                            %error,
+                            "could not restore preserved status emoji"
+                        );
+                    }
+                }
             }
         }
         return Ok(None);
@@ -637,6 +727,11 @@ async fn ingest_misskey_notes(
     skip_existing: bool,
     newer_than: Option<DateTime<Utc>>,
 ) -> ApiResult<usize> {
+    let host = url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let emoji_budget = budget.optional(EMOJI_RESOLVE_BUDGET, EMOJI_RESOLVE_RESERVE);
     let mut new_statuses = 0usize;
     for note in notes {
         if budget.left().is_none() {
@@ -646,13 +741,6 @@ async fn ingest_misskey_notes(
             continue;
         };
         if older_than(note, "createdAt", newer_than) {
-            continue;
-        }
-        if skip_existing
-            && statuses::by_uri(state.store().pool(), &uri)
-                .await?
-                .is_some()
-        {
             continue;
         }
         let text_empty = note
@@ -678,7 +766,17 @@ async fn ingest_misskey_notes(
         let is_pure_renote = renote_id.is_some() && text_empty && cw_empty && files_empty;
         if is_pure_renote {
             if store_misskey_renote(
-                state, account, note, renote_id, origin, &uri, signer, budget, fetches,
+                state,
+                account,
+                note,
+                renote_id,
+                origin,
+                &host,
+                &uri,
+                signer,
+                budget,
+                &emoji_budget,
+                fetches,
             )
             .await?
             {
@@ -687,11 +785,22 @@ async fn ingest_misskey_notes(
             continue;
         }
         let parent = crate::backfill::misskey_reply_parent_uri(note, origin);
-        let Some(document) =
+        let Some(mut document) =
             crate::backfill::misskey_note_document(note, origin, parent.as_deref())
         else {
             continue;
         };
+        if !host.is_empty() {
+            crate::backfill::resolve_missing_local_emojis(
+                state,
+                origin,
+                &host,
+                &mut document,
+                signer,
+                &emoji_budget,
+            )
+            .await;
+        }
         let stored = if skip_existing {
             store_fresh_note(state, account, &document, signer, budget, fetches).await?
         } else {
@@ -719,9 +828,11 @@ async fn store_misskey_renote(
     note: &Value,
     renote_id: Option<&str>,
     origin: &str,
+    host: &str,
     uri: &str,
     signer: Option<&Signer>,
     budget: &Budget,
+    emoji_budget: &Budget,
     fetches: &mut Fetches,
 ) -> ApiResult<bool> {
     let expanded = note.get("renote").filter(|renote| renote.is_object());
@@ -739,10 +850,23 @@ async fn store_misskey_renote(
     let Some(target) = target else {
         return Ok(false);
     };
-    let embedded = expanded.and_then(|renote| {
+    let mut embedded = expanded.and_then(|renote| {
         let parent = crate::backfill::misskey_reply_parent_uri(renote, origin);
         crate::backfill::misskey_note_document(renote, origin, parent.as_deref())
     });
+    if let Some(document) = embedded.as_mut() {
+        if !host.is_empty() {
+            crate::backfill::resolve_missing_local_emojis(
+                state,
+                origin,
+                host,
+                document,
+                signer,
+                emoji_budget,
+            )
+            .await;
+        }
+    }
     let published = note.get("createdAt").and_then(Value::as_str);
     let boost = BoostParts {
         activity_id: Some(uri),
@@ -750,7 +874,17 @@ async fn store_misskey_renote(
         embedded: embedded.as_ref(),
         published,
     };
-    if let Some(row) = store_boost(state, account, boost, signer, budget, fetches).await? {
+    let wrapper = store_boost(state, account, boost, signer, budget, fetches).await?;
+    if let Some(document) = embedded.as_ref() {
+        let emojis = crate::activitypub::status_emojis_from_document(document);
+        if !emojis.is_empty() {
+            if let Ok(Some(row)) = statuses::by_uri(state.store().pool(), &target).await {
+                crate::backfill::merge_status_emojis(state, &row.id, &row.account_id, &emojis)
+                    .await;
+            }
+        }
+    }
+    if let Some(row) = wrapper {
         if let Some(expanded) = expanded {
             record_misskey_counts(state, &row.id, expanded).await;
         }

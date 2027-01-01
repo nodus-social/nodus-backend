@@ -2558,7 +2558,21 @@ fn emojis_of(note: &Note) -> Vec<statuses::StatusEmoji> {
             .map(|emoji| (emoji.shortcode.as_str(), emoji.url.as_str())),
     );
     let from_map = crate::emoji::from_misskey_map(note.extra.get("emojis"));
-    crate::emoji::merge(&from_tags, &from_map)
+    status_emoji_rows(&from_tags, &from_map)
+}
+
+/// The custom emoji rows a raw note document names, from `tag` and Misskey's `emojis` map.
+pub(crate) fn status_emojis_from_document(value: &Value) -> Vec<statuses::StatusEmoji> {
+    let from_tags = crate::emoji::from_tags(value.get("tag"));
+    let from_map = crate::emoji::from_misskey_map(value.get("emojis"));
+    status_emoji_rows(&from_tags, &from_map)
+}
+
+fn status_emoji_rows(
+    from_tags: &[crate::emoji::CustomEmoji],
+    from_map: &[crate::emoji::CustomEmoji],
+) -> Vec<statuses::StatusEmoji> {
+    crate::emoji::merge(from_tags, from_map)
         .into_iter()
         .map(|emoji| statuses::StatusEmoji {
             shortcode: emoji.shortcode,

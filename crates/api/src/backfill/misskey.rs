@@ -213,6 +213,10 @@ pub(super) async fn fetch_user_notes(
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> UserNotesOutcome {
+    #[cfg(test)]
+    if let Some(outcome) = test_hook::user_notes(origin, user_id, until_id) {
+        return outcome;
+    }
     let Some(url) = url::Url::parse(&format!("{origin}{USER_NOTES_PATH}")).ok() else {
         return UserNotesOutcome::Unsupported;
     };
@@ -674,6 +678,80 @@ fn blurhash(answer: &Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(Value::as_str)
         .and_then(blurhash_text)
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use serde_json::Value;
+
+    use super::UserNotesOutcome;
+
+    #[derive(Clone)]
+    pub(crate) enum ScriptedNotes {
+        Page(Vec<Value>),
+        Failed,
+    }
+
+    type RequestKey = (String, String, String);
+
+    static RESPONSES: LazyLock<Mutex<HashMap<RequestKey, ScriptedNotes>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static REQUESTS: LazyLock<Mutex<Vec<RequestKey>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    pub(crate) fn install(
+        origin: &str,
+        user_id: &str,
+        until_id: Option<&str>,
+        response: ScriptedNotes,
+    ) {
+        let key = (
+            origin.to_owned(),
+            user_id.to_owned(),
+            until_id.unwrap_or_default().to_owned(),
+        );
+        RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, response);
+    }
+
+    pub(crate) fn requests(origin: &str, user_id: &str) -> Vec<Option<String>> {
+        REQUESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(entry_origin, entry_user, _)| entry_origin == origin && entry_user == user_id)
+            .map(|(_, _, until)| (!until.is_empty()).then(|| until.clone()))
+            .collect()
+    }
+
+    pub(super) fn user_notes(
+        origin: &str,
+        user_id: &str,
+        until_id: Option<&str>,
+    ) -> Option<UserNotesOutcome> {
+        let key = (
+            origin.to_owned(),
+            user_id.to_owned(),
+            until_id.unwrap_or_default().to_owned(),
+        );
+        REQUESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(key.clone());
+        let scripted = RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()?;
+        Some(match scripted {
+            ScriptedNotes::Page(notes) => UserNotesOutcome::Notes(notes),
+            ScriptedNotes::Failed => UserNotesOutcome::Failed,
+        })
+    }
 }
 
 #[cfg(test)]

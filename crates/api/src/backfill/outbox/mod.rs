@@ -328,16 +328,19 @@ async fn walk_within_policy(
     // Misskey's ActivityPub outbox can stop well before its reported note count. Once the
     // AP outbox ends cleanly with a count shortfall, continue through the instance's
     // `users/notes` history API (and retry from its marker) instead of declaring the
-    // profile exhausted.
-    if cursor.is_none()
-        && !failed
-        && !truncated
-        && policy.should_continue(walked, stored, limit)
-        && account
-            .remote_statuses_count
-            .is_some_and(|reported| reported > account.statuses_count)
-    {
-        if let Some((origin, host, user_id)) = misskey_user_target(account, actor_uri) {
+    // profile exhausted. The fallback is gated only by the shortfall, not by the
+    // background page cap the AP read just spent: one stored AP note must not hide the
+    // rest of the history behind `users/notes`.
+    let current_stored = account
+        .statuses_count
+        .saturating_add(i64::try_from(stored).unwrap_or(i64::MAX));
+    let count_shortfall = account
+        .remote_statuses_count
+        .is_some_and(|reported| reported > current_stored);
+    if cursor.is_none() && !failed && !truncated && count_shortfall {
+        if let Some((origin, host, user_id)) = misskey_user_target(account, actor_uri)
+            .filter(|(_, _, user_id)| !user_id.eq_ignore_ascii_case(&account.username))
+        {
             let prefix = format!("{}/notes/", origin.trim_end_matches('/'));
             let until = nodus_server_store::statuses::oldest_status_uri_with_prefix(
                 state.store().pool(),
@@ -350,6 +353,13 @@ async fn walk_within_policy(
                     .filter(|id| !id.is_empty() && !id.contains('/'))
                     .map(str::to_owned)
             });
+            let (start_walked, start_stored) = if policy.fill_page {
+                (walked, stored)
+            } else {
+                // A background trigger gets its own one-page allowance for the Misskey
+                // walker even when the AP outbox page it came from already stored rows.
+                (0, 0)
+            };
             let (pages, stored_more, next, failed_misskey, truncated_misskey) =
                 walk_misskey_history(
                     state,
@@ -363,13 +373,18 @@ async fn walk_within_policy(
                     budget,
                     &mut fetches,
                     policy,
-                    walked,
-                    stored,
+                    start_walked,
+                    start_stored,
                     limit,
                 )
                 .await;
-            walked = pages;
-            stored = stored_more;
+            if policy.fill_page {
+                walked = pages;
+                stored = stored_more;
+            } else {
+                walked = walked.saturating_add(pages);
+                stored = stored.saturating_add(stored_more);
+            }
             cursor = next;
             failed = failed_misskey;
             truncated = truncated_misskey;
@@ -473,12 +488,30 @@ async fn walk_misskey_history(
                             message = error.message(),
                             "skipped a Misskey history page"
                         );
+                        // Keep the cursor at the page that failed so the next attempt
+                        // re-fetches it instead of skipping its rows.
+                        cursor = Some(format!(
+                            "{MISSKEY_CURSOR_PREFIX}{}",
+                            until.as_deref().unwrap_or_default()
+                        ));
+                        failed = true;
+                        break;
                     }
                 }
                 let Some(oldest) = oldest else {
                     cursor = None;
                     break;
                 };
+                if budget.left().is_none() {
+                    // The page was cut short locally; keep the pre-page cursor so the
+                    // unprocessed notes are not skipped by advancing past the page.
+                    cursor = Some(format!(
+                        "{MISSKEY_CURSOR_PREFIX}{}",
+                        until.as_deref().unwrap_or_default()
+                    ));
+                    truncated = true;
+                    break;
+                }
                 until = Some(oldest.clone());
                 cursor = Some(format!("{MISSKEY_CURSOR_PREFIX}{oldest}"));
             }

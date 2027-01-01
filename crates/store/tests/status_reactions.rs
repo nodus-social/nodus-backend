@@ -139,7 +139,7 @@ async fn a_local_reaction_overlays_the_remote_map_and_counts_add(pool: PgPool) {
             .expect("merged reactions"),
         vec![
             ReactionCount {
-                reaction: ":blob_uooo@.:".to_owned(),
+                reaction: ":blob_uooo@remote.test:".to_owned(),
                 count: 18,
             },
             ReactionCount {
@@ -299,5 +299,115 @@ async fn viewer_reaction_reads_are_keyed_by_status_and_account(pool: PgPool) {
         reactions.len(),
         2,
         "unreacted statuses are absent, not padded"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn legacy_misskey_reaction_keys_are_normalized_by_migration_and_read(pool: PgPool) {
+    let author = seed_remote(&pool).await;
+    let status = remote_note(&pool, &author).await;
+    remote_counts::save(
+        &pool,
+        &status,
+        &RemoteStatusCounts {
+            favourites_count: Some(20),
+            reblogs_count: None,
+            replies_count: None,
+            reactions: Some(
+                [
+                    (":blob_uooo@.:".to_owned(), 18_i64),
+                    (":blob_uooo@remote.test:".to_owned(), 2_i64),
+                    ("❤".to_owned(), 4_i64),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            reaction_emojis: Some(
+                [
+                    (
+                        "blob_uooo@.".to_owned(),
+                        "https://social.test/media/blob-uooo".to_owned(),
+                    ),
+                    (
+                        "bare_emoji".to_owned(),
+                        "https://social.test/media/bare-emoji".to_owned(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        },
+    )
+    .await
+    .expect("seed legacy counts");
+
+    let before_emojis: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
+            .bind(&status)
+            .fetch_one(&pool)
+            .await
+            .expect("read legacy emoji map");
+    assert!(before_emojis
+        .as_ref()
+        .and_then(|value| value.get("blob_uooo@."))
+        .is_some());
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/0108_normalize_misskey_reaction_keys.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("run normalization migration");
+
+    let row = statuses::by_id(&pool, &status)
+        .await
+        .expect("read migrated status")
+        .expect("status exists");
+    assert_eq!(
+        row.remote_reactions.0.get(":blob_uooo@remote.test:"),
+        Some(&20),
+        "legacy @. and canonical keys collapse with summed counts: {:?}",
+        row.remote_reactions.0
+    );
+    assert!(!row.remote_reactions.0.contains_key(":blob_uooo@.:"));
+    let after_emojis: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
+            .bind(&status)
+            .fetch_one(&pool)
+            .await
+            .expect("read migrated emoji map");
+    let after_emojis = after_emojis.expect("emoji map");
+    assert_eq!(
+        after_emojis
+            .get("blob_uooo@remote.test")
+            .and_then(serde_json::Value::as_str),
+        Some("https://social.test/media/blob-uooo")
+    );
+    assert!(after_emojis.get("blob_uooo@.").is_none());
+
+    assert_eq!(
+        statuses::reactions(&pool, &status)
+            .await
+            .expect("read canonical reactions"),
+        vec![
+            ReactionCount {
+                reaction: ":blob_uooo@remote.test:".to_owned(),
+                count: 20,
+            },
+            ReactionCount {
+                reaction: "❤".to_owned(),
+                count: 4,
+            },
+        ]
+    );
+    let emojis = statuses::reaction_emojis_of(&pool, &status)
+        .await
+        .expect("read canonical reaction emojis");
+    assert_eq!(
+        emojis
+            .iter()
+            .map(|emoji| emoji.shortcode.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bare_emoji@remote.test", "blob_uooo@remote.test"]
     );
 }

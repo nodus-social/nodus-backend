@@ -36,6 +36,8 @@ const INCREMENTAL_RETRY_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const INCREMENTAL_RECENT_CAP: usize = 50_000;
 const INCREMENTAL_ACCOUNT_BATCH: i64 = 12;
 const INCREMENTAL_STATUS_BATCH: i64 = 24;
+const INCREMENTAL_CONTENT_EMOJI_BATCH: i64 = 8;
+const CONTENT_EMOJI_REPAIR_BUDGET: Duration = Duration::from_secs(2);
 const INCREMENTAL_EMOJI_BATCH: i64 = 12;
 const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
 const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
@@ -340,6 +342,36 @@ fn statuses_needing_emoji_federation_sql() -> String {
     )
 }
 
+/// Remote Misskey note statuses whose stored text names a custom-emoji shortcode that has
+/// no matching `status_emoji` row yet. Bounded by the caller's cursor and batch size so the
+/// background repair sweep drains a backlog without scanning the whole table on every tick.
+fn statuses_needing_content_emoji_sql() -> String {
+    "SELECT s.id, s.account_id, s.uri, s.content, s.spoiler_text \
+       FROM status s \
+       JOIN account owner ON owner.id = s.account_id \
+      WHERE s.deleted_at IS NULL AND NOT s.local \
+        AND s.uri IS NOT NULL AND owner.domain IS NOT NULL \
+        AND ($1::text IS NULL OR s.id < $1) \
+        AND s.uri LIKE '%/notes/%' \
+        AND NOT EXISTS ( \
+            SELECT 1 FROM domain_pause dp \
+             WHERE dp.domain = owner.domain::text \
+               AND (dp.expires_at IS NULL OR dp.expires_at > now()) \
+        ) \
+        AND EXISTS ( \
+            SELECT 1 FROM regexp_matches( \
+                COALESCE(s.content, '') || ' ' || COALESCE(s.spoiler_text, ''), \
+                ':[A-Za-z0-9_+-]*[A-Za-z][A-Za-z0-9_+-]*:', 'g' \
+            ) AS m \
+            WHERE NOT EXISTS ( \
+                SELECT 1 FROM status_emoji se \
+                 WHERE se.status_id = s.id AND se.shortcode = btrim(m[1], ':') \
+            ) \
+        ) \
+      ORDER BY s.id DESC LIMIT $2"
+        .to_owned()
+}
+
 fn link_preview_urls_needing_federation_sql() -> String {
     let image = external_url_sql("card->>'image'");
     let favicon = external_url_sql("card->>'favicon'");
@@ -454,12 +486,14 @@ impl<K: Ord + Clone> SweepRetries<K> {
 struct IncrementalSweepState {
     account_cursor: Option<String>,
     status_cursor: Option<String>,
+    content_emoji_cursor: Option<String>,
     emoji_cursor: Option<(String, String)>,
     link_url_cursor: Option<String>,
     status_card_cursor: Option<String>,
     recent: HashMap<String, Instant>,
     account_retries: SweepRetries<String>,
     status_retries: SweepRetries<String>,
+    content_emoji_retries: SweepRetries<String>,
     emoji_retries: SweepRetries<(String, String)>,
     link_url_retries: SweepRetries<String>,
     status_card_retries: SweepRetries<String>,
@@ -470,6 +504,7 @@ impl Default for IncrementalSweepState {
         Self {
             account_cursor: None,
             status_cursor: None,
+            content_emoji_cursor: None,
             emoji_cursor: None,
             link_url_cursor: None,
             status_card_cursor: None,
@@ -479,6 +514,10 @@ impl Default for IncrementalSweepState {
                 INCREMENTAL_RETRY_COOLDOWN,
             ),
             status_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+            content_emoji_retries: SweepRetries::new(
                 SweepDirection::Descending,
                 INCREMENTAL_RETRY_COOLDOWN,
             ),
@@ -564,6 +603,7 @@ async fn incremental_sweep(state: &AppState, sweep: &mut IncrementalSweepState) 
 
     sweep_accounts(state, &patterns, sweep, &media_root).await;
     sweep_status_emojis(state, &patterns, sweep).await;
+    sweep_content_emojis(state, sweep).await;
     sweep_custom_emojis(state, &patterns, sweep, fallback_owner.as_deref()).await;
     sweep_link_previews(state, &patterns, sweep, fallback_owner.as_deref()).await;
 }
@@ -696,6 +736,118 @@ async fn sweep_status_emojis(
                 .record_failure(status_id.clone(), Instant::now());
         }
     }
+}
+
+/// Resolves local custom emoji named by stored Misskey note text into `status_emoji`
+/// rows, bounded per tick and cooldown-throttled on failures.
+async fn sweep_content_emojis(state: &AppState, sweep: &mut IncrementalSweepState) {
+    let pool = state.store().pool();
+    let sql = statuses_needing_content_emoji_sql();
+    let anchor = sweep.content_emoji_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.content_emoji_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
+    let rows: Vec<(String, String, String, String, String)> = match sqlx::query_as(&sql)
+        .bind(bound.as_deref())
+        .bind(INCREMENTAL_CONTENT_EMOJI_BATCH)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list statuses missing content emoji");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.content_emoji_retries.record_success(&anchor);
+        }
+        sweep.content_emoji_cursor = None;
+        return;
+    }
+    if let Some(anchor) = anchor
+        .as_ref()
+        .filter(|anchor| !rows.iter().any(|(id, ..)| id == *anchor))
+    {
+        sweep.content_emoji_retries.record_success(anchor);
+    }
+    if let Some((last, ..)) = rows.last() {
+        advance_desc_cursor(&mut sweep.content_emoji_cursor, last);
+    }
+    let signer = crate::backfill::signer(state).await;
+    for (status_id, account_id, uri, content, spoiler_text) in rows {
+        let key = format!("content_emoji:{status_id}");
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        sweep.remember_attempt(&key);
+        let budget = crate::backfill::Budget::start(CONTENT_EMOJI_REPAIR_BUDGET);
+        let repaired = repair_status_content_emojis(
+            state,
+            &status_id,
+            &account_id,
+            &uri,
+            &content,
+            &spoiler_text,
+            signer.as_ref(),
+            &budget,
+        )
+        .await;
+        if repaired {
+            sweep.content_emoji_retries.record_success(&status_id);
+        } else {
+            sweep
+                .content_emoji_retries
+                .record_failure(status_id, Instant::now());
+        }
+    }
+}
+
+/// Resolves and stores every local shortcode the stored status text names that has no
+/// `status_emoji` row yet. Returns whether no unresolved shortcode remains.
+#[allow(clippy::too_many_arguments)]
+async fn repair_status_content_emojis(
+    state: &AppState,
+    status_id: &str,
+    account_id: &str,
+    uri: &str,
+    content: &str,
+    spoiler_text: &str,
+    signer: Option<&crate::remote::Signer>,
+    budget: &crate::backfill::Budget,
+) -> bool {
+    let Some(target) = crate::remote_counts::misskey_note_target(uri) else {
+        return true;
+    };
+    let existing = nodus_server_store::statuses::emojis_of(state.store().pool(), status_id)
+        .await
+        .unwrap_or_default();
+    let mut emoji_map = serde_json::Map::new();
+    for emoji in existing {
+        emoji_map.insert(emoji.shortcode, Value::String(emoji.url));
+    }
+    let mut document = serde_json::json!({
+        "content": content,
+        "summary": spoiler_text,
+        "emojis": Value::Object(emoji_map),
+    });
+    if crate::backfill::missing_emoji_shortcodes(&document).is_empty() {
+        return true;
+    }
+    crate::backfill::resolve_missing_local_emojis(
+        state,
+        &target.origin,
+        &target.host,
+        &mut document,
+        signer,
+        budget,
+    )
+    .await;
+    let emojis = crate::activitypub::status_emojis_from_document(&document);
+    crate::backfill::merge_status_emojis(state, status_id, account_id, &emojis).await;
+    crate::backfill::missing_emoji_shortcodes(&document).is_empty()
 }
 
 async fn sweep_custom_emojis(
@@ -1816,6 +1968,14 @@ mod tests {
         assert!(statuses.contains("domain_pause"));
         assert!(statuses.contains("s.id < $1"));
 
+        let content = statuses_needing_content_emoji_sql();
+        assert!(content.contains("NOT s.local"));
+        assert!(content.contains("/notes/"));
+        assert!(content.contains("status_emoji"));
+        assert!(content.contains("domain_pause"));
+        assert!(content.contains("s.id < $1"));
+        assert!(content.contains("LIMIT $2"));
+
         let links = link_preview_urls_needing_federation_sql();
         assert!(links.contains("card->>'image'"));
         assert!(links.contains("card->>'favicon'"));
@@ -2223,5 +2383,124 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[sqlx::test(migrations = "../store/migrations")]
+    async fn content_emoji_repair_sweep_resolves_missing_local_shortcodes(pool: sqlx::PgPool) {
+        use nodus_server_store::accounts::RemoteAccount;
+        use nodus_server_store::statuses::{self, NewRemoteStatus, StatusEmoji};
+
+        let state = AppState::new(
+            nodus_server_store::Store::from_pool(pool.clone()),
+            crate::state::InstanceConfig {
+                domain: "social.test".to_owned(),
+                base_url: "https://social.test".to_owned(),
+                title: "Nodus test".to_owned(),
+                description: "A test instance".to_owned(),
+                contact_email: None,
+                api_version: "4.3.0".to_owned(),
+                version: "0.1.0".to_owned(),
+                registrations_open: false,
+            },
+        );
+        let tag = Id::new().to_string().to_lowercase();
+        let user_id = format!("uid{tag}");
+        let account = accounts::upsert_remote(
+            &pool,
+            &RemoteAccount {
+                uri: &format!("https://misskey.test/users/{user_id}"),
+                username: &format!("sweep{tag}"),
+                domain: "misskey.test",
+                display_name: "Sweep",
+                note: "",
+                avatar_url: None,
+                header_url: None,
+                inbox_url: None,
+                shared_inbox_url: None,
+                public_key_pem: None,
+                locked: false,
+                bot: false,
+            },
+        )
+        .await
+        .expect("seed remote author");
+        let status_id = Id::new().to_string();
+        let status = statuses::upsert_remote(
+            &pool,
+            &NewRemoteStatus {
+                id: &status_id,
+                account_id: &account.id,
+                uri: &format!("https://misskey.test/notes/note{tag}"),
+                content: "hello :kept: :sweep_emoji: :second_emoji:",
+                content_html: "<p>hello :kept: :sweep_emoji: :second_emoji:</p>",
+                spoiler_text: "",
+                sensitive: false,
+                visibility: "public",
+                in_reply_to_id: None,
+                in_reply_to_account_id: None,
+                created_at: Utc::now(),
+                language: None,
+            },
+        )
+        .await
+        .expect("seed stored status");
+        let kept_url = format!("https://social.test/media/kept-{tag}");
+        statuses::replace_emojis(
+            &pool,
+            &status.id,
+            &[StatusEmoji {
+                shortcode: "kept".to_owned(),
+                url: kept_url.clone(),
+            }],
+        )
+        .await
+        .expect("seed existing emoji");
+        let sweep_url = format!("https://social.test/media/sweep-{tag}");
+        let second_url = format!("https://social.test/media/second-{tag}");
+        crate::backfill::misskey_test_hook::install(
+            "misskey.test",
+            "sweep_emoji",
+            Some(&sweep_url),
+        );
+        crate::backfill::misskey_test_hook::install(
+            "misskey.test",
+            "second_emoji",
+            Some(&second_url),
+        );
+
+        let mut sweep = IncrementalSweepState::default();
+        sweep_content_emojis(&state, &mut sweep).await;
+        let emojis = statuses::emojis_of(&pool, &status.id)
+            .await
+            .expect("read repaired emoji");
+        assert_eq!(
+            emojis.len(),
+            3,
+            "existing row kept, both missing resolved: {emojis:?}"
+        );
+        let by_code = |code: &str| {
+            emojis
+                .iter()
+                .find(|emoji| emoji.shortcode == code)
+                .unwrap_or_else(|| panic!("missing emoji {code}: {emojis:?}"))
+        };
+        assert_eq!(by_code("kept").url, kept_url);
+        assert_eq!(by_code("sweep_emoji").url, sweep_url);
+        assert_eq!(by_code("second_emoji").url, second_url);
+
+        let mut again = IncrementalSweepState::default();
+        sweep_content_emojis(&state, &mut again).await;
+        assert_eq!(
+            statuses::emojis_of(&pool, &status.id)
+                .await
+                .expect("read emoji after second sweep")
+                .len(),
+            3,
+            "a completed status is not duplicated by the next sweep"
+        );
+        assert!(
+            again.content_emoji_cursor.is_none(),
+            "the query stops selecting a status whose tokens are resolved"
+        );
     }
 }

@@ -337,7 +337,8 @@ async fn fetch_counts(
     let host = url.host_str()?.to_ascii_lowercase();
     let signer = backfill::signer(state).await;
     if let Some(target) = misskey::note_target(uri) {
-        if let Some(counts) = misskey::show_note(state, &target, signer.as_ref(), budget).await {
+        if let Some(counts) = misskey::show_note(state, row, &target, signer.as_ref(), budget).await
+        {
             return Some(counts);
         }
     }

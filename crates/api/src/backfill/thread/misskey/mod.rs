@@ -261,10 +261,14 @@ async fn fetch_local_emoji(
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> EmojiLookup {
+    #[cfg(test)]
+    if let Some(outcome) = test_hook::local_emoji(host, shortcode) {
+        return outcome;
+    }
     let Ok(url) = url::Url::parse(&format!("{origin}{EMOJI_PATH}")) else {
         return EmojiLookup::Transient;
     };
-    if ap_parse::validated_url(url.as_str()).is_none() {
+    if crate::backfill::fetchable_url(url.as_str()).is_none() {
         return EmojiLookup::Transient;
     }
     let Some(_permit) = state.remote_budget().acquire(host).await else {
@@ -650,5 +654,37 @@ async fn post_json(crawl: &mut Crawl<'_>, origin: &str, path: &str, body: &Value
             crawl.truncate();
             None
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::EmojiLookup;
+
+    static RESPONSES: LazyLock<Mutex<HashMap<(String, String), EmojiLookup>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) fn install(host: &str, shortcode: &str, url: Option<&str>) {
+        let outcome = url.map_or(EmojiLookup::Miss, |url| EmojiLookup::Hit(url.to_owned()));
+        RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((host.to_ascii_lowercase(), shortcode.to_owned()), outcome);
+    }
+
+    pub(super) fn local_emoji(host: &str, shortcode: &str) -> Option<EmojiLookup> {
+        let key = (host.to_ascii_lowercase(), shortcode.to_owned());
+        RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .map(|outcome| match outcome {
+                EmojiLookup::Hit(url) => EmojiLookup::Hit(url.clone()),
+                EmojiLookup::Miss => EmojiLookup::Miss,
+                EmojiLookup::Transient => EmojiLookup::Transient,
+            })
     }
 }

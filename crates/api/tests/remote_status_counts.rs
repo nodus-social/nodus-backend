@@ -56,6 +56,7 @@ async fn start_peer() -> (String, Arc<AtomicUsize>) {
     let notes_calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/api/notes/show", post(notes_show))
+        .route("/api/emoji", post(misskey_emoji))
         .route("/notes/{id}", get(misskey_note))
         .route("/users/{name}", get(actor))
         .route("/users/{name}/followers", get(followers))
@@ -103,8 +104,29 @@ async fn notes_show(
                 }
             })),
         ),
+        Some("read-emoji") => (
+            StatusCode::OK,
+            Json(json!({
+                "id": "read-emoji",
+                "content": "<p>hello :read_emoji:</p>",
+                "text": "hello :read_emoji:",
+                "createdAt": "2024-01-01T00:00:00Z",
+                "user": { "id": "alice", "username": "alice", "host": null },
+                "repliesCount": 0,
+                "renoteCount": 0,
+                "reactionCount": 0
+            })),
+        ),
         _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))),
     }
+}
+
+async fn misskey_emoji(Json(body): Json<Value>) -> Json<Value> {
+    let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+    Json(json!({
+        "name": name,
+        "url": format!("https://social.test/media/emoji-{name}")
+    }))
 }
 
 async fn misskey_note(State(peer): State<Peer>, Path(id): Path<String>) -> Json<Value> {
@@ -684,6 +706,68 @@ async fn a_profile_page_loads_due_misskey_counts_without_opening() {
         assert_eq!(row["reblogs_count"], 2, "renote count: {row}");
         assert_eq!(row["replies_count"], 1, "reply count: {row}");
         assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_status_read_repairs_misskey_local_custom_emoji_without_losing_existing_rows() {
+    allow_peer();
+    let (base, _notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let uri = format!("{base}/notes/read-emoji");
+        let status = statuses::upsert_remote(
+            pool,
+            &NewRemoteStatus {
+                id: &nodus_server_core::Id::new().to_string(),
+                account_id: &alice,
+                uri: &uri,
+                content: "hello :read_emoji: :kept:",
+                content_html: "<p>hello :read_emoji: :kept:</p>",
+                spoiler_text: "",
+                sensitive: false,
+                visibility: "public",
+                in_reply_to_id: None,
+                in_reply_to_account_id: None,
+                created_at: Utc::now(),
+                language: None,
+            },
+        )
+        .await
+        .expect("seed status with local emoji")
+        .id;
+        statuses::replace_emojis(
+            pool,
+            &status,
+            &[statuses::StatusEmoji {
+                shortcode: "kept".to_owned(),
+                url: "https://social.test/media/kept-local".to_owned(),
+            }],
+        )
+        .await
+        .expect("seed existing emoji");
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let emojis = statuses::emojis_of(pool, &status)
+            .await
+            .expect("read repaired status emoji");
+        assert_eq!(
+            emojis,
+            vec![
+                statuses::StatusEmoji {
+                    shortcode: "kept".to_owned(),
+                    url: "https://social.test/media/kept-local".to_owned(),
+                },
+                statuses::StatusEmoji {
+                    shortcode: "read_emoji".to_owned(),
+                    url: "https://social.test/media/emoji-read_emoji".to_owned(),
+                },
+            ],
+            "the read resolves the missing local emoji and keeps the stored local row"
+        );
     })
     .await;
 }

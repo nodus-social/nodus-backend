@@ -59,23 +59,81 @@ pub async fn remove_reaction(
     Ok(())
 }
 
-/// The reaction one account holds on one status, exactly as stored.
+/// Normalizes a stored reaction key to this instance's canonical `:name@host:` spelling.
+///
+/// Legacy Misskey writes stored the origin's own emoji as `:name@.:` (or a bare `:name:`);
+/// reads resolve both against the status author's origin host. Unicode reactions and
+/// explicit remote-host keys pass through unchanged.
+pub(crate) fn normalize_stored_reaction_key(reaction: &str, origin_host: Option<&str>) -> String {
+    let Some(host) = origin_host.map(str::trim).filter(|host| !host.is_empty()) else {
+        return reaction.to_owned();
+    };
+    let Some(inner) = reaction
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix(':'))
+    else {
+        return reaction.to_owned();
+    };
+    match inner.split_once('@') {
+        Some((name, ".")) if !name.is_empty() => format!(":{name}@{host}:"),
+        _ => reaction.to_owned(),
+    }
+}
+
+/// Normalizes a stored reaction-emoji map key to the canonical `name@host` token.
+pub(crate) fn normalize_stored_reaction_emoji_key(raw: &str, origin_host: Option<&str>) -> String {
+    let trimmed = raw.trim().trim_matches(':');
+    let Some(host) = origin_host.map(str::trim).filter(|host| !host.is_empty()) else {
+        return trimmed.to_owned();
+    };
+    if let Some((name, token_host)) = trimmed.split_once('@') {
+        if token_host == "." && !name.is_empty() {
+            format!("{name}@{host}")
+        } else {
+            trimmed.to_owned()
+        }
+    } else if trimmed.is_empty() {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}@{host}")
+    }
+}
+
+fn normalize_stored_reaction_map(
+    map: BTreeMap<String, i64>,
+    origin_host: Option<&str>,
+) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for (reaction, count) in map {
+        let key = normalize_stored_reaction_key(&reaction, origin_host);
+        let slot = out.entry(key).or_insert(0_i64);
+        *slot = slot.saturating_add(count);
+    }
+    out
+}
+
+/// The reaction one account holds on one status, normalized to the canonical key.
 pub async fn reaction_of(
     pool: &PgPool,
     status_id: &str,
     account_id: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT reaction FROM status_reaction WHERE status_id = $1 AND account_id = $2",
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT sr.reaction, owner.domain::text \
+           FROM status_reaction sr \
+           JOIN status st ON st.id = sr.status_id \
+           JOIN account owner ON owner.id = st.account_id \
+          WHERE sr.status_id = $1 AND sr.account_id = $2",
     )
     .bind(status_id)
     .bind(account_id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    Ok(row.map(|(reaction, host)| normalize_stored_reaction_key(&reaction, host.as_deref())))
 }
 
-/// One account's reactions across many statuses, keyed by status id and returned exactly as
-/// stored so a client sees the canonical key the reaction was written with.
+/// One account's reactions across many statuses, keyed by status id and normalized to the
+/// canonical key the client expects.
 pub async fn viewer_reactions(
     pool: &PgPool,
     account_id: &str,
@@ -84,15 +142,26 @@ pub async fn viewer_reactions(
     if status_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT status_id, reaction FROM status_reaction \
-          WHERE account_id = $1 AND status_id = ANY($2)",
+    let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT sr.status_id, sr.reaction, owner.domain::text \
+           FROM status_reaction sr \
+           JOIN status st ON st.id = sr.status_id \
+           JOIN account owner ON owner.id = st.account_id \
+          WHERE sr.account_id = $1 AND sr.status_id = ANY($2)",
     )
     .bind(account_id)
     .bind(status_ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|(status_id, reaction, host)| {
+            (
+                status_id,
+                normalize_stored_reaction_key(&reaction, host.as_deref()),
+            )
+        })
+        .collect())
 }
 
 /// Reaction counts for one status, most common first.
@@ -120,12 +189,15 @@ pub async fn reactions_for_statuses(
         Option<String>,
         Option<i64>,
         Option<i64>,
+        Option<String>,
     );
     // `FROM status AS st` deliberately avoids the `FROM status s` shape page-count tests
     // match, and the subquery keeps the one `FROM status_reaction` read the batch expects.
     let rows = sqlx::query_as::<_, Row>(
-        "SELECT st.id, st.local, st.remote_reactions, r.reaction, r.total_count, r.local_count \
+        "SELECT st.id, st.local, st.remote_reactions, r.reaction, r.total_count, r.local_count, \
+                owner.domain::text \
            FROM status AS st \
+           JOIN account owner ON owner.id = st.account_id \
            LEFT JOIN ( \
                SELECT sr.status_id, sr.reaction, \
                       COUNT(*)::bigint AS total_count, \
@@ -142,15 +214,16 @@ pub async fn reactions_for_statuses(
     .await?;
 
     let mut accum: BTreeMap<String, StatusTally> = BTreeMap::new();
-    for (id, local, remote, reaction, total, local_count) in rows {
+    for (id, local, remote, reaction, total, local_count, origin_host) in rows {
+        let normalized_remote = normalize_stored_reaction_map(remote.0, origin_host.as_deref());
         let entry = accum.entry(id).or_insert_with(|| StatusTally {
             local,
-            remote: remote.0,
+            remote: normalized_remote,
             rows: Vec::new(),
         });
         if let Some(reaction) = reaction {
             entry.rows.push((
-                reaction,
+                normalize_stored_reaction_key(&reaction, origin_host.as_deref()),
                 total.unwrap_or_default(),
                 local_count.unwrap_or_default(),
             ));

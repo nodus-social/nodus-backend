@@ -144,7 +144,20 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
                         .into_iter()
                         .collect(),
                 ),
-                reaction_emojis: None,
+                reaction_emojis: Some(
+                    [
+                        (
+                            "blob_uooo@.".to_owned(),
+                            "https://social.test/media/blob-uooo".to_owned(),
+                        ),
+                        (
+                            "bare_emoji".to_owned(),
+                            "https://social.test/media/bare-emoji".to_owned(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         )
         .await
@@ -167,17 +180,31 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
         assert_eq!(
             json_of(&expect_ok(code, &body, "merged reactions")),
             json!([
-                { "reaction": ":blob_uooo@.:", "count": 18 },
+                { "reaction": ":blob_uooo@remote.test:", "count": 18 },
                 { "reaction": "❤", "count": 5 }
             ])
         );
 
         let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
         let dto = json_of(&expect_ok(code, &body, "remote status"));
-        assert_eq!(dto["reactions"][0]["reaction"], ":blob_uooo@.:");
+        assert_eq!(dto["reactions"][0]["reaction"], ":blob_uooo@remote.test:");
         assert_eq!(dto["reactions"][0]["count"], 18);
         assert_eq!(dto["reactions"][1]["reaction"], "❤");
         assert_eq!(dto["reactions"][1]["count"], 5);
+        let emoji_codes: Vec<&str> = dto["emojis"]
+            .as_array()
+            .expect("status emojis")
+            .iter()
+            .filter_map(|emoji| emoji["shortcode"].as_str())
+            .collect();
+        assert!(
+            emoji_codes.contains(&"blob_uooo@remote.test"),
+            "legacy @. reaction emoji shortcode is canonicalized: {dto}"
+        );
+        assert!(
+            emoji_codes.contains(&"bare_emoji@remote.test"),
+            "legacy bare reaction emoji shortcode gains the origin host: {dto}"
+        );
         assert_eq!(
             dto["favourites_count"], 22,
             "Mastodon favourite semantics stay the origin count"
@@ -197,7 +224,7 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
         assert_eq!(
             json_of(&expect_ok(code, &body, "reactions after delete")),
             json!([
-                { "reaction": ":blob_uooo@.:", "count": 18 },
+                { "reaction": ":blob_uooo@remote.test:", "count": 18 },
                 { "reaction": "❤", "count": 4 }
             ])
         );

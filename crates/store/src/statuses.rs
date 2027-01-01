@@ -317,17 +317,26 @@ pub async fn reaction_emojis_of(
     pool: &PgPool,
     status_id: &str,
 ) -> Result<Vec<StatusEmoji>, sqlx::Error> {
-    let map: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
-            .bind(status_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-    Ok(reaction_emojis_from(map.as_ref()))
+    let row: Option<(Option<serde_json::Value>, Option<String>)> = sqlx::query_as(
+        "SELECT s.remote_reaction_emojis, owner.domain::text \
+           FROM status s JOIN account owner ON owner.id = s.account_id \
+          WHERE s.id = $1",
+    )
+    .bind(status_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((map, origin_host)) = row else {
+        return Ok(Vec::new());
+    };
+    Ok(reaction_emojis_from(map.as_ref(), origin_host.as_deref()))
 }
 
-/// Turns a stored reaction emoji map into custom emoji entries, dropping unusable URLs.
-pub(crate) fn reaction_emojis_from(map: Option<&serde_json::Value>) -> Vec<StatusEmoji> {
+/// Turns a stored reaction emoji map into custom emoji entries, dropping unusable URLs and
+/// normalizing legacy `name@.`/bare keys to the canonical `name@host` token.
+pub(crate) fn reaction_emojis_from(
+    map: Option<&serde_json::Value>,
+    origin_host: Option<&str>,
+) -> Vec<StatusEmoji> {
     let Some(object) = map.and_then(serde_json::Value::as_object) else {
         return Vec::new();
     };
@@ -335,11 +344,13 @@ pub(crate) fn reaction_emojis_from(map: Option<&serde_json::Value>) -> Vec<Statu
         .iter()
         .filter_map(|(name, url)| {
             let url = url.as_str()?.trim();
-            let safe = !name.trim().is_empty()
+            let shortcode =
+                crate::reactions::normalize_stored_reaction_emoji_key(name, origin_host);
+            let safe = !shortcode.is_empty()
                 && (url.starts_with("https://") || url.starts_with("http://"))
                 && !url.chars().any(|c| c.is_control() || c.is_whitespace());
             safe.then(|| StatusEmoji {
-                shortcode: name.trim().to_owned(),
+                shortcode,
                 url: url.to_owned(),
             })
         })
@@ -373,6 +384,45 @@ pub async fn replace_emojis(
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Adds custom emoji a status does not already have, keeping existing rows and URLs.
+///
+/// Returns how many rows were inserted. Repair paths use this instead of
+/// [`replace_emojis`] so a peer document that omits a locally resolved emoji cannot
+/// duplicate or overwrite an emoji already stored for the status.
+pub async fn add_emojis(
+    pool: &PgPool,
+    status_id: &str,
+    emojis: &[StatusEmoji],
+) -> Result<usize, sqlx::Error> {
+    if emojis.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let base: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(position) + 1, 0) FROM status_emoji WHERE status_id = $1",
+    )
+    .bind(status_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut added = 0usize;
+    for (offset, emoji) in emojis.iter().enumerate() {
+        let position = base.saturating_add(i32::try_from(offset).unwrap_or(i32::MAX));
+        let result = sqlx::query(
+            "INSERT INTO status_emoji (status_id, shortcode, url, position) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (status_id, shortcode) DO NOTHING",
+        )
+        .bind(status_id)
+        .bind(&emoji.shortcode)
+        .bind(&emoji.url)
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+        added += usize::try_from(result.rows_affected()).unwrap_or(0);
+    }
+    tx.commit().await?;
+    Ok(added)
 }
 
 /// Replaces the hashtags a remote status carries.

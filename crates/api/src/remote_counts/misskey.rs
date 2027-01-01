@@ -7,11 +7,13 @@
 //! a host that does not answer that API falls back to the `ActivityPub` document.
 
 use std::collections::BTreeMap;
+use std::time::Duration as StdDuration;
 
 use serde_json::Value;
 
 use nodus_server_sdk::misskey::Reaction;
 use nodus_server_store::remote_counts::RemoteStatusCounts;
+use nodus_server_store::statuses::{self, StatusRow};
 
 use crate::backfill::Budget;
 use crate::remote::{self, Signer};
@@ -58,12 +60,13 @@ pub(crate) fn note_target(uri: &str) -> Option<NoteTarget> {
 /// same way, so an error-shaped JSON body does not mask the document.
 pub(super) async fn show_note(
     state: &AppState,
+    row: &StatusRow,
     target: &NoteTarget,
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Option<RemoteStatusCounts> {
     let url = url::Url::parse(&format!("{}{}", target.origin, SHOW_NOTE_PATH)).ok()?;
-    let Some(_permit) = state.remote_budget().acquire(&target.host).await else {
+    let Some(permit) = state.remote_budget().acquire(&target.host).await else {
         budget.refuse();
         return None;
     };
@@ -97,8 +100,12 @@ pub(super) async fn show_note(
         .await
         .ok()?
         .ok()?;
+    drop(permit);
     if !answer.is_object() {
         return None;
+    }
+    if row.content.contains(':') || row.spoiler_text.contains(':') {
+        repair_note_emojis(state, row, target, &answer, signer, budget).await;
     }
     let mut counts = shown_note(&answer);
     if let Some(reactions) = counts.reactions.take() {
@@ -111,6 +118,74 @@ pub(super) async fn show_note(
         counts.reactions = Some(translated);
     }
     (!counts.is_empty()).then_some(counts)
+}
+
+/// Adds any missing local custom emoji the `notes/show` note carries to the stored status.
+///
+/// The Misskey API note does not include local emoji in an `emojis` map, but its text still
+/// names the shortcodes. Resolution runs inside a small share of the read budget and only
+/// merges missing rows, so existing emoji are never duplicated or overwritten.
+async fn repair_note_emojis(
+    state: &AppState,
+    row: &StatusRow,
+    target: &NoteTarget,
+    answer: &Value,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) {
+    let content = answer
+        .get("content")
+        .or_else(|| answer.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let summary = answer
+        .get("cw")
+        .or_else(|| answer.get("summary"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let emojis = answer
+        .get("emojis")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let mut document = serde_json::json!({
+        "content": content,
+        "summary": summary,
+        "emojis": emojis,
+    });
+    let existing = statuses::emojis_of(state.store().pool(), &row.id)
+        .await
+        .unwrap_or_default();
+    if !existing.is_empty() {
+        if let Some(map) = document.as_object_mut() {
+            let emojis = map
+                .entry("emojis".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(emojis) = emojis.as_object_mut() {
+                for emoji in &existing {
+                    emojis
+                        .entry(emoji.shortcode.clone())
+                        .or_insert_with(|| Value::String(emoji.url.clone()));
+                }
+            }
+        }
+    }
+    let emoji_budget =
+        budget.optional(StdDuration::from_millis(800), StdDuration::from_millis(200));
+    if emoji_budget.left().is_none() {
+        return;
+    }
+    crate::backfill::resolve_missing_local_emojis(
+        state,
+        &target.origin,
+        &target.host,
+        &mut document,
+        signer,
+        &emoji_budget,
+    )
+    .await;
+    let emojis = crate::activitypub::status_emojis_from_document(&document);
+    crate::backfill::merge_status_emojis(state, &row.id, &row.account_id, &emojis).await;
 }
 
 /// Maximum uncached local reaction emoji lookups per `notes/show` call.

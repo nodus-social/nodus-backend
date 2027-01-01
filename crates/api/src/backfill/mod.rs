@@ -27,9 +27,12 @@ pub(crate) use outbox::ingest::{boost_id, boost_uri, published_id};
 #[cfg(test)]
 pub(crate) use outbox::ingest_recent_outbox_page;
 pub(crate) use outbox::{ingest_recent_misskey_notes, misskey_user_target, refresh_recent_outbox};
+#[cfg(test)]
+pub(crate) use thread::misskey_test_hook;
 pub(crate) use thread::{
-    misskey_note_document, misskey_note_uri, misskey_note_uri_for_id, misskey_reply_parent_uri,
-    prepare_thread, resolve_local_emoji_url, resolve_missing_local_emojis,
+    missing_emoji_shortcodes, misskey_note_document, misskey_note_uri, misskey_note_uri_for_id,
+    misskey_reply_parent_uri, prepare_thread, resolve_local_emoji_url,
+    resolve_missing_local_emojis,
 };
 
 pub(crate) use actor::{
@@ -246,7 +249,6 @@ pub(crate) async fn prepare_profile(
     let explicit_cursor =
         params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
     let needs_recovery = account.domain.is_some()
-        && (explicit_cursor || sort != ProfileSort::Newest)
         && account.remote_outbox_next.is_none()
         && !account.remote_outbox_failed
         && account
@@ -606,6 +608,39 @@ pub(crate) async fn signer(state: &AppState) -> Option<Signer> {
         .map(|(username, uri, key)| Signer::new(state.instance(), &username, uri.as_deref(), &key))
 }
 
+/// Adds custom emoji rows named by a note document to an already stored status.
+///
+/// Existing rows and URLs are kept, so a repair cannot duplicate or overwrite an emoji
+/// already stored for the status. Returns whether any row was added; a newly added row's
+/// external URL is federated in the background like any other status emoji.
+pub(crate) async fn merge_status_emojis(
+    state: &AppState,
+    status_id: &str,
+    account_id: &str,
+    emojis: &[nodus_server_store::statuses::StatusEmoji],
+) -> bool {
+    if emojis.is_empty() {
+        return false;
+    }
+    match nodus_server_store::statuses::add_emojis(state.store().pool(), status_id, emojis).await {
+        Ok(0) => false,
+        Ok(_) => {
+            let state = state.clone();
+            let account_id = account_id.to_owned();
+            let status_id = status_id.to_owned();
+            tokio::spawn(async move {
+                crate::federated_media::federate_status_emoji_urls(&state, &account_id, &status_id)
+                    .await;
+            });
+            true
+        }
+        Err(error) => {
+            tracing::debug!(status = %status_id, %error, "could not merge repaired status emoji");
+            false
+        }
+    }
+}
+
 /// Reads the newest `users/notes` page for a user without a cursor.
 pub(crate) async fn fetch_recent_user_notes(
     state: &AppState,
@@ -708,7 +743,7 @@ impl Budget {
     /// A page read runs first; enrichment (a boost target, a reply parent) only gets this
     /// share, so a slow page serves what it already holds instead of spending the rest of
     /// the request budget on optional work.
-    fn optional(&self, limit: StdDuration, reserve: StdDuration) -> Self {
+    pub(crate) fn optional(&self, limit: StdDuration, reserve: StdDuration) -> Self {
         let share = self
             .left()
             .filter(|left| *left >= reserve)
@@ -760,6 +795,10 @@ pub(crate) async fn get_json(
     signer: Option<&Signer>,
     budget: &Budget,
 ) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(document) = test_hook::json(url.as_str()) {
+        return Some(document);
+    }
     within(
         budget,
         remote::get(state, url, host, DOCUMENT_ACCEPT, signer),
@@ -792,5 +831,31 @@ pub(crate) async fn within<T>(
             budget.refuse();
             None
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use serde_json::Value;
+
+    static JSON_RESPONSES: LazyLock<Mutex<HashMap<String, Value>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) fn install_json(url: &str, document: Value) {
+        JSON_RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.to_owned(), document);
+    }
+
+    pub(super) fn json(url: &str) -> Option<Value> {
+        JSON_RESPONSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(url)
+            .cloned()
     }
 }

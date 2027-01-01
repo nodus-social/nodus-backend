@@ -80,6 +80,8 @@ pub(super) async fn fetch_decorations<'e>(
                        FROM status_mention m JOIN account a ON a.id = m.account_id \
                       WHERE m.status_id = r.status_id) AS mentions, \
                     (SELECT s.remote_reaction_emojis FROM status s WHERE s.id = r.status_id) AS reaction_emojis, \
+                    (SELECT owner.domain::text FROM status s JOIN account owner ON owner.id = s.account_id \
+                      WHERE s.id = r.status_id) AS origin_host, \
                     tally.will_attend, tally.might_attend, tally.will_not_attend, \
                     (SELECT a.attendance FROM status_attendance a \
                       WHERE a.status_id = r.status_id AND a.account_id = $2::text) AS viewer_attendance \
@@ -91,7 +93,7 @@ pub(super) async fn fetch_decorations<'e>(
                      FROM status_attendance a WHERE a.status_id = r.status_id \
                ) tally \
          ) \
-         SELECT status_id, tags, emojis, mentions, reaction_emojis, \
+         SELECT status_id, tags, emojis, mentions, reaction_emojis, origin_host, \
                 will_attend, might_attend, will_not_attend, viewer_attendance FROM decorated \
           WHERE tags IS NOT NULL OR emojis IS NOT NULL OR mentions IS NOT NULL \
              OR (reaction_emojis IS NOT NULL AND reaction_emojis <> '{}'::jsonb) \
@@ -107,7 +109,10 @@ pub(super) async fn fetch_decorations<'e>(
         .map(|row| {
             let mut emojis: Vec<StatusEmoji> =
                 row.emojis.map(|Json(emojis)| emojis).unwrap_or_default();
-            let extra = crate::statuses::reaction_emojis_from(row.reaction_emojis.as_ref());
+            let extra = crate::statuses::reaction_emojis_from(
+                row.reaction_emojis.as_ref(),
+                row.origin_host.as_deref(),
+            );
             for emoji in extra {
                 if !emojis.iter().any(|held| held.shortcode == emoji.shortcode) {
                     emojis.push(emoji);
@@ -140,6 +145,7 @@ struct DecorationsRow {
     emojis: Option<Json<Vec<StatusEmoji>>>,
     mentions: Option<Json<Vec<MentionRow>>>,
     reaction_emojis: Option<serde_json::Value>,
+    origin_host: Option<String>,
     will_attend: i64,
     might_attend: i64,
     will_not_attend: i64,
