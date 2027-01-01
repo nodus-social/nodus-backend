@@ -337,7 +337,12 @@ async fn walk_within_policy(
     let count_shortfall = account
         .remote_statuses_count
         .is_some_and(|reported| reported > current_stored);
-    if cursor.is_none() && !failed && !truncated && count_shortfall {
+    // The AP outbox read can also stop locally (for example when this process's
+    // per-host outbound budget had just been spent by the profile metadata refresh).
+    // That refusal leaves `walked == 0` and no cursor; the Misskey API history walker
+    // waits for a token within the background budget, so it still gets its turn.
+    let fallback_allowed = cursor.is_none() || (truncated && walked == 0 && stored == 0);
+    if fallback_allowed && !failed && count_shortfall {
         if let Some((origin, host, user_id)) = misskey_user_target(account, actor_uri)
             .filter(|(_, _, user_id)| !user_id.eq_ignore_ascii_case(&account.username))
         {
@@ -394,10 +399,13 @@ async fn walk_within_policy(
     // A locally truncated walk keeps its resume point; a stored-empty account drops a
     // cursor that would otherwise make the empty page answer `502` (`missing_posts_error`)
     // even though this instance, not the peer, refused the fetch.
+    let misskey_resume = cursor
+        .as_deref()
+        .is_some_and(|next| next.starts_with(MISSKEY_CURSOR_PREFIX));
     let next = if truncated {
         if account.statuses_count == 0 && stored == 0 {
             None
-        } else if walked == 0 {
+        } else if walked == 0 && !misskey_resume {
             stored_next.as_deref()
         } else {
             cursor.as_deref()

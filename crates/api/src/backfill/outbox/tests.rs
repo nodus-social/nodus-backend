@@ -625,6 +625,106 @@ async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_olde
 }
 
 #[sqlx::test(migrations = "../store/migrations")]
+async fn ap_outbox_budget_refusal_still_runs_misskey_history_and_keeps_its_cursor(pool: PgPool) {
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 40).await;
+    let anchor_id = format!("anchor{tag}");
+    let anchor_uri = format!("{origin}/notes/{anchor_id}");
+    seed_stored_status(
+        &pool,
+        &account.id,
+        &anchor_uri,
+        "2025-01-01T00:00:00Z",
+        "anchor",
+    )
+    .await;
+
+    let older1 = format!("older1{tag}");
+    let older2 = format!("older2{tag}");
+    install_notes(
+        origin,
+        &user_id,
+        Some(&anchor_id),
+        ScriptedNotes::Page(vec![
+            misskey_note(
+                origin,
+                &user_id,
+                &older1,
+                "2024-12-02T00:00:00Z",
+                "older one",
+            ),
+            misskey_note(
+                origin,
+                &user_id,
+                &older2,
+                "2024-12-01T00:00:00Z",
+                "older two",
+            ),
+        ]),
+    );
+
+    let state =
+        test_state(pool.clone()).with_remote_budget(crate::remote_budget::RemoteBudgetConfig {
+            concurrency: 1,
+            acquire_timeout: Duration::from_millis(10),
+            ..crate::remote_budget::RemoteBudgetConfig::default()
+        });
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    let held = state
+        .remote_budget()
+        .acquire("misskey.test")
+        .await
+        .expect("hold the only outbound slot");
+
+    let budget = Budget::start(Duration::from_secs(5));
+    let outcome = super::walk_within_policy(
+        &state,
+        &account,
+        20,
+        &budget,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("refused AP outbox walk");
+    drop(held);
+    assert!(!outcome.failed);
+    assert!(!outcome.truncated);
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![Some(anchor_id.clone())],
+        "Misskey history ran even though the AP outbox read was refused locally"
+    );
+    assert_eq!(outcome.account.statuses_count, 3);
+    assert_eq!(
+        outcome.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older2).as_str())
+    );
+
+    let zero = Budget::start(Duration::ZERO);
+    let stalled = super::walk_within_policy(
+        &state,
+        &outcome.account,
+        20,
+        &zero,
+        super::WalkPolicy::background(),
+    )
+    .await
+    .expect("budget-exhausted walk");
+    assert!(stalled.truncated);
+    assert_eq!(
+        stalled.account.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older2).as_str()),
+        "a truncated Misskey resume marker is never dropped"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
 async fn explicit_misskey_walk_reads_consecutive_pages_until_the_page_is_filled_or_exhausted(
     pool: PgPool,
 ) {
