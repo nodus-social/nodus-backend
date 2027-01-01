@@ -244,11 +244,11 @@ async fn a_reply_count_shortfall_refreshes_a_recently_completed_thread(pool: PgP
         .await
         .expect("read focal")
         .expect("focal row");
-    let scheduled = super::prepare_thread(&state, &focal)
+    let due = super::thread_backfill_due(&state, &focal)
         .await
         .expect("shortfall check");
     assert!(
-        scheduled,
+        due,
         "remote reply count above stored direct replies re-checks after 30s"
     );
 }

@@ -49,7 +49,7 @@ use crate::error::ApiResult;
 use crate::state::AppState;
 
 /// The whole backfill must finish inside this window, not spend it on every request.
-const THREAD_REQUEST_BUDGET: StdDuration = StdDuration::from_secs(20);
+const THREAD_REQUEST_BUDGET: StdDuration = StdDuration::from_secs(45);
 /// How many parent notes above the focal post one attempt may fetch.
 const MAX_ANCESTOR_DEPTH: usize = 20;
 /// How many reply levels below the focal post one attempt may fetch.

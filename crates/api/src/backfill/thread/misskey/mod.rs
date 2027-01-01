@@ -436,10 +436,13 @@ async fn canonical_note(
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
     {
-        resolve_missing_local_emojis(
+        // The canonical AP fetch just failed; use cache hits and per-name API fallback
+        // without spending another request on the same note URL.
+        crate::backfill::fill_missing_local_emojis(
             crawl.state,
             origin,
             &host,
+            None,
             &mut document,
             crawl.signer,
             crawl.budget,

@@ -2384,7 +2384,18 @@ async fn replace_note_references(state: &AppState, note: &Note, row: &StatusRow)
     mentions.dedup();
     statuses::replace_mentions(pool, &row.id, &mentions).await?;
     statuses::replace_tags(pool, &row.id, &hashtags_of(note)).await?;
-    statuses::replace_emojis(pool, &row.id, &emojis_of(note)).await?;
+    // A fallback API document carries no local emoji map; never let that incomplete view
+    // erase emoji already resolved and stored for the status. New rows win on conflict.
+    let mut emojis = emojis_of(note);
+    for existing in statuses::emojis_of(pool, &row.id).await.unwrap_or_default() {
+        if !emojis
+            .iter()
+            .any(|emoji| emoji.shortcode == existing.shortcode)
+        {
+            emojis.push(existing);
+        }
+    }
+    statuses::replace_emojis(pool, &row.id, &emojis).await?;
     {
         let state = state.clone();
         let owner_account_id = row.account_id.clone();
