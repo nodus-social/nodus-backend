@@ -5,12 +5,14 @@
 //! notes, and when a stored count is due are all functions over values, so they are
 //! checked here instead of through a peer.
 
+use std::collections::BTreeMap;
+
 use chrono::{Duration, Utc};
 use serde_json::json;
 
 use super::activitypub::{inline_counts, parse_note};
 use super::due;
-use super::misskey::{note_target, shown_note};
+use super::misskey::{normalize_reaction_emojis, note_target, shown_note, translate_reaction_key};
 
 #[test]
 fn a_note_publishes_inline_reply_like_and_share_counts() {
@@ -279,4 +281,56 @@ fn a_stored_count_expires_after_the_ttl_and_a_failure_retries_sooner() {
         "a failed read waits out the retry window"
     );
     assert!(due(Some(failed_a_while_ago), true, now));
+}
+
+#[test]
+fn legacy_local_reaction_keys_translate_to_the_note_host() {
+    assert_eq!(
+        translate_reaction_key(":blob@.:", Some("misskey.io")),
+        ":blob@misskey.io:"
+    );
+    assert_eq!(
+        translate_reaction_key(":blob@other.test:", Some("misskey.io")),
+        ":blob@other.test:",
+        "an explicit host is left as the origin reported it"
+    );
+    assert_eq!(translate_reaction_key("👍", Some("misskey.io")), "👍");
+    assert_eq!(translate_reaction_key(":blob@.:", None), ":blob@.:");
+}
+
+#[test]
+fn legacy_local_reaction_emoji_keys_gain_the_note_host() {
+    let emojis = BTreeMap::from([
+        (
+            "blob@.".to_owned(),
+            "https://cdn.remote.test/emoji/blob.webp".to_owned(),
+        ),
+        (
+            "far@other.test".to_owned(),
+            "https://cdn.other.test/far.webp".to_owned(),
+        ),
+        (
+            "local".to_owned(),
+            "https://cdn.remote.test/emoji/local.webp".to_owned(),
+        ),
+    ]);
+    let normalized = normalize_reaction_emojis(emojis, Some("misskey.io"));
+    assert_eq!(
+        normalized.get("blob@misskey.io").map(String::as_str),
+        Some("https://cdn.remote.test/emoji/blob.webp")
+    );
+    assert!(
+        normalized.get("blob@.").is_none(),
+        "the legacy token is replaced, not kept beside the canonical one"
+    );
+    assert_eq!(
+        normalized.get("far@other.test").map(String::as_str),
+        Some("https://cdn.other.test/far.webp"),
+        "an explicit remote host survives unchanged"
+    );
+    assert_eq!(
+        normalized.get("local@misskey.io").map(String::as_str),
+        Some("https://cdn.remote.test/emoji/local.webp"),
+        "a bare local name becomes the canonical host token"
+    );
 }

@@ -17,12 +17,10 @@ mod refresh_tests;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration as StdDuration;
-
 use chrono::{DateTime, Utc};
 use nodus_server_store::accounts::{self, AccountRow};
 
-use super::{try_background_permit, Budget};
+use super::Budget;
 use crate::error::ApiResult;
 use crate::remote::Signer;
 use crate::state::AppState;
@@ -49,15 +47,6 @@ pub(super) const EXPLICIT_PAGES_PER_REQUEST: usize = 6;
 /// reports more posts.
 const MISSKEY_CURSOR_PREFIX: &str = "misskey-until:";
 
-/// The most pages one background trigger walks before stopping.
-///
-/// The walk never reschedules itself: remaining pages stay on `remote_outbox_next` for a
-/// later due read or an explicit older-page request, so one profile view cannot drain an
-/// entire remote history.
-pub(super) const BACKGROUND_PAGES_PER_RUN: usize = 1;
-/// The most wall-clock time one background run may spend on the peer.
-const BACKGROUND_WALK_BUDGET: StdDuration = StdDuration::from_secs(20);
-
 /// Whether a background step may read another page after `walked` pages stored `stored`
 /// rows.
 #[cfg(test)]
@@ -74,6 +63,7 @@ struct WalkPolicy {
 }
 
 impl WalkPolicy {
+    #[cfg(test)]
     const fn background() -> Self {
         Self {
             max_pages: PAGES_PER_REQUEST + EMPTY_PAGE_FALLBACK_MAX,
@@ -106,7 +96,6 @@ impl WalkPolicy {
 /// What one [`walk_within`] step did, for the background runner and explicit page requests.
 pub(super) struct WalkOutcome {
     pub(super) account: AccountRow,
-    pub(super) pages: usize,
     pub(super) failed: bool,
     pub(super) truncated: bool,
 }
@@ -135,16 +124,6 @@ pub(crate) fn misskey_user_target(
     ))
 }
 
-/// Walks `account`'s outbox one step inside a caller's shared budget.
-pub(super) async fn walk_within(
-    state: &AppState,
-    account: &AccountRow,
-    want: u32,
-    budget: &Budget,
-) -> ApiResult<WalkOutcome> {
-    walk_within_policy(state, account, want, budget, WalkPolicy::background()).await
-}
-
 /// Walks up to several outbox/Misskey pages for an explicit older-page request until the
 /// requested number of rows has been stored, the source is exhausted, or the bounded page
 /// cap/budget is reached.
@@ -168,7 +147,6 @@ async fn walk_within_policy(
     let Some(actor_uri) = account.uri.as_deref() else {
         return Ok(WalkOutcome {
             account: account.clone(),
-            pages: 0,
             failed: false,
             truncated: false,
         });
@@ -176,7 +154,6 @@ async fn walk_within_policy(
     let Some(actor) = super::same_origin_url(actor_uri, actor_uri) else {
         return Ok(WalkOutcome {
             account: account.clone(),
-            pages: 0,
             failed: false,
             truncated: false,
         });
@@ -184,7 +161,6 @@ async fn walk_within_policy(
     let Some(host) = actor.host_str().map(str::to_ascii_lowercase) else {
         return Ok(WalkOutcome {
             account: account.clone(),
-            pages: 0,
             failed: false,
             truncated: false,
         });
@@ -208,13 +184,12 @@ async fn walk_within_policy(
                     .unwrap_or_else(|| account.clone());
             return Ok(WalkOutcome {
                 account: saved,
-                pages: 0,
                 failed: false,
                 truncated: false,
             });
         };
         let mut fetches = Fetches::default();
-        let (pages, stored, next, failed, truncated) = walk_misskey_history(
+        let (_pages, stored, next, failed, truncated) = walk_misskey_history(
             state,
             account,
             &origin,
@@ -254,7 +229,6 @@ async fn walk_within_policy(
         }
         return Ok(WalkOutcome {
             account: saved,
-            pages,
             failed,
             truncated,
         });
@@ -423,9 +397,9 @@ async fn walk_within_policy(
             saved = updated;
         }
     }
+    let _ = walked;
     Ok(WalkOutcome {
         account: saved,
-        pages: walked,
         failed,
         truncated,
     })
@@ -633,84 +607,4 @@ pub(crate) async fn refresh_recent_outbox(
         return Ok(0);
     };
     ingest_recent_outbox_page(state, account, &document, signer, budget, newer_than).await
-}
-
-/// Runs one bounded outbox walk in the background for a due profile read.
-///
-/// Single-flight per account and bounded by the shared background permit pool. The walk
-/// reads at most [`BACKGROUND_PAGES_PER_RUN`] page(s) per trigger, persists
-/// `remote_outbox_next` and stops: it never reschedules itself to drain the rest of the
-/// history. Remaining pages stay on the durable cursor for a later due read or explicit
-/// older-page request. Backfilled rows are historical, so no per-row live event is
-/// published for them; only a completed-outbox `backfill.done` notification is sent.
-pub(super) async fn run_background(
-    state: &AppState,
-    account_id: &str,
-    want: u32,
-    force_first: bool,
-) {
-    let gate = state
-        .remote_budget()
-        .single_flight(&format!("outbox:{account_id}"));
-    let Ok(_flight) = gate.try_lock_owned() else {
-        return;
-    };
-    let Some(permit) = try_background_permit() else {
-        tracing::debug!(account = %account_id, "outbox backfill deferred: background pool full");
-        return;
-    };
-    let more = run_once(state, account_id, want, force_first).await;
-    drop(permit);
-    if more {
-        tracing::debug!(
-            account = %account_id,
-            "outbox backfill stopped at its trigger cap; remote_outbox_next remains for a later page request"
-        );
-    }
-}
-
-/// One bounded background run; `true` means it stopped at its page cap with work left.
-async fn run_once(state: &AppState, account_id: &str, want: u32, mut force_first: bool) -> bool {
-    let budget = Budget::start(BACKGROUND_WALK_BUDGET);
-    let mut pages = 0usize;
-    loop {
-        if budget.left().is_none() {
-            // If we made progress before hitting the wall-clock slice, keep the cursor for
-            // a later trigger instead of rescheduling ourselves.
-            return pages > 0;
-        }
-        if pages >= BACKGROUND_PAGES_PER_RUN {
-            return true;
-        }
-        let account = match state.store().account(account_id).await {
-            Ok(Some(account)) => account,
-            Ok(None) => return false,
-            Err(error) => {
-                tracing::warn!(account = %account_id, %error, "could not re-read account for outbox backfill");
-                return false;
-            }
-        };
-        if !force_first && !super::outbox_pending(&account) {
-            return false;
-        }
-        force_first = false;
-        let outcome = match walk_within(state, &account, want, &budget).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!(account = %account_id, message = error.message(), "outbox background walk failed");
-                return false;
-            }
-        };
-        pages += outcome.pages;
-        if outcome.pages == 0 || outcome.failed {
-            return false;
-        }
-        if outcome.truncated {
-            return outcome.account.remote_outbox_next.is_some();
-        }
-        if outcome.account.remote_outbox_next.is_none() {
-            crate::client_sync::notify_backfill_done(&format!("account:{account_id}"));
-            return false;
-        }
-    }
 }

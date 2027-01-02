@@ -167,15 +167,39 @@ async fn an_emoji_react_stores_its_content_and_replaces_a_previous_glyph() {
         );
         assert_eq!(
             favourite_count(store.pool(), &status).await,
-            0,
-            "a custom reaction is not a favourite"
+            1,
+            "a custom reaction also favourites the post"
         );
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM notification WHERE kind = 'favourite' AND status_id = $1",
+        )
+        .bind(&status)
+        .fetch_one(store.pool())
+        .await
+        .expect("count notifications");
+        assert_eq!(notices, 1, "an EmojiReact notifies the author once");
 
         post_signed_inbox(&app, &key, &emoji_react(&url, "2", ":ferris:")).await;
         assert_eq!(
             stored_reactions(store.pool(), &status).await,
             vec![":ferris:".to_owned()],
             "one account holds one reaction, as the local reaction path does"
+        );
+        assert_eq!(
+            favourite_count(store.pool(), &status).await,
+            1,
+            "replacing the glyph keeps the single favourite"
+        );
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM notification WHERE kind = 'favourite' AND status_id = $1",
+        )
+        .bind(&status)
+        .fetch_one(store.pool())
+        .await
+        .expect("count notifications");
+        assert_eq!(
+            notices, 1,
+            "replacing the glyph does not notify the author a second time"
         );
     })
     .await;
@@ -201,6 +225,11 @@ async fn undoing_an_emoji_react_removes_it() {
         assert_eq!(
             stored_reactions(store.pool(), &status).await,
             Vec::<String>::new()
+        );
+        assert_eq!(
+            favourite_count(store.pool(), &status).await,
+            0,
+            "undoing the reaction also removes its favourite"
         );
     })
     .await;

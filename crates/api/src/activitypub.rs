@@ -1937,11 +1937,9 @@ async fn react_local(
     // the same rule `reactions/create` follows.
     statuses::set_reaction(state.store().pool(), &row.id, &remote.id, &glyph).await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
-    if content.is_none() {
-        // The store notifies the author on the row it actually inserted, so a retried
-        // Like tells the author once.
-        nodus_server_store::social::favourite(state.store().pool(), &remote.id, &row.id).await?;
-    }
+    // Both a Like and an EmojiReact are favourites; the store notifies the author on the
+    // row it actually inserted, so a retried reaction tells the author once.
+    nodus_server_store::social::favourite(state.store().pool(), &remote.id, &row.id).await?;
     Ok(())
 }
 
@@ -1961,7 +1959,7 @@ async fn undo_local(state: &AppState, remote: &AccountRow, activity: &Activity) 
                 }
                 ActivityKind::Like | ActivityKind::EmojiReact => {
                     if let Some(target) = activity_target_id(inner) {
-                        undo_reaction(state, remote, target, reaction_content(inner)).await?;
+                        undo_reaction(state, remote, target).await?;
                     }
                 }
                 ActivityKind::Announce => {
@@ -1978,8 +1976,7 @@ async fn undo_local(state: &AppState, remote: &AccountRow, activity: &Activity) 
             if value.get("type").and_then(Value::as_str) == Some("EmojiReact") =>
         {
             if let Some(target) = value.get("object").and_then(Value::as_str) {
-                let content = value.get("content").and_then(Value::as_str);
-                undo_reaction(state, remote, target, content).await?;
+                undo_reaction(state, remote, target).await?;
             }
         }
         // A bare id is the older `Undo(Follow)` shape. Nothing else is retracted here.
@@ -1992,12 +1989,7 @@ async fn undo_local(state: &AppState, remote: &AccountRow, activity: &Activity) 
     Ok(())
 }
 
-async fn undo_reaction(
-    state: &AppState,
-    remote: &AccountRow,
-    target: &str,
-    content: Option<&str>,
-) -> ApiResult<()> {
+async fn undo_reaction(state: &AppState, remote: &AccountRow, target: &str) -> ApiResult<()> {
     let Some(row) = reaction_status(state, target).await? else {
         return Ok(());
     };
@@ -2008,9 +2000,7 @@ async fn undo_reaction(
     // still gets its own row removed, exactly as the local reaction path allows.
     statuses::remove_reaction(state.store().pool(), &row.id, &remote.id).await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
-    if content.is_none() {
-        nodus_server_store::social::unfavourite(state.store().pool(), &remote.id, &row.id).await?;
-    }
+    nodus_server_store::social::unfavourite(state.store().pool(), &remote.id, &row.id).await?;
     Ok(())
 }
 

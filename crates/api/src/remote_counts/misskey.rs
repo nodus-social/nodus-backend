@@ -108,6 +108,9 @@ pub(super) async fn show_note(
         repair_note_emojis(state, row, target, &answer, signer, budget).await;
     }
     let mut counts = shown_note(&answer);
+    if let Some(emojis) = counts.reaction_emojis.take() {
+        counts.reaction_emojis = Some(normalize_reaction_emojis(emojis, Some(&target.host)));
+    }
     if let Some(reactions) = counts.reactions.take() {
         let translated: BTreeMap<String, i64> = reactions
             .into_iter()
@@ -291,6 +294,36 @@ fn parse_reaction_emojis(value: Option<&Value>) -> Option<BTreeMap<String, Strin
         })
         .collect();
     Some(entries)
+}
+
+/// Rewrites a `reactionEmojis` map's legacy `name@.` keys (and bare local names) to the
+/// note origin's canonical `name@host` token, keeping explicit remote hosts untouched.
+///
+/// Mirrors [`translate_reaction_key`] so a reaction key translated to `:name@host:` finds
+/// the same token in the emoji map and no redundant `/api/emoji` lookup is made.
+pub(super) fn normalize_reaction_emojis(
+    emojis: BTreeMap<String, String>,
+    origin_host: Option<&str>,
+) -> BTreeMap<String, String> {
+    let Some(host) = origin_host.map(str::trim).filter(|host| !host.is_empty()) else {
+        return emojis;
+    };
+    let mut normalized = BTreeMap::new();
+    for (key, url) in emojis {
+        let token = match key.split_once('@') {
+            Some((name, ".")) if !name.is_empty() => format!("{name}@{host}"),
+            Some(_) => key,
+            None => {
+                if key.is_empty() || key.contains(':') {
+                    key
+                } else {
+                    format!("{key}@{host}")
+                }
+            }
+        };
+        normalized.entry(token).or_insert(url);
+    }
+    normalized
 }
 
 fn reaction_total(answer: &Value) -> Option<i64> {

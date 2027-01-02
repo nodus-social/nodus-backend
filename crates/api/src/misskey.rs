@@ -1105,6 +1105,8 @@ async fn create_reaction(
         reaction.as_str(),
     )
     .await?;
+    // A Misskey reaction is also a favourite, matching the Mastodon-facing endpoint.
+    social::favourite(state.store().pool(), &auth.0.account.id, &row.id).await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(&state, &row.id).await;
     Ok(Json(json!({})))
 }
@@ -1126,6 +1128,7 @@ async fn delete_reaction(
     auth.require_scope("write")?;
     let row = resolve_visible_note(&state, &auth.0.account.id, &body.note_id).await?;
     statuses::remove_reaction(state.store().pool(), &row.id, &auth.0.account.id).await?;
+    social::unfavourite(state.store().pool(), &auth.0.account.id, &row.id).await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(&state, &row.id).await;
     Ok(Json(json!({})))
 }

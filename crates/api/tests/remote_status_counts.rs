@@ -104,6 +104,16 @@ async fn notes_show(
                 }
             })),
         ),
+        Some("lookup-emoji") => (
+            StatusCode::OK,
+            Json(json!({
+                "id": "lookup-emoji",
+                "repliesCount": 0,
+                "renoteCount": 0,
+                "reactionCount": 2,
+                "reactions": { ":local_blob@.:": 2 }
+            })),
+        ),
         Some("read-emoji") => (
             StatusCode::OK,
             Json(json!({
@@ -604,6 +614,49 @@ async fn a_timeline_page_loads_misskey_reactions_and_reaction_emojis_without_ope
             "the timeline carries the reaction emoji picture: {row}"
         );
         assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_misskey_local_reaction_gains_the_note_host_and_looks_up_its_emoji_url() {
+    allow_peer();
+    let (base, _notes_calls) = start_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let alice = seed_remote(pool, &base, "alice").await;
+        let status = seed_note(pool, &alice, &format!("{base}/notes/lookup-emoji"), None).await;
+
+        let (code, body) = send_anon(&app, "GET", &format!("/api/v1/statuses/{status}")).await;
+        assert_eq!(code.as_u16(), 200, "status read: {body}");
+        let dto = json_of(&body);
+        assert_eq!(
+            dto["reactions"],
+            json!([{ "reaction": ":local_blob@localhost.localdomain:", "count": 2 }]),
+            "the legacy @. key becomes the note host and is not left as the wrong host: {dto}"
+        );
+        assert!(
+            dto["emojis"].as_array().is_some_and(|emojis| {
+                emojis.iter().any(|emoji| {
+                    emoji["shortcode"] == "local_blob@localhost.localdomain"
+                        && emoji["url"] == "https://social.test/media/emoji-local_blob"
+                })
+            }),
+            "the missing local reaction emoji URL is looked up and stored: {dto}"
+        );
+        let stored_map: Value =
+            sqlx::query_scalar("SELECT remote_reaction_emojis FROM status WHERE id = $1")
+                .bind(&status)
+                .fetch_one(pool)
+                .await
+                .expect("read stored reaction emoji map");
+        assert_eq!(
+            stored_map
+                .get("local_blob@localhost.localdomain")
+                .and_then(Value::as_str),
+            Some("https://social.test/media/emoji-local_blob"),
+            "the canonical reaction emoji token is stored under the note host: {stored_map}"
+        );
     })
     .await;
 }

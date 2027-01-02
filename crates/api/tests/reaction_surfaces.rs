@@ -233,6 +233,182 @@ async fn nodus_reactions_on_a_remote_post_merge_with_the_origin_map() {
 }
 
 #[tokio::test]
+async fn a_reaction_also_favourites_the_status_and_notifies_once() {
+    run_db_test(|store, app| async move {
+        let pool = store.pool();
+        let author = create_account(pool, "reaction-fav-author").await;
+        let reactor = create_account(pool, "reaction-fav-reactor").await;
+        let token = create_token(pool, &reactor, &["read", "write"]).await;
+        let status =
+            create_status(pool, &author, "react to favourite me", "public", &[], &[]).await;
+
+        let (code, body) = send(
+            &app,
+            &token,
+            "PUT",
+            &format!("/api/v1/statuses/{status}/reaction"),
+            Some(json!({ "reaction": "🔥" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "reaction set: {body}");
+
+        let (code, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{status}"),
+            None,
+        )
+        .await;
+        let dto = json_of(&expect_ok(code, &body, "reacted status"));
+        assert_eq!(dto["favourites_count"], 1, "{dto}");
+        assert_eq!(dto["favourited"], true, "{dto}");
+        assert_eq!(dto["reactions"], json!([{ "reaction": "🔥", "count": 1 }]));
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM notification WHERE kind = 'favourite' AND status_id = $1",
+        )
+        .bind(&status)
+        .fetch_one(pool)
+        .await
+        .expect("count favourite notifications");
+        assert_eq!(
+            notices, 1,
+            "the reaction notifies the author like a favourite"
+        );
+        let (code, body) = send(&app, &token, "GET", "/api/v1/favourites", None).await;
+        let shelf = json_of(&expect_ok(code, &body, "favourites shelf"));
+        assert!(
+            shelf
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["id"] == status)),
+            "the reacted status appears in the favourites shelf: {shelf}"
+        );
+
+        // Repeating the same reaction is idempotent: one favourite and one notice.
+        let (code, body) = send(
+            &app,
+            &token,
+            "PUT",
+            &format!("/api/v1/statuses/{status}/reaction"),
+            Some(json!({ "reaction": "🔥" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "reaction repeated: {body}");
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM notification WHERE kind = 'favourite' AND status_id = $1",
+        )
+        .bind(&status)
+        .fetch_one(pool)
+        .await
+        .expect("count favourite notifications");
+        assert_eq!(notices, 1, "a repeated reaction does not notify twice");
+
+        // Removing the reaction removes the favourite.
+        let (code, body) = send(
+            &app,
+            &token,
+            "DELETE",
+            &format!("/api/v1/statuses/{status}/reaction"),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "reaction delete: {body}");
+        let (code, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{status}"),
+            None,
+        )
+        .await;
+        let dto = json_of(&expect_ok(code, &body, "unreacted status"));
+        assert_eq!(dto["favourites_count"], 0, "{dto}");
+        assert_eq!(dto["favourited"], false, "{dto}");
+        let (code, body) = send(&app, &token, "GET", "/api/v1/favourites", None).await;
+        let shelf = json_of(&expect_ok(code, &body, "favourites shelf after delete"));
+        assert!(
+            shelf
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item["id"] != status)),
+            "removing the reaction removes it from favourites: {shelf}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn misskey_note_reaction_also_favourites_the_note() {
+    run_db_test(|store, app| async move {
+        let author = create_account(store.pool(), "mk-fav-author").await;
+        let author_token =
+            create_token(store.pool(), &author, &["read", "write", "write:statuses"]).await;
+        let reactor = create_account(store.pool(), "mk-fav-reactor").await;
+        let token = create_token(store.pool(), &reactor, &["read", "write"]).await;
+        let (code, body) = send(
+            &app,
+            &author_token,
+            "POST",
+            "/api/notes/create",
+            Some(json!({
+                "i": author_token,
+                "text": "misskey react fav",
+                "visibility": "public"
+            })),
+        )
+        .await;
+        let note = json_of(&expect_ok(code, &body, "notes/create"));
+        let note_id = note["id"].as_str().expect("note id").to_owned();
+        let status_id = nodus_server_store::external_ids::resolve(store.pool(), "status", &note_id)
+            .await
+            .expect("resolve note status id")
+            .expect("note has a status id");
+
+        let (code, body) = send(
+            &app,
+            &token,
+            "POST",
+            "/api/notes/reactions/create",
+            Some(json!({ "i": token, "noteId": note_id, "reaction": "👍" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "misskey reaction create: {body}");
+        let (code, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{status_id}"),
+            None,
+        )
+        .await;
+        let dto = json_of(&expect_ok(code, &body, "reacted note status"));
+        assert_eq!(dto["favourites_count"], 1, "{dto}");
+        assert_eq!(dto["favourited"], true, "{dto}");
+
+        let (code, body) = send(
+            &app,
+            &token,
+            "POST",
+            "/api/notes/reactions/delete",
+            Some(json!({ "i": token, "noteId": note_id })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "misskey reaction delete: {body}");
+        let (code, body) = send(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/statuses/{status_id}"),
+            None,
+        )
+        .await;
+        let dto = json_of(&expect_ok(code, &body, "unreacted note status"));
+        assert_eq!(dto["favourites_count"], 0, "{dto}");
+        assert_eq!(dto["favourited"], false, "{dto}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn misskey_note_dto_counts_the_merged_reaction_map() {
     run_db_test(|store, app| async move {
         let author = create_account(store.pool(), "mk-author").await;

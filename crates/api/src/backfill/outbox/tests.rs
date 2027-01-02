@@ -560,13 +560,17 @@ async fn background_misskey_fallback_continues_past_one_ap_status_and_pages_olde
         outcome.account.statuses_count, 4,
         "AP page + Misskey page stored"
     );
-    assert!(crate::backfill::profile_backfill_pending(&outcome.account));
     assert!(
-        crate::backfill::order_backfill_pending(&state, &outcome.account, ProfileSort::Newest)
-            .await
+        !crate::backfill::profile_backfill_pending(&outcome.account),
+        "a remaining history cursor is loaded on demand, not reported as automatic pending work"
+    );
+    assert!(
+        !crate::backfill::order_backfill_pending(&state, &outcome.account, ProfileSort::Newest)
+            .await,
+        "clients must not auto-poll speculative history"
     );
 
-    // A previously wrongly-completed order is overwritten to pending once a cursor exists.
+    // Explicitly marking an order pending still writes the saved cursor to it.
     backfill_orders::mark_complete(&pool, &account.id, backfill_orders::ORDER_NEWEST)
         .await
         .expect("mark order complete");
@@ -1200,7 +1204,7 @@ async fn a_wrongly_completed_shortfall_profile_request_restarts_recovery(pool: P
     assert_eq!(account.remote_outbox_next, None);
     let account_id = account.id.clone();
 
-    crate::backfill::prepare_profile(
+    let account = crate::backfill::prepare_profile(
         &state,
         account,
         nodus_server_core::PageParams::default(),
@@ -1209,31 +1213,30 @@ async fn a_wrongly_completed_shortfall_profile_request_restarts_recovery(pool: P
     .await
     .expect("prepare profile");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let row = state
-            .store()
-            .account(&account_id)
-            .await
-            .expect("read account")
-            .expect("account row");
-        if row.remote_outbox_next.is_some() {
-            assert_eq!(
-                row.remote_outbox_next.as_deref(),
-                Some(misskey_cursor(&older).as_str()),
-                "the recovery walk stores the Misskey continuation marker"
-            );
-            assert!(
-                crate::backfill::order_backfill_pending(&state, &row, ProfileSort::Newest).await,
-                "the previously complete order is pending again while the cursor remains"
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for recovery walk; account is {row:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // An ordinary first-page read no longer schedules a speculative recovery walk.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let row = state
+        .store()
+        .account(&account_id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    assert_eq!(
+        row.remote_outbox_next, None,
+        "a first-page read must not start a recovery walk in the background"
+    );
+
+    // An explicit older-page cursor request may still resume the shortfall walk on demand.
+    let recovered = crate::backfill::walk_outbox_step(&state, &account, 20)
+        .await
+        .expect("explicit recovery walk");
+    assert_eq!(
+        recovered.remote_outbox_next.as_deref(),
+        Some(misskey_cursor(&older).as_str()),
+        "the on-demand walk stores the Misskey continuation marker"
+    );
+    assert!(
+        !crate::backfill::order_backfill_pending(&state, &recovered, ProfileSort::Newest).await,
+        "the remaining cursor stays on-demand instead of making clients auto-poll"
+    );
 }

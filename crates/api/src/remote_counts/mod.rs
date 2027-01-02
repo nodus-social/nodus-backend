@@ -123,6 +123,19 @@ pub(crate) async fn refresh_account_scores(
     attempted
 }
 
+/// Forces one stored remote status's counts and reaction map to be re-read from its
+/// origin for the background repair sweep, bypassing the regular TTL.
+///
+/// Returns whether the origin answered and the refreshed row was stored. The caller
+/// throttles failures and retries so a dead peer cannot turn the sweep into a hot loop;
+/// the read still goes through the shared outbound budget.
+pub(crate) async fn repair_reaction_map(state: &AppState, row: StatusRow, budget: &Budget) -> bool {
+    if row.local || row.uri.is_none() || row.reblog_of_id.is_some() {
+        return false;
+    }
+    refresh_row_within_inner(state, row, budget, true).await.1
+}
+
 /// Refreshes the due remote statuses on a page so counters and reaction chips render
 /// without opening each post.
 ///
@@ -242,18 +255,19 @@ async fn refresh_rows_within(
 
 /// Reads one due status's counts and stores them, or records the failed read.
 async fn refresh_row_within(state: &AppState, row: StatusRow, budget: &Budget) -> StatusRow {
-    refresh_row_within_inner(state, row, budget, false).await
+    refresh_row_within_inner(state, row, budget, false).await.0
 }
 
 /// Reads one status's counts, optionally bypassing the TTL for a rank-building pass.
+/// The boolean is true when the origin answered and the updated row was stored.
 async fn refresh_row_within_inner(
     state: &AppState,
     row: StatusRow,
     budget: &Budget,
     force: bool,
-) -> StatusRow {
+) -> (StatusRow, bool) {
     if !force && !status_due(&row) {
-        return row;
+        return (row, false);
     }
     let before = budget.refusals();
     let Some(mut counts) = fetch_counts(state, &row, budget).await else {
@@ -262,10 +276,10 @@ async fn refresh_row_within_inner(
                 status = %row.id,
                 "remote status count refresh truncated by local budget"
             );
-            return record_truncated(state, row).await;
+            return (record_truncated(state, row).await, false);
         }
         record_failure(state, &row.id).await;
-        return row;
+        return (row, false);
     };
     let reactions_emojis_updated = counts.reaction_emojis.is_some();
     let mut pending_reaction_emojis = None;
@@ -290,12 +304,12 @@ async fn refresh_row_within_inner(
                     pending,
                 );
             }
-            updated
+            (updated, true)
         }
-        Ok(None) => row,
+        Ok(None) => (row, false),
         Err(error) => {
             tracing::warn!(status = %row.id, %error, "could not store remote status counts");
-            row
+            (row, false)
         }
     }
 }

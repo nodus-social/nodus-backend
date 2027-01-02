@@ -38,6 +38,10 @@ const INCREMENTAL_ACCOUNT_BATCH: i64 = 12;
 const INCREMENTAL_STATUS_BATCH: i64 = 24;
 const INCREMENTAL_CONTENT_EMOJI_BATCH: i64 = 12;
 const CONTENT_EMOJI_REPAIR_BUDGET: Duration = Duration::from_secs(5);
+const INCREMENTAL_REACTION_MAP_BATCH: i64 = 8;
+const REACTION_MAP_REPAIR_BUDGET: Duration = Duration::from_secs(5);
+/// Minimum spacing before a status whose reaction map still needs repair is read again.
+const REACTION_MAP_REPAIR_RETRY_MINUTES: i64 = 15;
 const INCREMENTAL_EMOJI_BATCH: i64 = 12;
 const INCREMENTAL_LINK_URL_BATCH: i64 = 6;
 const INCREMENTAL_STATUS_CARD_BATCH: i64 = 6;
@@ -372,6 +376,53 @@ fn statuses_needing_content_emoji_sql() -> String {
         .to_owned()
 }
 
+/// Remote Misskey note statuses whose stored reaction map still holds legacy `:name@.:`
+/// keys or names a custom `:name@host:` reaction whose emoji token is missing from
+/// `remote_reaction_emojis`.
+///
+/// Rows refreshed within the retry window are skipped so a status whose origin cannot
+/// supply a missing picture (or is down) is not polled on every 15-second sweep tick.
+fn statuses_needing_reaction_map_repair_sql() -> String {
+    format!(
+        "SELECT s.id, s.uri \
+           FROM status s \
+           JOIN account owner ON owner.id = s.account_id \
+          WHERE s.deleted_at IS NULL AND NOT s.local \
+            AND s.uri IS NOT NULL AND s.reblog_of_id IS NULL \
+            AND s.remote_reactions IS NOT NULL \
+            AND jsonb_typeof(s.remote_reactions) = 'object' \
+            AND s.remote_reactions <> '{{}}'::jsonb \
+            AND ($1::text IS NULL OR s.id < $1) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM domain_pause dp \
+                 WHERE dp.domain = owner.domain::text \
+                   AND (dp.expires_at IS NULL OR dp.expires_at > now()) \
+            ) \
+            AND ( \
+                s.remote_counts_at IS NULL \
+                OR s.remote_counts_at < now() - interval '{REACTION_MAP_REPAIR_RETRY_MINUTES} minutes' \
+            ) \
+            AND ( \
+                EXISTS ( \
+                    SELECT 1 FROM jsonb_object_keys(s.remote_reactions) AS k \
+                     WHERE k LIKE ':%@.:' \
+                ) \
+                OR EXISTS ( \
+                    SELECT 1 FROM jsonb_object_keys(s.remote_reactions) AS k \
+                     WHERE k LIKE ':%@%:%' \
+                       AND length(k) > 4 \
+                       AND NOT jsonb_exists( \
+                           CASE WHEN jsonb_typeof(s.remote_reaction_emojis) = 'object' \
+                                THEN s.remote_reaction_emojis \
+                                ELSE '{{}}'::jsonb END, \
+                           substring(k FROM 2 FOR length(k) - 2) \
+                       ) \
+                ) \
+            ) \
+          ORDER BY s.id DESC LIMIT $2"
+    )
+}
+
 fn link_preview_urls_needing_federation_sql() -> String {
     let image = external_url_sql("card->>'image'");
     let favicon = external_url_sql("card->>'favicon'");
@@ -487,6 +538,7 @@ struct IncrementalSweepState {
     account_cursor: Option<String>,
     status_cursor: Option<String>,
     content_emoji_cursor: Option<String>,
+    reaction_map_cursor: Option<String>,
     emoji_cursor: Option<(String, String)>,
     link_url_cursor: Option<String>,
     status_card_cursor: Option<String>,
@@ -494,6 +546,7 @@ struct IncrementalSweepState {
     account_retries: SweepRetries<String>,
     status_retries: SweepRetries<String>,
     content_emoji_retries: SweepRetries<String>,
+    reaction_map_retries: SweepRetries<String>,
     emoji_retries: SweepRetries<(String, String)>,
     link_url_retries: SweepRetries<String>,
     status_card_retries: SweepRetries<String>,
@@ -505,6 +558,7 @@ impl Default for IncrementalSweepState {
             account_cursor: None,
             status_cursor: None,
             content_emoji_cursor: None,
+            reaction_map_cursor: None,
             emoji_cursor: None,
             link_url_cursor: None,
             status_card_cursor: None,
@@ -518,6 +572,10 @@ impl Default for IncrementalSweepState {
                 INCREMENTAL_RETRY_COOLDOWN,
             ),
             content_emoji_retries: SweepRetries::new(
+                SweepDirection::Descending,
+                INCREMENTAL_RETRY_COOLDOWN,
+            ),
+            reaction_map_retries: SweepRetries::new(
                 SweepDirection::Descending,
                 INCREMENTAL_RETRY_COOLDOWN,
             ),
@@ -604,6 +662,7 @@ async fn incremental_sweep(state: &AppState, sweep: &mut IncrementalSweepState) 
     // Content-emoji repair is newest-first and directly visible in posts/threads, so it
     // runs before the slow asset-federation sweeps can hold the loop for long stretches.
     sweep_content_emojis(state, sweep).await;
+    sweep_reaction_maps(state, sweep).await;
     sweep_accounts(state, &patterns, sweep, &media_root).await;
     sweep_status_emojis(state, &patterns, sweep).await;
     sweep_custom_emojis(state, &patterns, sweep, fallback_owner.as_deref()).await;
@@ -851,6 +910,68 @@ async fn repair_status_content_emojis(
     let emojis = crate::activitypub::status_emojis_from_document(&document);
     crate::backfill::merge_status_emojis(state, status_id, account_id, &emojis).await;
     crate::backfill::missing_emoji_shortcodes(&document).is_empty()
+}
+
+/// Re-reads a small batch of remote statuses whose stored reaction map is legacy or lacks
+/// custom emoji pictures, updating `remote_reactions` and `remote_reaction_emojis` through
+/// the same `notes/show` path a status read uses (bypassing the regular count TTL).
+async fn sweep_reaction_maps(state: &AppState, sweep: &mut IncrementalSweepState) {
+    let pool = state.store().pool();
+    let sql = statuses_needing_reaction_map_repair_sql();
+    let anchor = sweep.reaction_map_retries.due_anchor(Instant::now());
+    let bound = anchor
+        .clone()
+        .or_else(|| sweep.reaction_map_cursor.clone())
+        .map(|key| inclusive_upper_bound(&key));
+    let rows: Vec<(String, String)> = match sqlx::query_as(&sql)
+        .bind(bound.as_deref())
+        .bind(INCREMENTAL_REACTION_MAP_BATCH)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "incremental sweep could not list statuses needing reaction map repair");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        if let Some(anchor) = anchor {
+            sweep.reaction_map_retries.record_success(&anchor);
+        }
+        sweep.reaction_map_cursor = None;
+        return;
+    }
+    if let Some(anchor) = anchor
+        .as_ref()
+        .filter(|anchor| !rows.iter().any(|(id, _)| id == *anchor))
+    {
+        sweep.reaction_map_retries.record_success(anchor);
+    }
+    if let Some((last, _)) = rows.last() {
+        advance_desc_cursor(&mut sweep.reaction_map_cursor, last);
+    }
+    for (status_id, uri) in rows {
+        let key = format!("reaction_map:{status_id}");
+        if !sweep.can_attempt(&key) {
+            continue;
+        }
+        sweep.remember_attempt(&key);
+        let Ok(Some(row)) = nodus_server_store::statuses::by_id(pool, &status_id).await else {
+            sweep.reaction_map_retries.record_success(&status_id);
+            continue;
+        };
+        let budget = crate::backfill::Budget::start(REACTION_MAP_REPAIR_BUDGET);
+        let repaired = crate::remote_counts::repair_reaction_map(state, row, &budget).await;
+        if repaired {
+            sweep.reaction_map_retries.record_success(&status_id);
+        } else {
+            tracing::debug!(status = %status_id, uri = %uri, "reaction map repair read failed");
+            sweep
+                .reaction_map_retries
+                .record_failure(status_id, Instant::now());
+        }
+    }
 }
 
 async fn sweep_custom_emojis(
@@ -1979,6 +2100,16 @@ mod tests {
         assert!(content.contains("s.id < $1"));
         assert!(content.contains("LIMIT $2"));
 
+        let reactions = statuses_needing_reaction_map_repair_sql();
+        assert!(reactions.contains("NOT s.local"));
+        assert!(reactions.contains("remote_reactions"));
+        assert!(reactions.contains("remote_reaction_emojis"));
+        assert!(reactions.contains("@.:"));
+        assert!(reactions.contains("domain_pause"));
+        assert!(reactions.contains("remote_counts_at"));
+        assert!(reactions.contains("s.id < $1"));
+        assert!(reactions.contains("LIMIT $2"));
+
         let links = link_preview_urls_needing_federation_sql();
         assert!(links.contains("card->>'image'"));
         assert!(links.contains("card->>'favicon'"));
@@ -2504,6 +2635,133 @@ mod tests {
         assert!(
             again.content_emoji_cursor.is_none(),
             "the query stops selecting a status whose tokens are resolved"
+        );
+    }
+
+    #[sqlx::test(migrations = "../store/migrations")]
+    async fn reaction_map_repair_query_selects_only_legacy_or_missing_rows(pool: sqlx::PgPool) {
+        use nodus_server_store::accounts::RemoteAccount;
+        use nodus_server_store::statuses::{self, NewRemoteStatus};
+
+        let tag = Id::new().to_string().to_lowercase();
+        let account = accounts::upsert_remote(
+            &pool,
+            &RemoteAccount {
+                uri: &format!("https://misskey.test/users/map{tag}"),
+                username: &format!("map{tag}"),
+                domain: "misskey.test",
+                display_name: "Map",
+                note: "",
+                avatar_url: None,
+                header_url: None,
+                inbox_url: None,
+                shared_inbox_url: None,
+                public_key_pem: None,
+                locked: false,
+                bot: false,
+            },
+        )
+        .await
+        .expect("seed remote author");
+        let seed = |id: String, reactions: serde_json::Value, emojis: serde_json::Value| {
+            let pool = pool.clone();
+            let account_id = account.id.clone();
+            async move {
+                let uri = format!("https://misskey.test/notes/{id}");
+                statuses::upsert_remote(
+                    &pool,
+                    &NewRemoteStatus {
+                        id: &id,
+                        account_id: &account_id,
+                        uri: &uri,
+                        content: "reaction map",
+                        content_html: "<p>reaction map</p>",
+                        spoiler_text: "",
+                        sensitive: false,
+                        visibility: "public",
+                        in_reply_to_id: None,
+                        in_reply_to_account_id: None,
+                        created_at: Utc::now(),
+                        language: None,
+                    },
+                )
+                .await
+                .expect("seed remote note");
+                sqlx::query(
+                    "UPDATE status SET remote_reactions = $2, remote_reaction_emojis = $3, \
+                            remote_counts_at = NULL WHERE id = $1",
+                )
+                .bind(&id)
+                .bind(reactions)
+                .bind(emojis)
+                .execute(&pool)
+                .await
+                .expect("seed reaction map");
+                id
+            }
+        };
+        let legacy = seed(
+            format!("legacy{tag}"),
+            serde_json::json!({ ":blob@.:": 3 }),
+            serde_json::json!({}),
+        )
+        .await;
+        let missing = seed(
+            format!("missing{tag}"),
+            serde_json::json!({ ":blob@misskey.test:": 4 }),
+            serde_json::json!({}),
+        )
+        .await;
+        let complete = seed(
+            format!("complete{tag}"),
+            serde_json::json!({ ":blob@misskey.test:": 4 }),
+            serde_json::json!({ "blob@misskey.test": "https://cdn.misskey.test/blob.webp" }),
+        )
+        .await;
+        let fresh = seed(
+            format!("fresh{tag}"),
+            serde_json::json!({ ":blob@.:": 3 }),
+            serde_json::json!({}),
+        )
+        .await;
+        sqlx::query("UPDATE status SET remote_counts_at = now() WHERE id = $1")
+            .bind(&fresh)
+            .execute(&pool)
+            .await
+            .expect("stamp fresh read");
+
+        let sql = statuses_needing_reaction_map_repair_sql();
+        let selected: Vec<(String, String)> = sqlx::query_as(&sql)
+            .bind(Option::<String>::None)
+            .bind(INCREMENTAL_REACTION_MAP_BATCH)
+            .fetch_all(&pool)
+            .await
+            .expect("list reaction maps needing repair");
+        let selected: Vec<&str> = selected.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(selected.contains(&legacy.as_str()), "{selected:?}");
+        assert!(selected.contains(&missing.as_str()), "{selected:?}");
+        assert!(!selected.contains(&complete.as_str()), "{selected:?}");
+        assert!(
+            !selected.contains(&fresh.as_str()),
+            "a row read inside the retry window is not polled hot: {selected:?}"
+        );
+
+        for id in [&legacy, &missing] {
+            sqlx::query("UPDATE status SET remote_counts_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("stamp repaired read");
+        }
+        let remaining: Vec<(String, String)> = sqlx::query_as(&sql)
+            .bind(Option::<String>::None)
+            .bind(INCREMENTAL_REACTION_MAP_BATCH)
+            .fetch_all(&pool)
+            .await
+            .expect("list reaction maps after refresh");
+        assert!(
+            remaining.is_empty(),
+            "freshly refreshed rows wait out the retry window: {remaining:?}"
         );
     }
 }

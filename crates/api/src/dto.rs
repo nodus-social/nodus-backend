@@ -643,7 +643,6 @@ impl MediaAttachmentDto {
     #[must_use]
     pub fn kind_name(content_type: &str) -> &'static str {
         match content_type {
-            "image/gif" => "gifv",
             "video/mp4" | "video/webm" | "video/quicktime" | "video/ogg" => "video",
             "audio/mpeg" | "audio/ogg" | "audio/wav" => "audio",
             content_type if content_type.starts_with("image/") => "image",
@@ -1091,6 +1090,17 @@ mod tests {
                 "remote_url = {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn gifs_and_animated_webp_publish_as_images_while_video_stays_video() {
+        assert_eq!(MediaAttachmentDto::kind_name("image/gif"), "image");
+        assert_eq!(MediaAttachmentDto::kind_name("image/webp"), "image");
+        assert_eq!(MediaAttachmentDto::kind_name("image/png"), "image");
+        assert_eq!(MediaAttachmentDto::kind_name("video/mp4"), "video");
+        assert_eq!(MediaAttachmentDto::kind_name("video/webm"), "video");
+        assert_eq!(MediaAttachmentDto::kind_name("audio/mpeg"), "audio");
+        assert_eq!(MediaAttachmentDto::kind_name("application/pdf"), "unknown");
     }
 
     #[test]

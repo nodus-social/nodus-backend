@@ -199,40 +199,15 @@ pub(crate) async fn refresh_metadata_within(
     Ok(account)
 }
 
-/// Rate-limit window for recovery walks triggered when a reader paginates past the stored
-/// rows of a remote account whose earlier backfill stopped short of `remote_statuses_count`.
-const RECOVERY_TTL: StdDuration = StdDuration::from_secs(5 * 60);
-
-static RECOVERY_RECENT: LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn recovery_allowed(account_id: &str) -> bool {
-    let Ok(mut guard) = RECOVERY_RECENT.lock() else {
-        return false;
-    };
-    if guard.len() > 4096 {
-        guard.retain(|_, at| at.elapsed() < RECOVERY_TTL);
-    }
-    if guard
-        .get(account_id)
-        .is_some_and(|at| at.elapsed() < RECOVERY_TTL)
-    {
-        return false;
-    }
-    guard.insert(account_id.to_owned(), std::time::Instant::now());
-    true
-}
-
 /// The remote work one profile page needs before it reads local rows.
 ///
 /// Profile metadata is still read inline on the very first load so the account has a
-/// name and counters to answer with. History never blocks the read: when the outbox walk
-/// is due, one bounded background task reads a single outbox page, persists
-/// `remote_outbox_next` and stops. It does not reschedule itself, so one profile view
-/// cannot drain an entire remote history; later explicit older-page requests continue
-/// from the saved cursor. The page the caller gets is always what is stored now;
-/// `profile_backfill_pending` says whether background work is due or in progress.
+/// name and counters to answer with. History is loaded on demand, never speculatively:
+/// an ordinary page read schedules no background outbox or recovery walk. The first page
+/// of a remote account with nothing stored yet fetches only the rows that page needs and
+/// leaves the rest of the history on `remote_outbox_next`; later explicit older-page
+/// cursor requests continue from that cursor when they need more rows. Every page is
+/// sorted canonically from what is stored.
 pub(crate) async fn prepare_profile(
     state: &AppState,
     account: AccountRow,
@@ -240,50 +215,36 @@ pub(crate) async fn prepare_profile(
     sort: ProfileSort,
 ) -> ApiResult<AccountRow> {
     let account = refresh_metadata(state, account).await?;
+    let no_stored_statuses = account.domain.is_some()
+        && account.statuses_count == 0
+        && is_first_page(&params)
+        && nodus_server_store::statuses::latest_status_at(state.store().pool(), &account.id)
+            .await?
+            .is_none();
+    let account = if no_stored_statuses && outbox_can_continue(&account) {
+        // No stored row can answer the first page yet: fetch just this page's worth of
+        // rows synchronously instead of draining the account's history.
+        let want = PageSize::default_max(params.limit).get();
+        walk_outbox_step(state, &account, want).await?
+    } else {
+        account
+    };
     if account.domain.is_some() && matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
         // Popularity order asks the origin for the counters the order claims to use
         // before sorting. Unscored rows stay out of the claimed order until a later read
         // finishes scoring them.
         crate::remote_counts::refresh_account_scores(state, &account.id, sort, 8).await;
     }
-    let explicit_cursor =
-        params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
-    let needs_recovery = history_recovery_needed(&account) && recovery_allowed(&account.id);
-    // An explicit older-page read continues from `remote_outbox_next` synchronously in
-    // the profile/statuses handlers; scheduling a background run for the same cursor would
-    // race it for the single-flight gate and let the request return before the page it
-    // asked for.
-    let continued_by_request =
-        explicit_cursor && outbox_can_continue(&account) && !outbox_in_backoff(&account);
-    // A non-default order first page asks for different-order history on demand: one
-    // bounded background step runs while the stored rows answer the first paint.
-    let order_needs_history = sort != ProfileSort::Newest
-        && !explicit_cursor
-        && outbox_can_continue(&account)
-        && !outbox_in_backoff(&account);
-    if (outbox_pending(&account) && !continued_by_request) || needs_recovery || order_needs_history
-    {
-        let want = PageSize::default_max(params.limit).get();
-        let state = state.clone();
-        let account_id = account.id.clone();
-        tokio::spawn(async move {
-            outbox::run_background(&state, &account_id, want, needs_recovery).await;
-        });
-    }
     Ok(account)
 }
 
 /// Whether a profile or statuses read still has automatic remote work pending.
 ///
-/// True while the profile metadata or outbox walk is due, while a saved outbox/order
-/// cursor has remaining history, or while a failed walk waits to retry. Clients use this
-/// to keep their cursor and resume instead of treating a partial page as the end.
+/// Only a due profile metadata refresh is reported as pending. Remaining older history is
+/// loaded on demand by explicit cursor pages, so it must not make clients auto-poll or
+/// auto-drain a remote account's speculative history.
 pub(crate) fn profile_backfill_pending(account: &AccountRow) -> bool {
-    account.domain.is_some()
-        && (profile_due(account)
-            || outbox_pending(account)
-            || outbox_has_more(account)
-            || history_recovery_needed(account))
+    account.domain.is_some() && profile_due(account)
 }
 
 /// Whether a remote profile reports more history than is stored and its complete history
@@ -442,7 +403,17 @@ pub(crate) async fn walk_outbox_step(
         return Ok(current);
     }
     match outbox::walk_within_explicit(state, &current, want, &budget).await {
-        Ok(outcome) => Ok(outcome.account),
+        Ok(outcome) => {
+            if outcome.failed || outcome.truncated {
+                tracing::debug!(
+                    account = %current.id,
+                    failed = outcome.failed,
+                    truncated = outcome.truncated,
+                    "outbox step stopped early"
+                );
+            }
+            Ok(outcome.account)
+        }
         Err(error) => {
             tracing::warn!(
                 account = %current.id,

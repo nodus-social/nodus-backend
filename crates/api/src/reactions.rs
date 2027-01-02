@@ -47,6 +47,10 @@ pub async fn set(
         reaction.as_str(),
     )
     .await?;
+    // An emoji reaction is also a favourite: it sets `favourited`, counts in
+    // `favourites_count`, notifies the author once, and shows in the favourites shelf.
+    nodus_server_store::social::favourite(state.store().pool(), &auth.0.account.id, &status.id)
+        .await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status.id).await;
     crate::outbox::deliver_emoji_react(
         &state,
@@ -76,6 +80,8 @@ pub async fn remove(
     .ok()
     .and_then(|mut map| map.remove(&status.id));
     statuses::remove_reaction(state.store().pool(), &status.id, &auth.0.account.id).await?;
+    nodus_server_store::social::unfavourite(state.store().pool(), &auth.0.account.id, &status.id)
+        .await?;
     crate::federated_media::refresh_status_reaction_emoji_refs(&state, &status.id).await;
     if let Some(prev) = previous {
         crate::outbox::deliver_emoji_react(&state, &auth.0.account.id, &status, &prev, false).await;

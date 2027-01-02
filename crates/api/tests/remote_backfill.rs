@@ -742,27 +742,9 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
         assert_eq!(status.as_u16(), 200, "account read: {body}");
         assert_eq!(json_of(&body)["statuses_count"], 42);
 
-        // The first statuses read answers from storage and schedules the outbox walk in
-        // the background, whose failure is then reported by the next empty read: an empty
-        // page would read as "this account posted nothing" while it says it has 42.
-        let (status, headers, body) = send_with_headers(
-            &app,
-            "GET",
-            &format!("/api/v1/accounts/{id}/statuses"),
-            None,
-        )
-        .await;
-        assert_eq!(status.as_u16(), 200, "first statuses read: {body}");
-        assert_eq!(
-            header_value(&headers, "x-nodus-backfill"),
-            Some("pending"),
-            "the read reports that history is still coming"
-        );
-        wait_for_account(&store, &id, "a recorded outbox failure", |row| {
-            row.remote_outbox_failed && row.remote_outbox_next.is_some()
-        })
-        .await;
-
+        // With no stored post, the first statuses read fetches only what the page needs:
+        // the outbox walk fails inline and the empty page reports what could not be loaded
+        // instead of passing for an account that posted nothing.
         let (status, body) =
             send_anon(&app, "GET", &format!("/api/v1/accounts/{id}/statuses")).await;
         assert_eq!(status.as_u16(), 502, "statuses page: {body}");
@@ -770,12 +752,21 @@ async fn a_remote_profile_that_cannot_be_reached_reports_instead_of_showing_none
             body.contains("42"),
             "the message names what could not be loaded: {body}"
         );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            stored.remote_outbox_failed,
+            "the failed on-demand walk is recorded"
+        );
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_profile_load_backfills_one_outbox_page_and_the_cursor_continues_later() {
+async fn a_profile_load_fetches_only_its_page_and_the_cursor_continues_later() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let older = "https://origin.test/notes/2";
@@ -793,55 +784,17 @@ async fn a_profile_load_backfills_one_outbox_page_and_the_cursor_continues_later
         let (status, headers, body) = send_with_headers(
             &app,
             "GET",
-            &format!("/api/v1/accounts/{id}/statuses"),
-            None,
-        )
-        .await;
-        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
-        assert_eq!(
-            json_of(&body),
-            json!([]),
-            "the request returns stored rows without waiting for the outbox"
-        );
-        assert_eq!(
-            header_value(&headers, "x-nodus-backfill"),
-            Some("pending"),
-            "the read reports that background history work is still due"
-        );
-
-        // The background trigger reads the first page and stops, leaving page two on the
-        // durable cursor instead of draining the whole outbox.
-        wait_for_stored_statuses(pool, &id, 1).await;
-        wait_for_account(&store, &id, "the bounded walk to leave page two", |row| {
-            row.remote_outbox_next
-                .as_deref()
-                .is_some_and(|next| next.ends_with("/outbox/page2"))
-                && !row.remote_outbox_failed
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(
-            page_two_reads.load(Ordering::SeqCst),
-            0,
-            "one profile load must not continue past the first outbox page on its own"
-        );
-
-        // The stored first page is served with a cursor to the saved next outbox page.
-        let (status, headers, body) = send_with_headers(
-            &app,
-            "GET",
             &format!("/api/v1/accounts/{id}/statuses?limit=1"),
             None,
         )
         .await;
-        assert_eq!(status.as_u16(), 200, "statuses page with rows: {body}");
-        assert_eq!(
-            header_value(&headers, "x-nodus-backfill"),
-            Some("pending"),
-            "a saved outbox cursor still names remaining history, so the list is pending"
-        );
+        assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         let page = json_of(&body);
-        assert_eq!(page.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(
+            page.as_array().map(Vec::len),
+            Some(1),
+            "the first page fetches only the row it needs: {body}"
+        );
         assert_eq!(
             page[0]["uri"], "https://origin.test/notes/1/activity",
             "the wrapper records the Announce activity id: {page}"
@@ -854,6 +807,23 @@ async fn a_profile_load_backfills_one_outbox_page_and_the_cursor_continues_later
             page[0]["reblog"]["url"], first,
             "the wrapped note keeps its own URL: {page}"
         );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "remaining history is on demand, not auto-background work"
+        );
+        assert_eq!(
+            page_two_reads.load(Ordering::SeqCst),
+            0,
+            "a first page of one row must not continue to the next outbox page"
+        );
+        wait_for_account(&store, &id, "the bounded walk to leave page two", |row| {
+            row.remote_outbox_next
+                .as_deref()
+                .is_some_and(|next| next.ends_with("/outbox/page2"))
+                && !row.remote_outbox_failed
+        })
+        .await;
         let next_url = link_target(&headers).expect("a Link cursor for the older page");
         assert!(
             next_url.contains(&format!("/api/v1/accounts/{id}/statuses?max_id=")),
@@ -907,18 +877,29 @@ async fn a_cursor_page_walks_the_next_outbox_page_without_the_first_load_drainin
         )
         .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
-        assert_eq!(json_of(&body), json!([]));
-        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
-
-        // Only the first outbox page is read; page two stays untouched behind its gate.
-        wait_for_account(&store, &id, "the first page to be stored", |row| {
-            row.remote_outbox_next
+        let first = json_of(&body);
+        assert_eq!(
+            first.as_array().map(Vec::len),
+            Some(1),
+            "the first page fetches only its own row: {body}"
+        );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "remaining history is on demand, not automatic pending work"
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            stored
+                .remote_outbox_next
                 .as_deref()
-                .is_some_and(|next| next.ends_with("/outbox/page2"))
-        })
-        .await;
-        wait_for_stored_statuses(pool, &id, 1).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+                .is_some_and(|next| next.ends_with("/outbox/page2")),
+            "the walk leaves page two on the durable cursor"
+        );
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
             0,
@@ -935,8 +916,8 @@ async fn a_cursor_page_walks_the_next_outbox_page_without_the_first_load_drainin
         assert_eq!(status.as_u16(), 200, "first stored page: {body}");
         assert_eq!(
             header_value(&headers, "x-nodus-backfill"),
-            Some("pending"),
-            "the saved cursor still names older history even after the background step"
+            Some("complete"),
+            "a saved cursor is on demand, not automatic pending work"
         );
         let first_page = json_of(&body);
         assert_eq!(first_page.as_array().map(Vec::len), Some(1), "{body}");
@@ -995,19 +976,28 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         )
         .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
-        assert_eq!(json_of(&body), json!([]));
-        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
-
-        wait_for_stored_statuses(pool, &id, 1).await;
-        wait_for_account(&store, &id, "the fallback walk to end", |row| {
-            row.remote_outbox_next.is_none() && !row.remote_outbox_failed
-        })
-        .await;
+        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("complete"));
+        let page = json_of(&body);
+        assert_eq!(
+            page.as_array().map(Vec::len),
+            Some(1),
+            "the fallback page's status comes back with the first page: {body}"
+        );
+        assert_eq!(
+            page[0]["url"], "https://origin.test/notes/1/activity",
+            "the embedded Announce stores its activity URL: {page}"
+        );
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
             1,
             "a first page that stored nothing walks one fallback page"
         );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(stored.remote_outbox_next.is_none() && !stored.remote_outbox_failed);
 
         let (status, headers, body) = send_with_headers(
             &app,
@@ -1018,16 +1008,7 @@ async fn an_outbox_page_that_stores_nothing_falls_back_once_to_the_next_page() {
         .await;
         assert_eq!(status.as_u16(), 200, "fallback statuses page: {body}");
         assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("complete"));
-        let page = json_of(&body);
-        assert_eq!(
-            page.as_array().map(Vec::len),
-            Some(1),
-            "the fallback page's status: {body}"
-        );
-        assert_eq!(
-            page[0]["url"], "https://origin.test/notes/1/activity",
-            "the embedded Announce stores its activity URL: {page}"
-        );
+        assert_eq!(json_of(&body).as_array().map(Vec::len), Some(1), "{body}");
     })
     .await;
 }
@@ -1101,16 +1082,20 @@ async fn a_full_outbound_budget_serves_stored_profile_and_empty_posts_without_pe
         .await;
         assert_eq!(status.as_u16(), 200, "statuses page: {body}");
         assert_eq!(json_of(&body), json!([]));
-        assert_eq!(header_value(&headers, "x-nodus-backfill"), Some("pending"));
-        wait_for_account(&store, &id, "the denied outbox walk to record", |row| {
-            row.remote_outbox_at.is_some()
-        })
-        .await;
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "a denied on-demand walk does not leave automatic pending work"
+        );
         let stored = store
             .account(&id)
             .await
             .expect("read account")
             .expect("row");
+        assert!(
+            stored.remote_outbox_at.is_some(),
+            "the denied on-demand walk records its attempt"
+        );
         assert!(
             !stored.remote_outbox_failed,
             "a budget refusal must not mark the outbox failed"
@@ -1155,29 +1140,36 @@ async fn a_profile_page_reports_pending_for_one_bounded_outbox_step_then_paginat
         .await;
         assert_eq!(status.as_u16(), 200, "profile page: {body}");
         let page = json_of(&body);
-        assert_eq!(page["statuses"], json!([]));
         assert_eq!(
-            page["backfill_pending"], true,
-            "the profile page reports the outbox work still pending: {page}"
+            page["statuses"].as_array().map(Vec::len),
+            Some(1),
+            "the first page fetches only its own row: {page}"
+        );
+        assert_eq!(page["statuses"][0]["reblog"]["url"], first, "{page}");
+        assert_eq!(
+            page["backfill_pending"], false,
+            "remaining history does not make clients auto-poll: {page}"
         );
         assert_eq!(
             page["account"]["statuses_count"], 1_006,
             "profile metadata was still read inline on the first load"
         );
-
-        wait_for_stored_statuses(pool, &id, 1).await;
-        wait_for_account(&store, &id, "the bounded walk to leave page two", |row| {
-            row.remote_outbox_next
-                .as_deref()
-                .is_some_and(|next| next.ends_with("/outbox/page2"))
-                && !row.remote_outbox_failed
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
             page_two_reads.load(Ordering::SeqCst),
             0,
-            "the profile page load did not drain the outbox"
+            "the first page of one row does not touch the gated next page"
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            stored
+                .remote_outbox_next
+                .as_deref()
+                .is_some_and(|next| next.ends_with("/outbox/page2")),
+            "the walk leaves page two on the durable cursor"
         );
         release_page_two.notify_one();
 
@@ -1190,7 +1182,7 @@ async fn a_profile_page_reports_pending_for_one_bounded_outbox_step_then_paginat
         .await;
         assert_eq!(status.as_u16(), 200, "profile page first page: {body}");
         let page = json_of(&body);
-        assert_eq!(page["backfill_pending"], true, "{page}");
+        assert_eq!(page["backfill_pending"], false, "{page}");
         assert_eq!(page["statuses"].as_array().map(Vec::len), Some(1), "{page}");
         assert_eq!(page["statuses"][0]["reblog"]["url"], first, "{page}");
         let cursor = page["page"]["next"]
@@ -1224,7 +1216,7 @@ async fn a_profile_page_reports_pending_for_one_bounded_outbox_step_then_paginat
 }
 
 #[tokio::test]
-async fn a_background_outbox_fill_does_not_stream_per_row_live_updates() {
+async fn an_on_demand_outbox_fill_does_not_stream_per_row_live_updates() {
     allow_peer();
     let first = "https://origin.test/notes/1";
     let (base, _page_two_reads) =
@@ -1248,7 +1240,7 @@ async fn a_background_outbox_fill_does_not_stream_per_row_live_updates() {
         let opening = next_chunk(&mut body, Duration::from_secs(2), "opening comment").await;
         assert!(opening.starts_with(':'), "got {opening:?}");
 
-        // The viewer opens the profile; the read returns [] and schedules one bounded step.
+        // The viewer opens the profile; the first page fills on demand synchronously.
         let (status, _, response_body) = send_with_headers(
             &app,
             "GET",
@@ -1257,13 +1249,20 @@ async fn a_background_outbox_fill_does_not_stream_per_row_live_updates() {
         )
         .await;
         assert_eq!(status.as_u16(), 200, "statuses read: {response_body}");
-        assert_eq!(json_of(&response_body), json!([]));
-
-        wait_for_stored_statuses(pool, &id, 1).await;
-        wait_for_account(&store, &id, "the bounded outbox step to finish", |row| {
-            row.remote_outbox_at.is_some() && !row.remote_outbox_failed
-        })
-        .await;
+        assert_eq!(
+            json_of(&response_body).as_array().map(Vec::len),
+            Some(1),
+            "{response_body}"
+        );
+        let stored = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("row");
+        assert!(
+            stored.remote_outbox_at.is_some() && !stored.remote_outbox_failed,
+            "the on-demand fill recorded its walk"
+        );
 
         // Historical backfill rows must not be streamed as per-row update events into the
         // viewer's profile timeline; a refetch sees them through ordinary pagination.

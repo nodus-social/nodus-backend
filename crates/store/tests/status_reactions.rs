@@ -51,13 +51,17 @@ async fn seed_remote(pool: &PgPool) -> String {
 }
 
 async fn remote_note(pool: &PgPool, account_id: &str) -> String {
+    remote_note_uri(pool, account_id, "https://remote.test/notes/abc").await
+}
+
+async fn remote_note_uri(pool: &PgPool, account_id: &str, uri: &str) -> String {
     let id = Id::new().to_string();
     statuses::upsert_remote(
         pool,
         &NewRemoteStatus {
             id: &id,
             account_id,
-            uri: "https://remote.test/notes/abc",
+            uri,
             content: "hi",
             content_html: "<p>hi</p>",
             spoiler_text: "",
@@ -410,4 +414,89 @@ async fn legacy_misskey_reaction_keys_are_normalized_by_migration_and_read(pool:
             .collect::<Vec<_>>(),
         vec!["bare_emoji@remote.test", "blob_uooo@remote.test"]
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn repair_migration_clears_freshness_for_legacy_and_incomplete_reaction_maps(pool: PgPool) {
+    let author = seed_remote(&pool).await;
+    let legacy = remote_note_uri(&pool, &author, "https://remote.test/notes/legacy").await;
+    let missing_emoji =
+        remote_note_uri(&pool, &author, "https://remote.test/notes/missing-emoji").await;
+    let complete = remote_note_uri(&pool, &author, "https://remote.test/notes/complete").await;
+    let unicode_only = remote_note_uri(&pool, &author, "https://remote.test/notes/unicode").await;
+
+    let save = |status: String, reactions: &[(&str, i64)], emojis: Option<&[(&str, &str)]>| {
+        let pool = pool.clone();
+        let reactions = reactions
+            .iter()
+            .map(|(key, count)| ((*key).to_owned(), *count))
+            .collect();
+        let reaction_emojis = emojis.map(|entries| {
+            entries
+                .iter()
+                .map(|(key, url)| ((*key).to_owned(), (*url).to_owned()))
+                .collect()
+        });
+        async move {
+            let saved = remote_counts::save(
+                &pool,
+                &status,
+                &RemoteStatusCounts {
+                    favourites_count: Some(20),
+                    reblogs_count: None,
+                    replies_count: None,
+                    reactions: Some(reactions),
+                    reaction_emojis,
+                },
+            )
+            .await
+            .expect("save counts")
+            .expect("remote status");
+            assert!(saved.remote_counts_at.is_some());
+        }
+    };
+    save(legacy.clone(), &[(":blob@.:", 3)], None).await;
+    save(missing_emoji.clone(), &[(":blob@remote.test:", 3)], None).await;
+    save(
+        complete.clone(),
+        &[(":blob@remote.test:", 3)],
+        Some(&[("blob@remote.test", "https://social.test/media/blob")]),
+    )
+    .await;
+    save(unicode_only.clone(), &[("❤", 3)], None).await;
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/0110_repair_legacy_reaction_maps.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("run reaction map repair migration");
+
+    for (status, label) in [
+        (&legacy, "legacy @. reaction"),
+        (&missing_emoji, "missing reaction emoji token"),
+    ] {
+        let row = statuses::by_id(&pool, status)
+            .await
+            .expect("read status")
+            .expect("status exists");
+        assert!(
+            row.remote_counts_at.is_none(),
+            "{label} must be refreshed on the next read"
+        );
+        assert!(!row.remote_counts_failed);
+    }
+    for (status, label) in [
+        (&complete, "complete emoji map"),
+        (&unicode_only, "unicode only"),
+    ] {
+        let row = statuses::by_id(&pool, status)
+            .await
+            .expect("read status")
+            .expect("status exists");
+        assert!(
+            row.remote_counts_at.is_some(),
+            "{label} must not be cleared"
+        );
+    }
 }
