@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use nodus_server_core::limits::BIG_ACCOUNT_THRESHOLD;
 use nodus_server_core::pagination::{PageOrder, PageParams, PageSize};
-use nodus_server_core::{Id, Visibility};
+use nodus_server_core::Visibility;
 use nodus_server_media::cluster::{placement, Member};
 use nodus_server_store::invalidate::{InvalidationKey, InvalidationKind};
 use nodus_server_store::statuses::{self, StatusPage, StatusRow};
@@ -803,52 +803,64 @@ async fn cached_page(
 
     let size = PageSize::default_max(params.limit);
     let limit = usize::try_from(size.get()).unwrap_or(usize::from(u16::MAX));
-    let max_id = params.max_id.map(|id| id.to_string());
-    let lower = params.lower_bound().map(|id| id.to_string());
-    // The set is newest first. Cursors are id comparisons, the same ones the SQL page
-    // makes, so a client can page with the ids it already holds.
-    let mut ordered: Vec<String> = ids
-        .into_iter()
-        .filter(|id| {
-            max_id.as_deref().is_none_or(|bound| id.as_str() < bound)
-                && lower.as_deref().is_none_or(|bound| id.as_str() > bound)
-        })
-        .collect();
-    if ordered.is_empty() {
+    // The cache is a candidate set; the canonical order is the same `(created_at, id)`
+    // descending order the SQL page uses. Hydrate the cached window, then apply the cursor
+    // using the bound status's key rather than comparing id strings.
+    let rows = statuses::home_rows(pool, account_id, &ids).await?;
+    if rows.is_empty() {
         return Ok(None);
     }
+    let max_key = match params.max_id.as_ref() {
+        Some(bound) => match cursor_status_key(pool, &bound.to_string()).await {
+            Some(key) => Some(key),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let lower_key = match params.lower_bound().as_ref() {
+        Some(bound) => match cursor_status_key(pool, &bound.to_string()).await {
+            Some(key) => Some(key),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let mut items: Vec<StatusRow> = rows
+        .into_iter()
+        .filter(|row| {
+            max_key
+                .as_ref()
+                .is_none_or(|(at, id)| (&row.created_at, &row.id) < (at, id))
+                && lower_key
+                    .as_ref()
+                    .is_none_or(|(at, id)| (&row.created_at, &row.id) > (at, id))
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
     if params.order() == PageOrder::OldestFirst {
-        ordered.reverse();
+        items.reverse();
     }
+    if items.len() > limit {
+        items.truncate(limit);
+        let next_max_id = items.last().map(|row| row.id.clone());
+        return Ok(Some(StatusPage { items, next_max_id }));
+    }
+    // The set narrowed the page but did not fill it: read the SQL window under the same
+    // cursors and merge, preserving the canonical order.
+    let sql = statuses::home_page(pool, account_id, params).await?;
+    Ok(Some(topup::merge(items, sql, size, params.order())))
+}
 
-    // Hidden ids shorten a page: the entry is dropped here, not necessarily from the set
-    // yet (a delete whose invalidation was lost still must not serve the post). Widen the
-    // window until the page is full or the set is exhausted, so a client never sees a short
-    // page with no cursor to continue from.
-    let mut take = (limit + 1).min(ordered.len());
-    loop {
-        let wanted = &ordered[..take];
-        let rows = statuses::home_rows(pool, account_id, wanted).await?;
-        let mut by_id: HashMap<String, StatusRow> =
-            rows.into_iter().map(|row| (row.id.clone(), row)).collect();
-        let mut items: Vec<StatusRow> = wanted
-            .iter()
-            .filter_map(|id| by_id.remove(id.as_str()))
-            .collect();
-        if items.len() > limit {
-            // Same rule as `statuses::finish`: one extra row is what says "there is more".
-            items.truncate(limit);
-            let next_max_id = items.last().map(|row| row.id.clone());
-            return Ok(Some(StatusPage { items, next_max_id }));
-        }
-        if take == ordered.len() {
-            // The set is exhausted and still short of a page: it narrows the timeline,
-            // it does not define it. Read the missing window under the same cursors and
-            // merge, so the hot path above — a set that fills the page — gains no query.
-            let sql = statuses::home_page(pool, account_id, params).await?;
-            return Ok(Some(topup::merge(items, sql, size, params.order())));
-        }
-        take = (take * 2).min(ordered.len());
+async fn cursor_status_key(
+    pool: &PgPool,
+    bound: &str,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    match statuses::by_id(pool, bound).await {
+        Ok(Some(row)) => Some((row.created_at, row.id)),
+        _ => None,
     }
 }
 
@@ -871,10 +883,11 @@ pub async fn fan_out(state: &AppState, row: &StatusRow) {
     if is_self_reblog(pool, row).await {
         return;
     }
-    let Some(score) = score_of(&row.id) else {
-        tracing::warn!(status = %row.id, "status id has no timestamp; home fan-out skipped");
+    let score = row.created_at.timestamp_millis();
+    if score <= 0 {
+        tracing::warn!(status = %row.id, "status has no usable timestamp; home fan-out skipped");
         return;
-    };
+    }
     let deadline = Instant::now() + FANOUT_BUDGET;
 
     // The author's own entry exists even when the fan-out cut-off excludes followers.
@@ -1088,13 +1101,6 @@ fn parse_home_keys(payload: &str) -> Vec<InvalidationKey> {
             Vec::new()
         }
     }
-}
-
-/// The score a status id sorts by: its ULID timestamp in milliseconds.
-fn score_of(status_id: &str) -> Option<i64> {
-    Id::from_str(status_id)
-        .ok()
-        .and_then(|id| i64::try_from(id.timestamp_ms()).ok())
 }
 
 /// Whether `row` is a boost of one of the author's own statuses.

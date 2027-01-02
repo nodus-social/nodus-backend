@@ -216,8 +216,18 @@ async fn hydration_keeps_order_with(store: &Store, state: &AppState, home: &Arc<
         expected,
         "the scripted cache holds the scores we gave it"
     );
+    let canonical = [
+        ids[3].clone(),
+        ids[2].clone(),
+        ids[1].clone(),
+        ids[0].clone(),
+    ];
     let app = app(state, home);
-    assert_eq!(home_ids(&app, &reader_token).await, expected);
+    assert_eq!(
+        home_ids(&app, &reader_token).await,
+        canonical,
+        "the hydrated page stays in canonical (created_at, id) order regardless of scripted cache scores"
+    );
 }
 
 #[tokio::test]

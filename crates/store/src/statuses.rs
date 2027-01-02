@@ -1254,6 +1254,22 @@ fn hidden_boost_target_predicate(viewer_expr: &str, public_gate: bool) -> String
 /// including for boost wrappers whose original author the reader blocked. The predicate
 /// lives here rather than in the handler so every public reader gets it, and so a handler
 /// that forgets to pass a viewer is a compile error instead of a leak.
+/// Upper keyset bound for a status-id cursor in canonical `(created_at, id)` order.
+fn page_upper_bound_sql(param: &str) -> String {
+    format!(
+        "({param}::text IS NULL OR (s.created_at, s.id) < \
+          (SELECT c.created_at, c.id FROM status c WHERE c.id = {param}))"
+    )
+}
+
+/// Lower keyset bound for a status-id cursor in canonical `(created_at, id)` order.
+fn page_lower_bound_sql(param: &str) -> String {
+    format!(
+        "({param}::text IS NULL OR (s.created_at, s.id) > \
+          (SELECT c.created_at, c.id FROM status c WHERE c.id = {param}))"
+    )
+}
+
 pub async fn public_page(
     pool: &PgPool,
     params: PageParams,
@@ -1264,6 +1280,8 @@ pub async fn public_page(
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
     let boost_target_visible = hidden_boost_target_predicate("$5", true);
+    let upper = page_upper_bound_sql("$1");
+    let lower = page_lower_bound_sql("$2");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1286,10 +1304,10 @@ pub async fn public_page(
                              AND rel.target_account_id = s.account_id \
                              AND rel.kind IN ('block', 'mute'))) \
            AND ($5::text IS NULL OR {boost_target_visible}) \
-           AND ($1::text IS NULL OR s.id < $1) \
-           AND ($2::text IS NULL OR s.id > $2) \
+           AND {upper} \
+           AND {lower} \
            AND (NOT $3 OR s.local) \
-         ORDER BY s.id {order} LIMIT $4"
+         ORDER BY s.created_at {order}, s.id {order} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(max_id)
@@ -1315,6 +1333,8 @@ pub async fn account_page(
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let upper = page_upper_bound_sql("$2");
+    let lower = page_lower_bound_sql("$3");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -1331,9 +1351,9 @@ pub async fn account_page(
                            WHERE a.id = s.account_id \
                              AND m.action = 'suspend' \
                              AND (m.expires_at IS NULL OR m.expires_at > now())) \
-           AND ($2::text IS NULL OR s.id < $2) \
-           AND ($3::text IS NULL OR s.id > $3) \
-         ORDER BY s.id {order} LIMIT $4"
+           AND {upper} \
+           AND {lower} \
+         ORDER BY s.created_at {order}, s.id {order} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -1580,13 +1600,12 @@ pub async fn account_statuses_page(
             page_bounds(params)
         };
         let order_by = if filters.pinned && sort == ProfileSort::Newest {
-            "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.id DESC"
+            "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.created_at DESC, s.id DESC".to_owned()
         } else {
-            match order {
-                "ASC" => "s.id ASC",
-                _ => "s.id DESC",
-            }
+            format!("s.created_at {order}, s.id {order}")
         };
+        let upper = page_upper_bound_sql("$2");
+        let lower = page_lower_bound_sql("$3");
         let group_visible = crate::groups::status_group_visible_clause("s", "$10::text");
         let sql = format!(
             "SELECT {STATUS_COLUMNS} FROM status s \
@@ -1601,8 +1620,8 @@ pub async fn account_statuses_page(
                AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                                AND m.action = 'suspend' \
                                AND (m.expires_at IS NULL OR m.expires_at > now())) \
-               AND ($2::text IS NULL OR s.id < $2) \
-               AND ($3::text IS NULL OR s.id > $3) \
+               AND {upper} \
+               AND {lower} \
                AND (NOT $5 OR s.in_reply_to_id IS NULL) \
                AND (NOT $6 OR s.in_reply_to_id IS NOT NULL) \
                AND (NOT $7 OR s.reblog_of_id IS NULL) \
@@ -1635,10 +1654,10 @@ pub async fn account_statuses_page(
     let off = offset.unwrap_or(0).min(MAX_PROFILE_OFFSET);
     let metric = rank_metric(sort);
     let order_by = match sort {
-        ProfileSort::Newest => "s.id DESC".to_owned(),
-        ProfileSort::Oldest => "s.id ASC".to_owned(),
+        ProfileSort::Newest => "s.created_at DESC, s.id DESC".to_owned(),
+        ProfileSort::Oldest => "s.created_at ASC, s.id ASC".to_owned(),
         ProfileSort::Liked | ProfileSort::Boosted => {
-            format!("({metric}) DESC, s.id DESC")
+            format!("({metric}) DESC, s.created_at DESC, s.id DESC")
         }
     };
     let scored_filter = if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
@@ -1737,14 +1756,15 @@ async fn ranked_account_statuses_page(
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
            AND (({metric}) IS NOT NULL OR a.domain IS NULL) \
            AND ($2::bigint IS NULL OR ({metric}) < $2 \
-                OR (({metric}) = $2 AND s.id < $3)) \
+                OR (({metric}) = $2 AND (s.created_at, s.id) < \
+                    (SELECT c.created_at, c.id FROM status c WHERE c.id = $3))) \
            AND (NOT $5 OR s.in_reply_to_id IS NULL) \
            AND (NOT $6 OR s.in_reply_to_id IS NOT NULL) \
            AND (NOT $7 OR s.reblog_of_id IS NULL) \
            AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m \
                            WHERE m.status_id = COALESCE(s.reblog_of_id, s.id))) \
            AND (NOT $9 OR s.pinned_at IS NOT NULL) \
-         ORDER BY ({metric}) DESC, s.id DESC LIMIT $4"
+         ORDER BY ({metric}) DESC, s.created_at DESC, s.id DESC LIMIT $4"
     );
     let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -1879,13 +1899,14 @@ async fn profile_rows(
                                WHERE d.account_id = $5 AND d.host = a.domain)) \
                AND (({metric}) IS NOT NULL OR a.domain IS NULL) \
                AND ($2::bigint IS NULL OR ({metric}) < $2 \
-                    OR (({metric}) = $2 AND s.id < $3)) \
+                    OR (({metric}) = $2 AND (s.created_at, s.id) < \
+                        (SELECT c.created_at, c.id FROM status c WHERE c.id = $3))) \
                AND (NOT $6 OR s.in_reply_to_id IS NULL) \
                AND (NOT $7 OR s.reblog_of_id IS NULL) \
                AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m WHERE m.status_id = s.id)) \
                AND (NOT $9 OR s.in_reply_to_id IS NOT NULL) \
                AND (NOT $10 OR s.pinned_at IS NOT NULL) \
-             ORDER BY ({metric}) DESC, s.id DESC LIMIT $4"
+             ORDER BY ({metric}) DESC, s.created_at DESC, s.id DESC LIMIT $4"
         );
         let mut rows = sqlx::query_as::<_, StatusRow>(&sql)
             .bind(account_id)
@@ -1929,12 +1950,14 @@ async fn profile_rows(
         page_bounds(params)
     };
     let order_by = if filters.pinned && sort == ProfileSort::Newest {
-        "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.id DESC"
+        "s.pin_rank ASC NULLS LAST, s.pinned_at DESC, s.created_at DESC, s.id DESC".to_owned()
     } else if order == "ASC" {
-        "s.id ASC"
+        "s.created_at ASC, s.id ASC".to_owned()
     } else {
-        "s.id DESC"
+        "s.created_at DESC, s.id DESC".to_owned()
     };
+    let upper = page_upper_bound_sql("$2");
+    let lower = page_lower_bound_sql("$3");
     let group_visible = crate::groups::status_group_visible_clause("s", "$5::text");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
@@ -1959,8 +1982,8 @@ async fn profile_rows(
            AND (NOT $8 OR EXISTS (SELECT 1 FROM media_attachment m WHERE m.status_id = s.id)) \
            AND (NOT $9 OR s.in_reply_to_id IS NOT NULL) \
            AND (NOT $10 OR s.pinned_at IS NOT NULL) \
-           AND ($2::text IS NULL OR s.id < $2) \
-           AND ($3::text IS NULL OR s.id > $3) \
+           AND {upper} \
+           AND {lower} \
          ORDER BY {order_by} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
@@ -2004,8 +2027,9 @@ pub async fn export_page(
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
          WHERE s.account_id = $1 AND s.deleted_at IS NULL \
-           AND ($2::text IS NULL OR s.id < $2) \
-         ORDER BY s.id DESC LIMIT $3"
+           AND ($2::text IS NULL OR (s.created_at, s.id) < \
+                (SELECT c.created_at, c.id FROM status c WHERE c.id = $2)) \
+         ORDER BY s.created_at DESC, s.id DESC LIMIT $3"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -2029,6 +2053,8 @@ pub async fn home_page(
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$1");
     let boost_target_visible = hidden_boost_target_predicate("$1", false);
+    let upper = page_upper_bound_sql("$2");
+    let lower = page_lower_bound_sql("$3");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM timeline_entry e \
            JOIN status s ON s.id = e.status_id \
@@ -2050,8 +2076,8 @@ pub async fn home_page(
             AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                             AND m.action = 'suspend' \
                             AND (m.expires_at IS NULL OR m.expires_at > now())) \
-            AND ($2::text IS NULL OR s.id < $2) \
-            AND ($3::text IS NULL OR s.id > $3) \
+            AND {upper} \
+            AND {lower} \
          UNION \
          SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -2076,9 +2102,9 @@ pub async fn home_page(
             AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                             AND m.action = 'suspend' \
                             AND (m.expires_at IS NULL OR m.expires_at > now())) \
-            AND ($2::text IS NULL OR s.id < $2) \
-            AND ($3::text IS NULL OR s.id > $3) \
-         ORDER BY id {order} LIMIT $4"
+            AND {upper} \
+            AND {lower} \
+         ORDER BY created_at {order}, id {order} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -2115,6 +2141,8 @@ pub async fn list_page(
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "$1");
     let boost_target_visible = hidden_boost_target_predicate("$1", false);
+    let upper = page_upper_bound_sql("$3");
+    let lower = page_lower_bound_sql("$4");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -2140,9 +2168,9 @@ pub async fn list_page(
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                            AND m.action = 'suspend' \
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
-           AND ($3::text IS NULL OR s.id < $3) \
-           AND ($4::text IS NULL OR s.id > $4) \
-         ORDER BY s.id {order} LIMIT $5"
+           AND {upper} \
+           AND {lower} \
+         ORDER BY s.created_at {order}, s.id {order} LIMIT $5"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(account_id)
@@ -2168,6 +2196,8 @@ pub async fn tag_page(
     let size = PageSize::default_max(params.limit);
     let (max_id, lower_id, order) = page_bounds(params);
     let group_visible = crate::groups::status_group_visible_clause("s", "NULL::text");
+    let upper = page_upper_bound_sql("$2");
+    let lower = page_lower_bound_sql("$3");
     let sql = format!(
         "SELECT {STATUS_COLUMNS} FROM status s \
            JOIN account a ON a.id = s.account_id \
@@ -2185,9 +2215,9 @@ pub async fn tag_page(
            AND NOT EXISTS (SELECT 1 FROM remote_moderation m WHERE m.actor_uri = a.uri \
                            AND m.action IN ('silence', 'suspend') \
                            AND (m.expires_at IS NULL OR m.expires_at > now())) \
-           AND ($2::text IS NULL OR s.id < $2) \
-           AND ($3::text IS NULL OR s.id > $3) \
-         ORDER BY s.id {order} LIMIT $4"
+           AND {upper} \
+           AND {lower} \
+         ORDER BY s.created_at {order}, s.id {order} LIMIT $4"
     );
     let rows = sqlx::query_as::<_, StatusRow>(&sql)
         .bind(tag)
