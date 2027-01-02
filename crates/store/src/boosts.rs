@@ -36,13 +36,16 @@ pub async fn record_edge(
     boost_status_id: Option<&str>,
     activity_uri: Option<&str>,
     local: bool,
-    created_at: DateTime<Utc>,
+    created_at: Option<DateTime<Utc>>,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // When the source did not publish a boost time, use the boosted status's own source
+    // time instead of stamping a backfill wall-clock into historical ordering.
     let inserted = sqlx::query(
         "INSERT INTO status_boost \
              (status_id, account_id, boost_status_id, activity_uri, local, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+         VALUES ($1, $2, $3, $4, $5, \
+                 COALESCE($6, (SELECT created_at FROM status WHERE id = $1))) \
          ON CONFLICT (status_id, account_id) DO NOTHING",
     )
     .bind(status_id)
@@ -102,6 +105,10 @@ pub async fn remove_edge(
 }
 
 /// Returns boost edges for live statuses boosted by `account_id`, newest first.
+///
+/// The keyset cursor is a status id from the previous page; its own edge's
+/// `(created_at, status_id)` tuple is resolved for the same account so the filter matches
+/// the `ORDER BY sb.created_at DESC, sb.status_id DESC` ordering exactly.
 pub async fn boosted_statuses_of(
     pool: &PgPool,
     account_id: &str,
@@ -116,7 +123,11 @@ pub async fn boosted_statuses_of(
            JOIN status s ON s.id = sb.status_id \
           WHERE sb.account_id = $1 \
             AND s.deleted_at IS NULL \
-            AND ($2::text IS NULL OR sb.status_id < $2) \
+            AND ($2::text IS NULL OR (sb.created_at, sb.status_id) < ( \
+                SELECT cursor.created_at, cursor.status_id \
+                  FROM status_boost cursor \
+                 WHERE cursor.account_id = $1 AND cursor.status_id = $2 \
+            )) \
           ORDER BY sb.created_at DESC, sb.status_id DESC \
           LIMIT $3 OFFSET $4",
     )

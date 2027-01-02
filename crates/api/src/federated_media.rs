@@ -949,6 +949,8 @@ pub(crate) async fn clear_status_media_references(state: &AppState, status_id: &
 pub(crate) struct LandedReactionEmojiMap {
     pub landed: BTreeMap<String, String>,
     pub pending: BTreeMap<String, String>,
+    /// Whether `landed` differs from the map that was stored before this read.
+    pub changed: bool,
 }
 
 /// Resolves freshly read reaction emoji URLs against what is already stored without any
@@ -1001,7 +1003,20 @@ pub(crate) async fn land_reaction_emoji_map(
             landed.insert(key.clone(), raw.to_owned());
         }
     }
-    LandedReactionEmojiMap { landed, pending }
+    let changed = match previous_map {
+        Some(map) => {
+            map.len() != landed.len()
+                || landed.iter().any(|(key, value)| {
+                    map.get(key).and_then(Value::as_str) != Some(value.as_str())
+                })
+        }
+        None => !landed.is_empty(),
+    };
+    LandedReactionEmojiMap {
+        landed,
+        pending,
+        changed,
+    }
 }
 
 /// Spawns the background hop that fetches and rewrites external custom reaction emoji URLs
@@ -1058,6 +1073,9 @@ pub(crate) fn spawn_reaction_emoji_federation(
             .await;
         }
         refresh_status_reaction_emoji_refs(&state, &status_id).await;
+        if changed {
+            notify_status_changed(&state, &status_id).await;
+        }
     });
 }
 
@@ -1158,7 +1176,7 @@ pub(crate) async fn federate_status_emoji_urls(
 
 /// Tells live clients / home readers that a stored status's presentation changed (for
 /// example its emoji URLs were federated and are now renderable locally).
-async fn notify_status_changed(state: &AppState, status_id: &str) {
+pub(crate) async fn notify_status_changed(state: &AppState, status_id: &str) {
     let pool = state.store().pool();
     let Ok(Some(status)) = nodus_server_store::statuses::by_id(pool, status_id).await else {
         return;

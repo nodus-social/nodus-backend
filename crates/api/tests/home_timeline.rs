@@ -548,3 +548,84 @@ async fn the_empty_set_and_big_account_take_sql_with(
         "a reader who follows a big account still takes the sql page"
     );
 }
+
+#[tokio::test]
+async fn a_live_boost_without_a_source_time_is_not_skipped_by_the_home_cache() {
+    run_home_db_test(memory_caches(1), |store, state, home| async move {
+        let pool = store.pool();
+        let author = create_account(pool, "boost_author").await;
+        let booster = create_account(pool, "boost_booster").await;
+        let original = create_status(pool, &author, "original", "public", &[], &[]).await;
+        let boost_id = nodus_server_core::Id::deterministic(
+            "announce:https://remote.test/announce-without-published",
+            0,
+        )
+        .to_string();
+        let wrapper = nodus_server_store::statuses::reblog_with_id(
+            pool,
+            &booster,
+            &original,
+            &boost_id,
+            Some("https://remote.test/announce-without-published"),
+        )
+        .await
+        .expect("boost local status")
+        .expect("public status is boostable");
+        assert!(
+            wrapper.created_at.timestamp_millis() > 0,
+            "missing source time falls back to insertion time, not 1970"
+        );
+        nodus_server_api::home::fan_out(&state, &wrapper).await;
+        let cached = home
+            .shard(&booster)
+            .range(&booster, home.cap())
+            .await
+            .expect("read cached home timeline");
+        assert!(
+            cached.contains(&wrapper.id),
+            "a live boost with a valid created_at must be pushed into the home cache: {cached:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn topping_up_a_short_set_orders_the_union_by_created_at_then_id() {
+    run_home_db_test(memory_caches(1), |store, state, home| async move {
+        let pool = store.pool();
+        let author = create_account(pool, "topup_author").await;
+        let reader = create_account(pool, "topup_reader").await;
+        follow(pool, &reader, &author).await;
+        let reader_token = create_token(pool, &reader, &["read"]).await;
+
+        let mut ids = Vec::new();
+        for index in 0..4 {
+            ids.push(
+                create_status(pool, &author, &format!("post {index}"), "public", &[], &[]).await,
+            );
+        }
+        ids.sort();
+        for (index, id) in ids.iter().enumerate() {
+            let day = 4 - index;
+            let at = chrono::DateTime::parse_from_rfc3339(&format!("2026-01-0{day}T00:00:00Z"))
+                .expect("timestamp")
+                .with_timezone(&chrono::Utc);
+            sqlx::query("UPDATE status SET created_at = $2 WHERE id = $1")
+                .bind(id)
+                .bind(at)
+                .execute(pool)
+                .await
+                .expect("set status created_at");
+        }
+        // Cache only the lexicographically largest id, which is the oldest by created_at;
+        // the top-up union must still come back in canonical created_at order.
+        home.push(&ids[3], 1, std::slice::from_ref(&reader)).await;
+        let app = app(&state, &home);
+        assert_eq!(
+            home_ids(&app, &reader_token).await,
+            ids,
+            "top-up union is canonical (created_at, id), not id-only order"
+        );
+    })
+    .await;
+}

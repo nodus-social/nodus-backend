@@ -186,11 +186,13 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_rfc3339_or_now(value: Option<&Value>) -> DateTime<Utc> {
+/// Parses an optional RFC 3339 source timestamp. `None` lets the store fall back to the
+/// boosted status's own time instead of stamping the backfill's wall-clock.
+fn parse_rfc3339(value: Option<&Value>) -> Option<DateTime<Utc>> {
     value
         .and_then(Value::as_str)
         .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
-        .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc))
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Parses a Misskey note URI of the shape `https://{host}/notes/{note_id}` into
@@ -227,7 +229,7 @@ fn extract_shares_url(doc: &Value) -> Option<String> {
 struct ParsedMisskeyRenote {
     entry_id: String,
     renote_uri: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Option<DateTime<Utc>>,
     username: String,
     domain: String,
     display_name: String,
@@ -268,7 +270,7 @@ fn parse_misskey_renote(
     let renote_uri = non_empty_str(item.get("uri"))
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .or_else(|| Some(format!("{origin}/notes/{entry_id}")));
-    let created_at = parse_rfc3339_or_now(item.get("createdAt"));
+    let created_at = parse_rfc3339(item.get("createdAt"));
     let display_name = non_empty_str(user.get("name")).unwrap_or_else(|| username.clone());
     let note = non_empty_str(user.get("description")).unwrap_or_default();
     let avatar_url = non_empty_str(user.get("avatarUrl")).filter(|s| s.starts_with("https://"));
@@ -621,7 +623,7 @@ async fn walk_misskey_background(
 struct BoostCollectionEntry {
     actor_uri: String,
     activity_uri: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Option<DateTime<Utc>>,
 }
 
 fn extract_boost_entries(doc: &Value, out: &mut Vec<BoostCollectionEntry>, max_items: usize) {
@@ -645,7 +647,7 @@ fn extract_boost_entries(doc: &Value, out: &mut Vec<BoostCollectionEntry>, max_i
                 BoostCollectionEntry {
                     actor_uri: actor_uri.to_owned(),
                     activity_uri: None,
-                    created_at: Utc::now(),
+                    created_at: None,
                 }
             }
             Value::Object(map) => {
@@ -659,7 +661,7 @@ fn extract_boost_entries(doc: &Value, out: &mut Vec<BoostCollectionEntry>, max_i
                 };
                 let activity_uri = non_empty_str(map.get("id"))
                     .filter(|uri| uri.starts_with("https://") || uri.starts_with("http://"));
-                let created_at = parse_rfc3339_or_now(map.get("published"));
+                let created_at = parse_rfc3339(map.get("published"));
                 BoostCollectionEntry {
                     actor_uri,
                     activity_uri,
@@ -1191,5 +1193,56 @@ mod tests {
         assert!(!should_diff_stop(false, 5));
         assert!(should_diff_stop(true, 0));
         assert!(!should_diff_stop(true, 1));
+    }
+
+    #[test]
+    fn missing_source_timestamps_are_left_unset_for_store_fallback() {
+        let mut entries = Vec::new();
+        extract_boost_entries(
+            &serde_json::json!({
+                "orderedItems": [
+                    {
+                        "actor": "https://remote.test/users/b",
+                        "id": "https://remote.test/announces/1"
+                    },
+                    "https://remote.test/users/c"
+                ]
+            }),
+            &mut entries,
+            10,
+        );
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].created_at.is_none());
+        assert!(entries[1].created_at.is_none());
+
+        let missing = parse_misskey_renote(
+            &serde_json::json!({
+                "id": "renote1",
+                "user": { "id": "u1", "username": "user", "host": null }
+            }),
+            "https://misskey.test",
+            "misskey.test",
+        )
+        .expect("renote parses without createdAt");
+        assert!(missing.created_at.is_none());
+
+        let dated = parse_misskey_renote(
+            &serde_json::json!({
+                "id": "renote2",
+                "createdAt": "2026-04-01T00:00:00Z",
+                "user": { "id": "u1", "username": "user", "host": null }
+            }),
+            "https://misskey.test",
+            "misskey.test",
+        )
+        .expect("dated renote parses");
+        assert_eq!(
+            dated.created_at,
+            Some(
+                DateTime::parse_from_rfc3339("2026-04-01T00:00:00Z")
+                    .expect("timestamp")
+                    .with_timezone(&Utc)
+            )
+        );
     }
 }

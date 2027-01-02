@@ -315,3 +315,62 @@ async fn misskey_default_reaction_emoji_urls_follow_stored_reaction_keys(pool: P
         "a deleted status drops its derived reaction emoji URL"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn misskey_content_emoji_urls_require_a_matching_token_on_that_host(pool: PgPool) {
+    let account = create_account(&pool, "content_emoji").await;
+    sqlx::query("UPDATE account SET domain = 'misskey.io', local = false WHERE id = $1")
+        .bind(&account)
+        .execute(&pool)
+        .await
+        .expect("make account remote");
+    let status = insert_status(&pool, &account).await;
+    sqlx::query(
+        "UPDATE status SET content = 'hello :blobcat: and :blob_cat:', \
+                spoiler_text = 'cw :spoiler_emoji:' WHERE id = $1",
+    )
+    .bind(&status)
+    .execute(&pool)
+    .await
+    .expect("set status text");
+    let wildcard_probe = insert_status(&pool, &account).await;
+    sqlx::query("UPDATE status SET content = ':onlyXunder:' WHERE id = $1")
+        .bind(&wildcard_probe)
+        .execute(&pool)
+        .await
+        .expect("set wildcard probe text");
+
+    assert_referenced(&pool, "https://misskey.io/emoji/blobcat.webp").await;
+    assert_referenced(&pool, "https://misskey.io/emoji/blob_cat.webp").await;
+    assert_referenced(&pool, "https://misskey.io/emoji/spoiler_emoji.webp").await;
+    assert!(
+        !url_referenced(&pool, "https://misskey.io/emoji/only_under.webp")
+            .await
+            .expect("lookup"),
+        "an underscore in a derived name is a literal token character, not a LIKE wildcard"
+    );
+    assert!(
+        !url_referenced(&pool, "https://misskey.io/emoji/absent_token.webp")
+            .await
+            .expect("lookup"),
+        "a token that appears in no status text stays refused"
+    );
+    assert!(
+        !url_referenced(&pool, "https://other.example/emoji/blobcat.webp")
+            .await
+            .expect("lookup"),
+        "the author account's domain must match the emoji URL host"
+    );
+
+    sqlx::query("UPDATE status SET deleted_at = now() WHERE id = $1")
+        .bind(&status)
+        .execute(&pool)
+        .await
+        .expect("delete status");
+    assert!(
+        !url_referenced(&pool, "https://misskey.io/emoji/blobcat.webp")
+            .await
+            .expect("lookup"),
+        "a deleted status drops its derived content emoji URL"
+    );
+}

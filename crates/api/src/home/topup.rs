@@ -16,7 +16,7 @@ use nodus_server_store::statuses::{StatusPage, StatusRow};
 /// `cached` keeps the order its scores gave it while it is the whole page, which is the
 /// contract `home_timeline.rs` pins: a scripted cache may order ids differently from their
 /// ULID timestamps. Once rows join from the database there are two sources, so the union
-/// is ordered by id — the same order `statuses::finish` would give an uncached page.
+/// is ordered by `(created_at, id)` — the same canonical order an uncached page uses.
 pub(crate) fn merge(
     mut cached: Vec<StatusRow>,
     sql: StatusPage,
@@ -33,8 +33,14 @@ pub(crate) fn merge(
     if !extras.is_empty() {
         cached.extend(extras);
         cached.sort_by(|left, right| match order {
-            PageOrder::NewestFirst => right.id.cmp(&left.id),
-            PageOrder::OldestFirst => left.id.cmp(&right.id),
+            PageOrder::NewestFirst => right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.id.cmp(&left.id)),
+            PageOrder::OldestFirst => left
+                .created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id)),
         });
     }
     let next_max_id = if cached.len() > limit {

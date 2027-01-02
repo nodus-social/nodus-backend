@@ -2032,7 +2032,7 @@ async fn boost_local(
     if !row.local {
         let published_at = published
             .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-            .map_or_else(chrono::Utc::now, |dt| dt.with_timezone(&chrono::Utc));
+            .map(|dt| dt.with_timezone(&chrono::Utc));
         nodus_server_store::boosts::record_edge(
             state.store().pool(),
             &row.id,
@@ -2184,10 +2184,15 @@ async fn ingest_note_document(
         Some(uri) => statuses::by_uri(state.store().pool(), uri).await?,
         None => None,
     };
-    let created_at = chrono::DateTime::parse_from_rfc3339(&note.published).map_or_else(
-        |_| chrono::Utc::now(),
-        |date| date.with_timezone(&chrono::Utc),
-    );
+    // Keep the stored timestamp usable even when a peer omits `published` or sends a bad
+    // future clock: the deterministic id places an unusable time at the epoch, and the row
+    // must not sort at 1970 or pin itself above newer posts because of that.
+    let now = chrono::Utc::now();
+    let created_at = chrono::DateTime::parse_from_rfc3339(&note.published)
+        .map(|date| date.with_timezone(&chrono::Utc))
+        .ok()
+        .filter(|at| *at <= now + chrono::Duration::days(1))
+        .unwrap_or(now);
     let quote = crate::quote::quote_uri(value);
     let (content, content_html) = note_content(&note, quote.as_deref());
     let spoiler_text = crate::html::escape_text(&note.summary);

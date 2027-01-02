@@ -153,7 +153,7 @@ pub async fn profile(
         only_replies: false,
         pinned: query.pinned,
     };
-    let (account, mut page) = match profile_target(&segment, &state.instance().domain) {
+    let (account, mut page, fill) = match profile_target(&segment, &state.instance().domain) {
         ProfileTarget::Id(id) => {
             let account = state
                 .store()
@@ -178,10 +178,10 @@ pub async fn profile(
                 viewer,
             )
             .await?;
-            let (account, page) =
+            let (account, page, fill) =
                 continue_older_profile_page(&state, account, page, params, filters, sort, viewer)
                     .await?;
-            finish_profile_page(&state, account, page, params, filters.pinned).await?
+            finish_profile_page(&state, account, page, params, filters.pinned, fill).await?
         }
         ProfileTarget::Handle { username, domain } => {
             // A remote handle refreshes before the snapshot so stored rows land in the page;
@@ -224,14 +224,17 @@ pub async fn profile(
                     segment.trim_start_matches('@')
                 )));
             }
-            let (account, page) =
+            let (account, page, fill) =
                 continue_older_profile_page(&state, account, page, params, filters, sort, viewer)
                     .await?;
-            finish_profile_page(&state, account, page, params, filters.pinned).await?
+            finish_profile_page(&state, account, page, params, filters.pinned, fill).await?
         }
     };
-    let pending = crate::backfill::order_backfill_pending(&state, &account, sort).await;
+    let mut pending = crate::backfill::order_backfill_pending(&state, &account, sort).await;
     crate::backfill::record_order_state(&state, &account, sort, pending).await;
+    if params.max_id.is_some() && page.items.is_empty() && fill.unresolved {
+        pending = true;
+    }
     if !filters.pinned && matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
         if page.items.is_empty() && page.next_max_id.is_none() {
             page.next_max_id = crate::backfill::resumable_cursor(&account, params);
@@ -306,18 +309,22 @@ async fn continue_older_profile_page(
     filters: ProfileFilters,
     sort: ProfileSort,
     viewer: Option<&str>,
-) -> ApiResult<(AccountRow, StatusPage)> {
+) -> ApiResult<(AccountRow, StatusPage, crate::backfill::OlderPageFill)> {
     let explicit_cursor =
         params.max_id.is_some() || params.min_id.is_some() || params.since_id.is_some();
-    if !explicit_cursor || !crate::backfill::outbox_can_continue(&account) {
-        return Ok((account, page));
+    if !explicit_cursor {
+        return Ok((account, page, crate::backfill::OlderPageFill::default()));
     }
     let want = PageSize::default_max(params.limit).get();
     let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
     if page.items.len() >= want_usize && page.next_max_id.is_some() {
-        return Ok((account, page));
+        return Ok((account, page, crate::backfill::OlderPageFill::default()));
     }
-    let account = crate::backfill::walk_outbox_step(state, &account, want).await?;
+    let (account, fill) =
+        crate::backfill::fill_older_profile_page(state, account, params, want).await?;
+    if !fill.ran {
+        return Ok((account, page, fill));
+    }
     if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
         crate::remote_counts::refresh_account_scores(state, &account.id, sort, 8).await;
     }
@@ -330,7 +337,7 @@ async fn continue_older_profile_page(
         viewer,
     )
     .await?;
-    Ok((account, page))
+    Ok((account, page, fill))
 }
 
 /// Finishes a profile page read: adds the remote's own cursor when the page has none.
@@ -343,14 +350,15 @@ async fn finish_profile_page(
     page: StatusPage,
     params: PageParams,
     pinned: bool,
-) -> ApiResult<(AccountRow, StatusPage)> {
+    fill: crate::backfill::OlderPageFill,
+) -> ApiResult<(AccountRow, StatusPage, crate::backfill::OlderPageFill)> {
     // Pinning is local state, not part of the remote outbox walk: an empty pinned page
     // must stay empty instead of being replaced by the profile's history cursor.
     if pinned {
-        return Ok((account, page));
+        return Ok((account, page, fill));
     }
-    let page = crate::backfill::finish_page(state, &account, params, page).await?;
-    Ok((account, page))
+    let page = crate::backfill::finish_page(state, &account, params, page, fill).await?;
+    Ok((account, page, fill))
 }
 
 pub async fn status(

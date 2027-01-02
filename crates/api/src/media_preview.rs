@@ -1927,6 +1927,9 @@ pub(crate) async fn run_variant_backfill(state: AppState) {
 }
 
 async fn run_sweep_tick(state: &AppState, sweep: &mut IncrementalSweepState) {
+    // Metadata repairs (content/reaction emojis) are directly visible to readers and must
+    // not queue behind slow media downloads and their retry backoffs.
+    incremental_sweep(state, sweep).await;
     let rows = match media::claim_pending_remote_previews(state.store().pool(), SWEEP_BATCH).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -1943,7 +1946,6 @@ async fn run_sweep_tick(state: &AppState, sweep: &mut IncrementalSweepState) {
         };
         enrich_row(state, &row).await;
     }
-    incremental_sweep(state, sweep).await;
 }
 
 /// Periodically claims pending remote attachments and federates them with gentle spacing

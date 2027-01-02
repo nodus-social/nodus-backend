@@ -167,3 +167,113 @@ async fn profile_pages_sort_by_created_at_then_id_and_page_with_keyset_cursors(p
         .collect();
     assert_eq!(oldest_next_ids, vec![newest.as_str()]);
 }
+
+async fn seed_explicit_status(
+    pool: &PgPool,
+    account_id: &str,
+    id: &str,
+    content: &str,
+    created_at: chrono::DateTime<Utc>,
+) -> String {
+    statuses::create(
+        pool,
+        &NewStatus {
+            id,
+            account_id,
+            content,
+            content_html: content,
+            content_source: Some(content),
+            content_format: "html",
+            spoiler_text: "",
+            visibility: "public",
+            sensitive: false,
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            reblog_of_id: None,
+            language: None,
+        },
+        &[],
+        &[],
+        &[],
+    )
+    .await
+    .expect("seed explicit status");
+    sqlx::query("UPDATE status SET created_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(created_at)
+        .execute(pool)
+        .await
+        .expect("set created_at");
+    id.to_owned()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn max_id_cursor_pages_canonically_when_ids_disagree_with_created_at(pool: PgPool) {
+    let author = seed_account(&pool, "cursor_order").await;
+    let cursor_id = Id::at(100, 1).to_string();
+    let cursor = seed_explicit_status(
+        &pool,
+        &author,
+        &cursor_id,
+        "cursor",
+        Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap(),
+    )
+    .await;
+    // Created older than the cursor, but their ids sort above it: a cursor filter comparing
+    // only id strings would return them on the wrong side.
+    let older_new_id = Id::at(400, 4).to_string();
+    let older_new = seed_explicit_status(
+        &pool,
+        &author,
+        &older_new_id,
+        "older new",
+        Utc.with_ymd_and_hms(2026, 4, 2, 0, 0, 0).unwrap(),
+    )
+    .await;
+    let older_old_id = Id::at(300, 3).to_string();
+    let older_old = seed_explicit_status(
+        &pool,
+        &author,
+        &older_old_id,
+        "older old",
+        Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap(),
+    )
+    .await;
+
+    let page = statuses::account_statuses_page(
+        &pool,
+        &author,
+        PageParams {
+            max_id: Some(cursor.parse().expect("cursor id")),
+            limit: Some(2),
+            ..PageParams::default()
+        },
+        ProfileFilters::default(),
+        ProfileSort::Newest,
+        None,
+        None,
+    )
+    .await
+    .expect("cursor older page");
+    let ids: Vec<&str> = page.items.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, vec![older_new.as_str(), older_old.as_str()]);
+    assert!(page.next_max_id.is_none());
+
+    let empty = statuses::account_statuses_page(
+        &pool,
+        &author,
+        PageParams {
+            max_id: Some(older_old.parse().expect("oldest id")),
+            limit: Some(2),
+            ..PageParams::default()
+        },
+        ProfileFilters::default(),
+        ProfileSort::Newest,
+        None,
+        None,
+    )
+    .await
+    .expect("past the end");
+    assert!(empty.items.is_empty());
+    assert!(empty.next_max_id.is_none());
+}

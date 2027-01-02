@@ -282,10 +282,16 @@ async fn refresh_row_within_inner(
         return (row, false);
     };
     let reactions_emojis_updated = counts.reaction_emojis.is_some();
+    let reactions_changed = counts
+        .reactions
+        .as_ref()
+        .is_some_and(|map| map != &row.remote_reactions.0);
+    let mut reaction_emojis_changed = false;
     let mut pending_reaction_emojis = None;
     if let Some(incoming) = counts.reaction_emojis.as_ref() {
         let landed =
             crate::federated_media::land_reaction_emoji_map(state, &row.id, incoming).await;
+        reaction_emojis_changed = landed.changed;
         if !landed.pending.is_empty() {
             pending_reaction_emojis = Some(landed.pending);
         }
@@ -295,6 +301,9 @@ async fn refresh_row_within_inner(
         Ok(Some(updated)) => {
             if reactions_emojis_updated {
                 crate::federated_media::refresh_status_reaction_emoji_refs(state, &row.id).await;
+            }
+            if reactions_changed || reaction_emojis_changed {
+                crate::federated_media::notify_status_changed(state, &row.id).await;
             }
             if let Some(pending) = pending_reaction_emojis {
                 crate::federated_media::spawn_reaction_emoji_federation(

@@ -5,14 +5,17 @@
 //! peer — the same escape hatch `insecure_peers` uses — so the assertions are about the
 //! documents a profile load actually reads and the row it leaves behind, not about a mock.
 //!
-//! The outbox *ingest* cannot be driven this way: `activitypub::validate_remote_url` refuses
-//! the only loopback alias this harness has (`localhost.localdomain` ends in `.localdomain`),
-//! so a note served from here is refused by the inbound gate before it is stored. What a
-//! stored outbox page becomes is covered by the store's `remote_backfill` tests and the
-//! existing `ingest_note` contract tests.
+//! The outbox *ingest* cannot be driven through `localhost.localdomain`:
+//! `activitypub::validate_remote_url` refuses that host (it ends in `.localdomain`), so a
+//! note served from it is refused by the inbound gate before it is stored. Cursor-based
+//! Misskey note paging uses the `localhost.youtube.com` loopback alias instead, which the
+//! inbound URL gate accepts; what a stored outbox page becomes is covered by the store's
+//! `remote_backfill` tests and the existing `ingest_note` contract tests.
 
 mod support;
 
+#[path = "remote_backfill/misskey_notes_peer.rs"]
+mod misskey_notes_peer;
 #[path = "remote_backfill/outbox_peer.rs"]
 mod outbox_peer;
 
@@ -32,6 +35,7 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+use misskey_notes_peer::start_notes_peer;
 use nodus_server_api::remote_budget::RemoteBudgetConfig;
 use nodus_server_store::accounts::{self, RemoteAccount, RemoteBackfill};
 use nodus_server_store::statuses::{self, NewRemoteStatus};
@@ -42,6 +46,9 @@ use support::{
 
 /// The peer name the tests allow: a dot, a name, and an `/etc/hosts` alias for loopback.
 const PEER: &str = "localhost.localdomain";
+/// A loopback alias whose hostname is not rejected by the inbound URL gate, so a
+/// Misskey note fetched from it can be stored through the ordinary ingest path.
+const NOTES_PEER: &str = "localhost.youtube.com";
 
 /// Names the peer for the outbound guard, once per test binary and before any request.
 ///
@@ -51,8 +58,8 @@ const PEER: &str = "localhost.localdomain";
 fn allow_peer() {
     static ALLOW: Once = Once::new();
     ALLOW.call_once(|| {
-        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", PEER);
-        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", PEER);
+        std::env::set_var("NODUS_ALLOW_INSECURE_PEERS", format!("{PEER},{NOTES_PEER}"));
+        std::env::set_var("NODUS_ALLOW_PRIVATE_HOSTS", format!("{PEER},{NOTES_PEER}"));
     });
 }
 
@@ -1270,6 +1277,173 @@ async fn an_on_demand_outbox_fill_does_not_stream_per_row_live_updates() {
         assert!(
             stray.is_err(),
             "historical backfill rows must not publish per-row live update events"
+        );
+    })
+    .await;
+}
+
+async fn seed_cursor_note(
+    pool: &PgPool,
+    account_id: &str,
+    note_id: &str,
+    created_at: &str,
+) -> String {
+    let uri = format!("https://{NOTES_PEER}/notes/{note_id}");
+    let id = nodus_server_core::Id::new().to_string();
+    statuses::upsert_remote(
+        pool,
+        &NewRemoteStatus {
+            id: &id,
+            account_id,
+            uri: &uri,
+            content: "cursor note",
+            content_html: "<p>cursor note</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: chrono::DateTime::parse_from_rfc3339(created_at)
+                .expect("cursor time")
+                .with_timezone(&Utc),
+            language: None,
+        },
+    )
+    .await
+    .expect("store cursor note");
+    id
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn misskey_cursor_older_page_fetches_strictly_older_notes_and_sorts_canonically() {
+    allow_peer();
+    let (base, requests) = start_notes_peer().await;
+    run_db_test(move |store, app| async move {
+        let pool = store.pool();
+        let id = seed_remote(pool, &format!("{base}/users/alice"), NOTES_PEER, "alice").await;
+        accounts::save_remote_backfill(pool, &id, &RemoteBackfill::default())
+            .await
+            .expect("stamp profile metadata")
+            .expect("remote account");
+        let saved_cursor = format!("{base}/users/alice/outbox?page=9");
+        accounts::save_remote_outbox(pool, &id, Some(&saved_cursor), false)
+            .await
+            .expect("save historical outbox cursor");
+
+        let cursor_id = seed_cursor_note(pool, &id, "cursor", "2026-05-01T00:00:00Z").await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?limit=2&max_id={cursor_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "cursor page: {body}");
+        let page = json_of(&body);
+        let older_one = statuses::by_uri(pool, &format!("{base}/notes/older1"))
+            .await
+            .expect("look up older one")
+            .expect("older one stored");
+        let older_two = statuses::by_uri(pool, &format!("{base}/notes/older2"))
+            .await
+            .expect("look up older two")
+            .expect("older two stored");
+        let ids: Vec<&str> = page
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![older_one.id.as_str(), older_two.id.as_str()],
+            "stored notes are returned in canonical (created_at, id) order: {body}"
+        );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "a filled older page is complete"
+        );
+        let next = link_target(&headers).expect("link to the next older page");
+        assert!(
+            next.contains(&format!("max_id={}", older_two.id)),
+            "the next cursor is the oldest returned row: {next}"
+        );
+        let requested = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            requested,
+            vec!["cursor".to_owned()],
+            "the Misskey API was asked with untilId equal to the cursor note id"
+        );
+        let account = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("account row");
+        assert_eq!(
+            account.remote_outbox_next.as_deref(),
+            Some(saved_cursor.as_str()),
+            "the saved full-history cursor is untouched by cursor-based paging"
+        );
+
+        // Asking past the oldest returned note: the origin returns no older notes, so the
+        // page ends cleanly with no looping Link cursor.
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!(
+                "/api/v1/accounts/{id}/statuses?limit=2&max_id={}",
+                older_two.id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "exhausted older page: {body}");
+        assert_eq!(json_of(&body), json!([]));
+        assert!(
+            link_target(&headers).is_none(),
+            "genuine exhaustion must not loop the same cursor: {:?}",
+            header_value(&headers, "link")
+        );
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("complete"),
+            "genuine exhaustion is complete"
+        );
+
+        // A failed cursor fetch stays pending and keeps a resumable cursor.
+        let broken_id = seed_cursor_note(pool, &id, "broken", "2026-03-01T00:00:00Z").await;
+        let (status, headers, body) = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/v1/accounts/{id}/statuses?limit=2&max_id={broken_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "failed cursor page: {body}");
+        assert_eq!(json_of(&body), json!([]));
+        assert_eq!(
+            header_value(&headers, "x-nodus-backfill"),
+            Some("pending"),
+            "a failed older-page fetch must not report complete"
+        );
+        let next = link_target(&headers).expect("resumable cursor on failure");
+        assert!(
+            next.contains(&format!("max_id={broken_id}")),
+            "the failed page keeps the same cursor for retry: {next}"
+        );
+        let account = store
+            .account(&id)
+            .await
+            .expect("read account")
+            .expect("account row");
+        assert_eq!(
+            account.remote_outbox_next.as_deref(),
+            Some(saved_cursor.as_str())
         );
     })
     .await;

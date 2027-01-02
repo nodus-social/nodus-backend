@@ -238,6 +238,128 @@ pub(crate) async fn prepare_profile(
     Ok(account)
 }
 
+/// What one explicit older-page request did to fill the local page from remote history.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OlderPageFill {
+    /// True when remote pagination work was attempted and callers should re-read local rows.
+    pub(crate) ran: bool,
+    /// True when remote history older than the requested page was not proven exhausted
+    /// (failed, truncated, or a bounded cursor fetch stopped short). An empty page then
+    /// keeps its cursor and reports pending instead of looking like the end.
+    pub(crate) unresolved: bool,
+    /// True when the origin was reached and confirmed there are no older notes.
+    pub(crate) exhausted: bool,
+}
+
+/// Loads the next older slice of a remote profile page on demand.
+///
+/// A `max_id` naming one of the account's stored Misskey notes asks the origin's
+/// `users/notes` API for notes strictly older than that note id; this cursor-anchored
+/// fetch never reads or writes the account's saved full-history outbox cursor. Other
+/// explicit pages keep the bounded saved-outbox walk so non-Misskey peers still paginate.
+pub(crate) async fn fill_older_profile_page(
+    state: &AppState,
+    account: AccountRow,
+    params: PageParams,
+    want: u32,
+) -> ApiResult<(AccountRow, OlderPageFill)> {
+    let mut cursor_unsupported = false;
+    if let Some(max_id) = params.max_id {
+        let cursor = nodus_server_store::statuses::by_id(state.store().pool(), &max_id.to_string())
+            .await?
+            .filter(|row| row.account_id == account.id);
+        if let Some(cursor) = cursor {
+            if let Some((origin, host, user_id, note_id)) =
+                cursor_misskey_note_target(&account, &cursor)
+            {
+                let budget = Budget::start(StdDuration::from_secs(5));
+                let signer = signer(state).await;
+                let outcome = outbox::fetch_older_misskey_notes(
+                    state,
+                    &account,
+                    &origin,
+                    &host,
+                    &user_id,
+                    &note_id,
+                    want,
+                    signer.as_ref(),
+                    &budget,
+                )
+                .await;
+                if !(outcome.unsupported && outcome.stored == 0) {
+                    return Ok((
+                        account,
+                        OlderPageFill {
+                            ran: true,
+                            unresolved: !outcome.exhausted,
+                            exhausted: outcome.exhausted,
+                        },
+                    ));
+                }
+                cursor_unsupported = true;
+            }
+        }
+    }
+    if outbox_in_backoff(&account) {
+        return Ok((
+            account,
+            OlderPageFill {
+                ran: true,
+                unresolved: true,
+                exhausted: false,
+            },
+        ));
+    }
+    if !outbox_can_continue(&account) {
+        return Ok((
+            account,
+            OlderPageFill {
+                ran: false,
+                unresolved: cursor_unsupported,
+                exhausted: false,
+            },
+        ));
+    }
+    let walked = walk_outbox_step(state, &account, want).await?;
+    let unresolved =
+        outbox_can_continue(&walked) || outbox_in_backoff(&walked) || walked.remote_outbox_failed;
+    let exhausted = !unresolved;
+    Ok((
+        walked,
+        OlderPageFill {
+            ran: true,
+            unresolved,
+            exhausted,
+        },
+    ))
+}
+
+/// The origin, host, Misskey user id and cursor note id when `cursor` is one of `account`'s
+/// own Misskey notes (`https://{host}/notes/{id}`) and the account is on that host.
+fn cursor_misskey_note_target(
+    account: &AccountRow,
+    cursor: &nodus_server_store::statuses::StatusRow,
+) -> Option<(String, String, String, String)> {
+    if cursor.reblog_of_id.is_some() {
+        return None;
+    }
+    let uri = cursor.uri.as_deref()?;
+    if !(uri.starts_with("https://") || uri.starts_with("http://")) {
+        return None;
+    }
+    let target = crate::remote_counts::misskey_note_target(uri)?;
+    let domain = account.domain.as_deref()?;
+    if !target.host.eq_ignore_ascii_case(domain) {
+        return None;
+    }
+    let actor_uri = account.uri.as_deref()?;
+    let (origin, host, user_id) = misskey_user_target(account, actor_uri)?;
+    if !host.eq_ignore_ascii_case(&target.host) {
+        return None;
+    }
+    Some((origin, host, user_id, target.note_id))
+}
+
 /// Whether a profile or statuses read still has automatic remote work pending.
 ///
 /// Only a due profile metadata refresh is reported as pending. Remaining older history is
@@ -447,14 +569,20 @@ pub(crate) async fn finish_page(
     account: &AccountRow,
     params: PageParams,
     page: StatusPage,
+    fill: OlderPageFill,
 ) -> ApiResult<StatusPage> {
     if account.domain.is_none() {
         return Ok(page);
     }
     if !page.items.is_empty() {
         let next_max_id = page.next_max_id.or_else(|| {
+            if fill.exhausted {
+                return None;
+            }
             let oldest = page.items.last().map(|row| row.id.clone());
-            outbox_has_more(account).then_some(oldest).flatten()
+            (outbox_has_more(account) || fill.unresolved)
+                .then_some(oldest)
+                .flatten()
         });
         return Ok(StatusPage {
             items: page.items,
@@ -464,10 +592,16 @@ pub(crate) async fn finish_page(
     if is_first_page(&params) && !hidden_by_moderation(state, account).await {
         missing_posts_error(account)?;
     }
-    // An empty explicit cursor page with pending/failed remote work keeps a resumable
-    // cursor; a truly exhausted outbox has no next page.
-    let next_max_id = if is_first_page(&params) {
+    // An empty explicit cursor page with unresolved remote work keeps a resumable cursor;
+    // a cursor-anchored fetch that confirmed exhaustion has no next page.
+    let next_max_id = if is_first_page(&params) || fill.exhausted {
         None
+    } else if fill.unresolved {
+        params
+            .max_id
+            .or(params.min_id)
+            .or(params.since_id)
+            .map(|id| id.to_string())
     } else {
         resumable_cursor(account, params)
     };
@@ -605,6 +739,9 @@ pub(crate) async fn merge_status_emojis(
     match nodus_server_store::statuses::add_emojis(state.store().pool(), status_id, emojis).await {
         Ok(0) => false,
         Ok(_) => {
+            // The stored emoji set changed: push the refreshed presentation to live
+            // clients / cached readers before background asset federation rewrites URLs.
+            crate::federated_media::notify_status_changed(state, status_id).await;
             let state = state.clone();
             let account_id = account_id.to_owned();
             let status_id = status_id.to_owned();

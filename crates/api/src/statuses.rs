@@ -1335,26 +1335,37 @@ pub async fn account_statuses(
         || params.since_id.is_some()
         || query.offset.unwrap_or(0) > 0;
     let page_short = filtered.items.len() < page_want_usize;
-    if explicit_paging && page_short && crate::backfill::outbox_can_continue(&account) {
-        // An explicit older page is the trigger to continue the saved outbox cursor. A
-        // bounded multi-page step fills a short/empty page without draining the history.
-        account = crate::backfill::walk_outbox_step(&state, &account, page_want).await?;
-        if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
-            crate::remote_counts::refresh_account_scores(&state, &account.id, sort, 8).await;
+    let mut fill = crate::backfill::OlderPageFill::default();
+    if explicit_paging && page_short {
+        // An explicit older page is the trigger to load remote history on demand: a
+        // cursor note fetches notes strictly older than itself from Misskey; other pages
+        // fall back to continuing the saved outbox cursor.
+        let (updated, outcome) =
+            crate::backfill::fill_older_profile_page(&state, account, params, page_want).await?;
+        account = updated;
+        fill = outcome;
+        if fill.ran {
+            if matches!(sort, ProfileSort::Liked | ProfileSort::Boosted) {
+                crate::remote_counts::refresh_account_scores(&state, &account.id, sort, 8).await;
+            }
+            filtered = nodus_server_store::statuses::account_statuses_page(
+                pool,
+                &id,
+                params,
+                filters,
+                sort,
+                query.offset,
+                viewer,
+            )
+            .await?;
         }
-        filtered = nodus_server_store::statuses::account_statuses_page(
-            pool,
-            &id,
-            params,
-            filters,
-            sort,
-            query.offset,
-            viewer,
-        )
-        .await?;
     }
-    let backfill_pending = crate::backfill::order_backfill_pending(&state, &account, sort).await;
+    let mut backfill_pending =
+        crate::backfill::order_backfill_pending(&state, &account, sort).await;
     crate::backfill::record_order_state(&state, &account, sort, backfill_pending).await;
+    if explicit_paging && filtered.items.is_empty() && fill.unresolved {
+        backfill_pending = true;
+    }
     let is_ranked = matches!(sort, ProfileSort::Liked | ProfileSort::Boosted);
     let (items_rows, mut next_max_id, mut next_offset) = if !is_ranked && query.offset.is_none() {
         let page = crate::backfill::finish_page(
@@ -1365,6 +1376,7 @@ pub async fn account_statuses(
                 items: filtered.items,
                 next_max_id: filtered.next_max_id,
             },
+            fill,
         )
         .await?;
         (page.items, page.next_max_id, None)

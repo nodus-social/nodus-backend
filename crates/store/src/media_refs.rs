@@ -407,8 +407,11 @@ pub async fn federated_media_by_url(
 ///
 /// When the lookup fails.
 pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Error> {
-    let (reaction_host, reaction_name) = misskey_reaction_emoji_url(url)
+    let (reaction_host, reaction_name) = misskey_derived_emoji_url(url)
         .map_or((None, None), |(host, name)| (Some(host), Some(name)));
+    let content_pattern = reaction_name
+        .as_deref()
+        .map(|name| format!("%:{}:%", escape_like(name)));
     sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM federated_media_source f WHERE f.remote_url = $1 \
@@ -449,6 +452,15 @@ pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Erro
                                      WHERE a.id = s.account_id AND a.domain = $2)) \
                 ) \
              UNION ALL \
+             SELECT 1 FROM status s \
+               JOIN account owner ON owner.id = s.account_id \
+              WHERE $2::text IS NOT NULL AND $4::text IS NOT NULL \
+                AND s.deleted_at IS NULL \
+                AND owner.deleted_at IS NULL \
+                AND owner.domain = $2 \
+                AND (s.content LIKE $4 ESCAPE '\\' \
+                     OR s.spoiler_text LIKE $4 ESCAPE '\\') \
+             UNION ALL \
              SELECT 1 FROM status_link_preview slp \
                JOIN status s ON s.id = slp.status_id AND s.deleted_at IS NULL \
               WHERE slp.card->>'image' = $1 OR slp.card->>'favicon' = $1 \
@@ -466,17 +478,32 @@ pub async fn url_referenced(pool: &PgPool, url: &str) -> Result<bool, sqlx::Erro
     .bind(url)
     .bind(reaction_host)
     .bind(reaction_name)
+    .bind(content_pattern)
     .fetch_one(pool)
     .await
 }
 
-/// The host and emoji name of a Misskey default reaction emoji URL
+/// Escapes `LIKE` metacharacters in a derived emoji name so a literal `_` cannot act as
+/// a wildcard when matching the status text with the trigram index.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// The host and emoji name of a Misskey local emoji URL
 /// (`https://{host}/emoji/{name}.webp`).
 ///
-/// Misskey reactions declared only by shortcode render through this origin's image proxy
-/// even when the peer publishes no explicit emoji URL; the key itself is stored on the
-/// status, so the lookup below can prove the derived URL is referenced.
-fn misskey_reaction_emoji_url(url: &str) -> Option<(String, String)> {
+/// Misskey local custom emoji declared only by shortcode render through this origin's
+/// image proxy when the peer publishes no explicit emoji URL. Both reaction keys stored
+/// on the status and a `:{name}:` token in a live status authored by that host can prove
+/// the derived URL is referenced.
+fn misskey_derived_emoji_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("https://")?;
     if rest.contains(['?', '#']) {
         return None;

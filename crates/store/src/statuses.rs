@@ -3083,12 +3083,16 @@ async fn insert_reblog(
     }
     let minted = nodus_server_core::Id::new().to_string();
     let id = id.unwrap_or(&minted);
-    // A row's id and created_at are the same instant: a boost fetched from an outbox is
-    // dated to when it was announced, not when its page happened to be read.
+    // A boost fetched from an outbox is dated to when it was announced, not when its
+    // page happened to be read. A deterministic id whose announcement carried no usable
+    // `published` time has a zero timestamp; deriving `created_at` from it would place
+    // the wrapper at the Unix epoch, so fall back to the insertion time instead.
     let created_at = id
         .parse::<nodus_server_core::Id>()
         .ok()
-        .and_then(|parsed| i64::try_from(parsed.timestamp_ms()).ok())
+        .map(nodus_server_core::Id::timestamp_ms)
+        .filter(|timestamp| *timestamp > 0)
+        .and_then(|timestamp| i64::try_from(timestamp).ok())
         .and_then(DateTime::<Utc>::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
     // The wrapper may carry the announcement's own URI, never the wrapped note's: reusing
@@ -3145,11 +3149,11 @@ async fn insert_reblog(
     // A boost that happened on another instance is not news to this instance's timelines:
     // it is older than the moment the outbox was read, so fanning it out would insert a
     // historical post into every local follower's home timeline — and a profile load is no
-    // place to write to a big account's whole follower set anyway.
-    // A boost by a followed remote account belongs in the follower's home timeline too;
-    // the id is dated to the announcement so it sorts by when the boost happened. The
-    // live stream event stays local-only: a remote boost was not created here.
-    fan_out_home(&mut tx, account_id, id, &visibility).await?;
+    // place to write to a big account's whole follower set anyway. Only a boost created
+    // live here (a local boost or an inbound Announce of a local post) fans out.
+    if local {
+        fan_out_home(&mut tx, account_id, id, &visibility).await?;
+    }
     tx.commit().await?;
     if local {
         let home = home_recipients(pool, id).await;

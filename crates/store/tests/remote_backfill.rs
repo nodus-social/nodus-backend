@@ -578,3 +578,145 @@ async fn a_profile_update_replaces_roles_and_leaves_them_alone_when_omitted(pool
     .expect("remote account");
     assert_eq!(cleared.roles, cleared_roles);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_boost_announcement_without_published_does_not_land_in_1970(pool: PgPool) {
+    let author = seed_remote(&pool, "https://other.test/users/bob").await;
+    let booster = seed_remote(&pool, ACTOR).await;
+    let note = store_note(&pool, &author, "https://other.test/notes/1").await;
+    // Produced by `backfill::boost_id` when Announce carried no usable `published`.
+    let boost_id = Id::deterministic("announce:https://remote.test/missing", 0).to_string();
+    assert_eq!(
+        boost_id
+            .parse::<Id>()
+            .expect("deterministic id")
+            .timestamp_ms(),
+        0,
+        "the identity still sorts at the epoch"
+    );
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let (row, created) = statuses::reblog_remote_status(
+        &pool,
+        &booster,
+        &note.id,
+        Some(&boost_id),
+        Some("https://remote.test/announces/missing-published"),
+    )
+    .await
+    .expect("boost the note")
+    .expect("a public note can be boosted");
+    assert!(created);
+    assert_eq!(row.id, boost_id);
+    assert!(
+        row.created_at >= before
+            && row.created_at <= chrono::Utc::now() + chrono::Duration::seconds(1),
+        "an unusable id time falls back to insertion time, not 1970: {}",
+        row.created_at
+    );
+    assert!(row.created_at.timestamp() > 1_000_000_000);
+
+    // The deterministic id still makes a repeated Announce reuse the same row.
+    let (again, created) =
+        statuses::reblog_remote_status(&pool, &booster, &note.id, Some(&boost_id), None)
+            .await
+            .expect("boost the note twice")
+            .expect("still boostable");
+    assert!(!created);
+    assert_eq!(again.id, row.id);
+    let boosts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM status WHERE reblog_of_id = $1 AND account_id = $2",
+    )
+    .bind(&note.id)
+    .bind(&booster)
+    .fetch_one(&pool)
+    .await
+    .expect("count boosts");
+    assert_eq!(boosts, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_historical_remote_boost_does_not_fan_out_into_home_timelines(pool: PgPool) {
+    let author = seed_remote(&pool, "https://other.test/users/bob").await;
+    let booster = seed_remote(&pool, ACTOR).await;
+    let follower = seed_local(&pool, "follower").await;
+    nodus_server_store::social::follow(&pool, &follower, &booster, true, false)
+        .await
+        .expect("follower follows the remote booster");
+    let note = store_note(&pool, &author, "https://other.test/notes/42").await;
+    let boost_id = Id::deterministic("announce:https://remote.test/announces/42", 0).to_string();
+    let (row, created) = statuses::reblog_remote_status(
+        &pool,
+        &booster,
+        &note.id,
+        Some(&boost_id),
+        Some("https://remote.test/announces/42"),
+    )
+    .await
+    .expect("boost the note")
+    .expect("a public note can be boosted");
+    assert!(created);
+    let entries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM timeline_entry WHERE status_id = $1 AND account_id = $2",
+    )
+    .bind(&row.id)
+    .bind(&follower)
+    .fetch_one(&pool)
+    .await
+    .expect("count timeline entries");
+    assert_eq!(
+        entries, 0,
+        "a historical remote boost wrapper is graph/profile data, not a home timeline arrival"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_boost_edge_without_source_time_uses_the_boosted_status_time(pool: PgPool) {
+    let author = seed_remote(&pool, "https://other.test/users/bob").await;
+    let booster = seed_remote(&pool, ACTOR).await;
+    let published = chrono::DateTime::parse_from_rfc3339("2024-06-01T12:00:00Z")
+        .expect("timestamp")
+        .with_timezone(&chrono::Utc);
+    let note = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &Id::new().to_string(),
+            account_id: &author,
+            uri: "https://other.test/notes/source-time",
+            content: "hi",
+            content_html: "<p>hi</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: published,
+            language: None,
+        },
+    )
+    .await
+    .expect("store remote note");
+    let inserted = nodus_server_store::boosts::record_edge(
+        &pool,
+        &note.id,
+        &booster,
+        None,
+        Some("https://remote.test/announces/source-time"),
+        false,
+        None,
+    )
+    .await
+    .expect("record boost edge");
+    assert!(inserted);
+    let edge_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT created_at FROM status_boost WHERE status_id = $1 AND account_id = $2",
+    )
+    .bind(&note.id)
+    .bind(&booster)
+    .fetch_one(&pool)
+    .await
+    .expect("read boost edge time");
+    assert_eq!(
+        edge_at, published,
+        "missing source publication time uses source status time, not backfill wall-clock"
+    );
+}

@@ -549,9 +549,8 @@ async fn store_boost(
     else {
         return Ok(None);
     };
-    if created {
-        crate::home::fan_out(state, &row).await;
-    }
+    // Historical boosts fetched while walking an outbox are stored for the profile and
+    // graph, but must not be pushed into followers' live home timelines as if new.
     Ok(created.then_some(row))
 }
 

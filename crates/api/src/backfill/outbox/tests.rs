@@ -1240,3 +1240,293 @@ async fn a_wrongly_completed_shortfall_profile_request_restarts_recovery(pool: P
         "the remaining cursor stays on-demand instead of making clients auto-poll"
     );
 }
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn cursor_page_fetches_notes_strictly_older_without_moving_the_outbox_cursor(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let saved_cursor = format!("https://misskey.test/users/{user_id}/outbox?page=9");
+    accounts::save_remote_outbox(&pool, &account.id, Some(&saved_cursor), false)
+        .await
+        .expect("save historical outbox cursor");
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+
+    let cursor_note_id = format!("cursor{tag}");
+    let cursor_uri = format!("{origin}/notes/{cursor_note_id}");
+    let cursor = seed_stored_status(
+        &pool,
+        &account.id,
+        &cursor_uri,
+        "2026-05-01T00:00:00Z",
+        "cursor note",
+    )
+    .await;
+
+    let older_id = format!("older{tag}");
+    let newer_id = format!("newer{tag}");
+    // Returned in the opposite order from canonical newest-first: the local page still
+    // has to sort by (created_at, id) after storing.
+    install_notes(
+        origin,
+        &user_id,
+        Some(&cursor_note_id),
+        ScriptedNotes::Page(vec![
+            misskey_note(origin, &user_id, &older_id, "2026-04-01T00:00:00Z", "older"),
+            misskey_note(
+                origin,
+                &user_id,
+                &newer_id,
+                "2026-04-02T00:00:00Z",
+                "newer older",
+            ),
+        ]),
+    );
+
+    let params = nodus_server_core::PageParams {
+        max_id: Some(cursor.id.parse().expect("cursor id")),
+        limit: Some(2),
+        ..nodus_server_core::PageParams::default()
+    };
+    let (after, fill) = crate::backfill::fill_older_profile_page(&state, account, params, 2)
+        .await
+        .expect("fill older page");
+    assert!(fill.ran);
+    assert!(
+        fill.unresolved,
+        "reaching the requested batch does not prove older notes are exhausted"
+    );
+    assert!(!fill.exhausted);
+    assert_eq!(
+        after.remote_outbox_next.as_deref(),
+        Some(saved_cursor.as_str()),
+        "cursor-anchored loading must not depend on or overwrite the saved full-history cursor"
+    );
+    assert_eq!(
+        notes_requests(origin, &user_id),
+        vec![Some(cursor_note_id.clone())],
+        "the Misskey API is asked only for notes strictly older than the cursor note"
+    );
+
+    let page = statuses::account_statuses_page(
+        &pool,
+        &after.id,
+        params,
+        statuses::ProfileFilters::default(),
+        ProfileSort::Newest,
+        None,
+        None,
+    )
+    .await
+    .expect("canonical local page");
+    let expected_newer = statuses::by_uri(&pool, &format!("{origin}/notes/{newer_id}"))
+        .await
+        .expect("look up newer older note")
+        .expect("stored newer older note");
+    let expected_older = statuses::by_uri(&pool, &format!("{origin}/notes/{older_id}"))
+        .await
+        .expect("look up oldest note")
+        .expect("stored oldest note");
+    let ids: Vec<&str> = page.items.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![expected_newer.id.as_str(), expected_older.id.as_str()],
+        "the re-queried page is sorted canonically, not in remote response order"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn cursor_page_ends_cleanly_when_the_origin_has_no_older_notes(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let saved_cursor = format!("https://misskey.test/users/{user_id}/outbox?page=9");
+    accounts::save_remote_outbox(&pool, &account.id, Some(&saved_cursor), false)
+        .await
+        .expect("save historical outbox cursor");
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+
+    let cursor_note_id = format!("emptycursor{tag}");
+    let cursor = seed_stored_status(
+        &pool,
+        &account.id,
+        &format!("{origin}/notes/{cursor_note_id}"),
+        "2026-05-01T00:00:00Z",
+        "cursor note",
+    )
+    .await;
+    install_notes(
+        origin,
+        &user_id,
+        Some(&cursor_note_id),
+        ScriptedNotes::Page(Vec::new()),
+    );
+
+    let params = nodus_server_core::PageParams {
+        max_id: Some(cursor.id.parse().expect("cursor id")),
+        limit: Some(2),
+        ..nodus_server_core::PageParams::default()
+    };
+    let (after, fill) = crate::backfill::fill_older_profile_page(&state, account, params, 2)
+        .await
+        .expect("fill exhausted page");
+    assert!(fill.ran);
+    assert!(
+        fill.exhausted,
+        "an empty origin page proves the older history ended"
+    );
+    assert!(!fill.unresolved);
+    assert_eq!(
+        after.remote_outbox_next.as_deref(),
+        Some(saved_cursor.as_str())
+    );
+
+    let page = crate::backfill::finish_page(
+        &state,
+        &after,
+        params,
+        statuses::StatusPage {
+            items: Vec::new(),
+            next_max_id: None,
+        },
+        fill,
+    )
+    .await
+    .expect("finish exhausted page");
+    assert!(
+        page.next_max_id.is_none(),
+        "genuine exhaustion returns no Link cursor instead of looping the same max_id"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn cursor_page_failure_keeps_the_resumable_cursor_and_pending_state(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let tag = unique_tag();
+    let origin = "https://misskey.test";
+    let (account, user_id) = seed_history_account(&pool, &tag, 20).await;
+    let account = state
+        .store()
+        .account(&account.id)
+        .await
+        .expect("read account")
+        .expect("account row");
+    let cursor_note_id = format!("failcursor{tag}");
+    let cursor = seed_stored_status(
+        &pool,
+        &account.id,
+        &format!("{origin}/notes/{cursor_note_id}"),
+        "2026-05-01T00:00:00Z",
+        "cursor note",
+    )
+    .await;
+    install_notes(
+        origin,
+        &user_id,
+        Some(&cursor_note_id),
+        ScriptedNotes::Failed,
+    );
+
+    let params = nodus_server_core::PageParams {
+        max_id: Some(cursor.id.parse().expect("cursor id")),
+        limit: Some(2),
+        ..nodus_server_core::PageParams::default()
+    };
+    let (after, fill) = crate::backfill::fill_older_profile_page(&state, account, params, 2)
+        .await
+        .expect("fill failed page");
+    assert!(fill.ran);
+    assert!(fill.unresolved);
+    assert!(!fill.exhausted);
+
+    let page = crate::backfill::finish_page(
+        &state,
+        &after,
+        params,
+        statuses::StatusPage {
+            items: Vec::new(),
+            next_max_id: None,
+        },
+        fill,
+    )
+    .await
+    .expect("finish failed page");
+    assert_eq!(
+        page.next_max_id.as_deref(),
+        Some(cursor.id.as_str()),
+        "an unresolved older page keeps its cursor for retry"
+    );
+}
+
+#[sqlx::test(migrations = "../store/migrations")]
+async fn merging_status_emojis_notifies_live_clients_only_when_rows_are_added(pool: PgPool) {
+    let state = test_state(pool.clone());
+    let author = seed_remote_author(&pool).await;
+    let note_uri = format!(
+        "https://misskey.test/notes/notify{}",
+        nodus_server_core::Id::new().to_string().to_lowercase()
+    );
+    let status_id = nodus_server_core::Id::new().to_string();
+    let status = statuses::upsert_remote(
+        &pool,
+        &NewRemoteStatus {
+            id: &status_id,
+            account_id: &author.id,
+            uri: &note_uri,
+            content: "hello :blob:",
+            content_html: "<p>hello :blob:</p>",
+            spoiler_text: "",
+            sensitive: false,
+            visibility: "public",
+            in_reply_to_id: None,
+            in_reply_to_account_id: None,
+            created_at: Utc::now(),
+            language: None,
+        },
+    )
+    .await
+    .expect("seed status");
+    let mut subscription = nodus_server_store::live::subscribe_account(&author.id);
+    let emoji = StatusEmoji {
+        shortcode: "blob".to_owned(),
+        url: "https://social.test/media/blob-local".to_owned(),
+    };
+
+    assert!(
+        crate::backfill::merge_status_emojis(&state, &status.id, &author.id, &[emoji.clone()])
+            .await
+    );
+    let event = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+        .await
+        .expect("live event within timeout")
+        .expect("live event");
+    match &*event {
+        nodus_server_store::live::LiveEvent::Update { status_id } => {
+            assert_eq!(status_id, &status.id);
+        }
+        other => panic!("expected status update event, got {other:?}"),
+    }
+
+    assert!(
+        !crate::backfill::merge_status_emojis(&state, &status.id, &author.id, &[emoji]).await,
+        "which existing emoji are not re-added"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), subscription.recv())
+            .await
+            .is_err(),
+        "adding no rows emits no duplicate status update"
+    );
+}

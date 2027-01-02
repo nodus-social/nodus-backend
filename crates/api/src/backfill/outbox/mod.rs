@@ -42,6 +42,11 @@ const EMPTY_PAGE_FALLBACK_MAX: usize = 4;
 /// of replies/boosts/duplicates that store no rows.
 pub(super) const EXPLICIT_PAGES_PER_REQUEST: usize = 6;
 
+/// How many Misskey `users/notes` pages one cursor-anchored older-page request may read.
+/// Bounded so a profile cursor page cannot drain the whole history, while still crossing
+/// duplicate/filtered pages when the local page is short.
+const CURSOR_PAGES_MAX: usize = 3;
+
 /// Cursor prefix for Misskey's `users/notes` history walker, stored in
 /// `account.remote_outbox_next` once the ActivityPub outbox is exhausted but the peer
 /// reports more posts.
@@ -122,6 +127,109 @@ pub(crate) fn misskey_user_target(
         host,
         segments[1].to_owned(),
     ))
+}
+
+/// What one cursor-anchored Misskey older-page fetch did.
+pub(super) struct CursorPageOutcome {
+    pub(super) stored: usize,
+    pub(super) exhausted: bool,
+    pub(super) unsupported: bool,
+}
+
+/// Fetches Misskey API notes strictly older than one cursor note id without touching the
+/// account's saved full-history outbox cursor.
+///
+/// The API is paged with `untilId` starting at `cursor_note_id`; each page goes through
+/// the same ingest path as the history walker (emoji resolution, remote counts, budgets).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_older_misskey_notes(
+    state: &AppState,
+    account: &AccountRow,
+    origin: &str,
+    host: &str,
+    user_id: &str,
+    cursor_note_id: &str,
+    want: u32,
+    signer: Option<&Signer>,
+    budget: &Budget,
+) -> CursorPageOutcome {
+    let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
+    let fetch_limit = want.clamp(10, 50);
+    let mut until = Some(cursor_note_id.trim().to_owned()).filter(|id| !id.is_empty());
+    let mut fetches = Fetches::default();
+    let mut stored = 0usize;
+    let mut exhausted = false;
+    let mut unsupported = false;
+    let mut pages = 0usize;
+    while pages < CURSOR_PAGES_MAX && stored < want_usize && !exhausted && !unsupported {
+        if budget.left().is_none() {
+            break;
+        }
+        match super::misskey::fetch_user_notes(
+            state,
+            origin,
+            host,
+            user_id,
+            until.as_deref(),
+            fetch_limit,
+            signer,
+            budget,
+        )
+        .await
+        {
+            super::misskey::UserNotesOutcome::Notes(notes) if notes.is_empty() => {
+                exhausted = true;
+            }
+            super::misskey::UserNotesOutcome::Notes(notes) => {
+                pages += 1;
+                let oldest = notes
+                    .last()
+                    .and_then(|note| note.get("id").and_then(serde_json::Value::as_str))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                match ingest::ingest_misskey_notes_page(
+                    state,
+                    account,
+                    &notes,
+                    origin,
+                    signer,
+                    budget,
+                    &mut fetches,
+                )
+                .await
+                {
+                    Ok(count) => stored = stored.saturating_add(count),
+                    Err(error) => {
+                        tracing::debug!(
+                            account = %account.id,
+                            message = error.message(),
+                            "skipped a cursor Misskey history page"
+                        );
+                        break;
+                    }
+                }
+                if budget.left().is_none() {
+                    break;
+                }
+                let Some(oldest) = oldest else {
+                    exhausted = true;
+                    break;
+                };
+                until = Some(oldest);
+            }
+            super::misskey::UserNotesOutcome::Unsupported => {
+                unsupported = true;
+            }
+            super::misskey::UserNotesOutcome::Failed => {
+                break;
+            }
+        }
+    }
+    CursorPageOutcome {
+        stored,
+        exhausted,
+        unsupported,
+    }
 }
 
 /// Walks up to several outbox/Misskey pages for an explicit older-page request until the
